@@ -202,8 +202,8 @@ echo "tableau de \`README.md\` les décrit toutes."
 # « Le corpus de fuzz était jeté à chaque campagne ». Mais lancé à la main en
 # l'oubliant :
 #
-#     cargo +nightly fuzz run <cible> seeds/<graines>     # ← le piège
-#     cargo +nightly fuzz run <cible> corpus/<cible> seeds/<graines>   # ← ainsi
+#     cargo fuzz run <cible> seeds/<graines>     # ← le piège
+#     cargo fuzz run <cible> corpus/<cible> seeds/<graines>   # ← ainsi
 #
 # il en déverse des centaines DANS les graines, et un `git add -A` les emporte.
 # C'est arrivé : 656 fichiers dans un commit, retirés juste avant la poussée, et
@@ -241,6 +241,22 @@ fi
 # exactement le genre d'aller-retour que ce script existe pour éviter.
 echo "── formatage ────────────────────────────────────────────────────────────"
 cargo fmt -- --check
+
+# ── LA TOOLCHAIN, ET LA SEULE PERMISSION QU'ELLE REÇOIT ─────────────────────
+#
+# PLUS DE `+nightly` DEPUIS LE 2026-12-04 (ADR-207 du projet Air, D6). Le
+# nightly employé ici était ROULANT : une troisième version de Rust, différente
+# chaque jour, à côté du pin exact du workspace. `cargo fuzz` tourne désormais
+# sur la toolchain épinglée — rustup la lit dans `../rust-toolchain.toml` en
+# remontant depuis `fuzz/` —, et les options instables qu'il passe (les
+# sanitizers, `-Zsanitizer=…`) sont permises par `RUSTC_BOOTSTRAP=1`.
+#
+# **POSÉ ICI, SUR LES SEULS APPELS À `cargo fuzz`, ET NULLE PART AILLEURS** :
+# exporté pour tout le script, il couvrirait aussi le `cargo fmt` ci-dessus, et
+# une option instable glissée ailleurs passerait sans qu'on l'ait nommée.
+cargo_fuzz() {
+    RUSTC_BOOTSTRAP=1 cargo fuzz "$@"
+}
 
 # ── CE QUI SUIT DEMANDE `cargo-fuzz`, ET LE DIT QUAND IL MANQUE ─────────────
 #
@@ -287,9 +303,11 @@ fi
 # cible de la CI manque : ce serait apprendre au lecteur que ses échecs sont
 # normaux — exactement ce que la garde sur `cargo-fuzz` ci-dessus évite.
 CIBLE_FUZZ=x86_64-unknown-linux-gnu
-if ! rustup target list --installed --toolchain nightly 2>/dev/null \
+# Sans `--toolchain` : depuis `fuzz/`, rustup résout la toolchain épinglée du
+# dépôt, celle-là même que `cargo fuzz` emploiera.
+if ! rustup target list --installed 2>/dev/null \
     | grep -qx "$CIBLE_FUZZ"; then
-    hote=$(rustc +nightly -vV 2>/dev/null | awk '/^host: /{print $2}')
+    hote=$(rustc -vV 2>/dev/null | awk '/^host: /{print $2}')
     if [ -z "$hote" ]; then
         echo
         echo "IGNORÉ : ni la cible \`$CIBLE_FUZZ\`, ni un hôte identifiable."
@@ -310,7 +328,7 @@ if [ "$minimiser" -eq 1 ]; then
     while read -r cible _; do
         echo "── $cible ───────────────────────────────────────────────────────"
         mkdir -p "corpus/$cible"
-        cargo +nightly fuzz cmin --target "$CIBLE_FUZZ" \
+        cargo_fuzz cmin --target "$CIBLE_FUZZ" \
             "$cible" "corpus/$cible"
     done <<< "$CIBLES"
     apres_o=$(du -sb corpus | cut -f1)
@@ -322,7 +340,7 @@ fi
 
 # UN SEUL `cargo fuzz build` LES BÂTIT TOUTES, et c'est le contrôle qui manquait.
 echo "── compilation ──────────────────────────────────────────────────────────"
-cargo +nightly fuzz build --target "$CIBLE_FUZZ"
+cargo_fuzz build --target "$CIBLE_FUZZ"
 
 if [ "$smoke" -eq 0 ]; then
     echo
@@ -357,7 +375,7 @@ if [ -d artifacts ]; then
         cible=$(basename "$(dirname "$artefact")")
         # `|| vrai` : un plantage doit se DIRE, pas faire sortir le script au
         # milieu de la boucle sous `set -e` — le message vaut mieux que le code.
-        if cargo +nightly fuzz run --target "$CIBLE_FUZZ" \
+        if cargo_fuzz run --target "$CIBLE_FUZZ" \
             "$cible" "$artefact" >/dev/null 2>&1; then
             mkdir -p "corpus/$cible"
             mv "$artefact" "corpus/$cible/"
@@ -373,7 +391,7 @@ if [ -d artifacts ]; then
         printf '%s' "$reproduits" >&2
         echo >&2
         echo "Rejouez-le à la main pour le voir :" >&2
-        echo "    cd fuzz && cargo +nightly fuzz run <cible> <artefact>" >&2
+        echo "    cd fuzz && RUSTC_BOOTSTRAP=1 cargo fuzz run <cible> <artefact>" >&2
         echo >&2
         echo "Tant qu'il tient, aucune campagne ne doit passer au vert par-dessus." >&2
         exit 1
@@ -389,7 +407,7 @@ while read -r cible graines; do
     # libFuzzer EXIGE que le premier répertoire de corpus existe : il n'y écrit
     # que s'il peut l'ouvrir, et refuse de démarrer sinon.
     mkdir -p "corpus/$cible"
-    cargo +nightly fuzz run --target "$CIBLE_FUZZ" "$cible" \
+    cargo_fuzz run --target "$CIBLE_FUZZ" "$cible" \
         "corpus/$cible" "seeds/$graines" -- "-max_total_time=$secondes"
     echo "::endgroup::"
 done <<< "$CIBLES"

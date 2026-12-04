@@ -4,9 +4,8 @@
 #
 # # POURQUOI CETTE BARRIÈRE EXISTE
 #
-# `fuzz/` vit HORS du workspace, et pour une bonne raison : `cargo-fuzz` exige un
-# nightly, le workspace est épinglé sur stable, et deux LLVM dans une même
-# mesure de couverture ne se relisent pas (voir `fuzz/Cargo.toml`).
+# `fuzz/` vit HORS du workspace (voir `fuzz/Cargo.toml`, qui dit pourquoi — et
+# quelle raison est tombée le 2026-12-04, quand le nightly du fuzz a disparu).
 #
 # **La conséquence est qu'aucune commande ordinaire ne le compile.** Ni
 # `cargo build --workspace`, ni `cargo clippy --workspace --all-targets`, ni
@@ -38,11 +37,11 @@
 # la COMPILATION — un trait dont la signature a changé. On vérifie donc ce qui
 # manquait, et rien de plus.
 #
-# `cargo check` suffit aussi pour une autre raison : il tourne sur la toolchain
-# ÉPINGLÉE. Le nightly de `cargo-fuzz` n'est nécessaire qu'à
-# l'instrumentation — ni `libfuzzer-sys` ni `arbitrary` n'exigent autre chose
-# pour être TYPÉS. Cette barrière n'a donc rien à installer, et peut vivre dans
-# le job de vérification ordinaire.
+# `cargo check` suffit aussi pour une autre raison : il n'emploie AUCUNE option
+# instable. Celles de `cargo-fuzz` (les sanitizers, sous `RUSTC_BOOTSTRAP=1`) ne
+# servent qu'à l'instrumentation — ni `libfuzzer-sys` ni `arbitrary` n'exigent
+# autre chose pour être TYPÉS. Cette barrière n'a donc rien à installer ni rien à
+# permettre, et peut vivre dans le job de vérification ordinaire.
 
 set -euo pipefail
 

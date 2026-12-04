@@ -58,5 +58,6 @@ __pycache__/
 # La règle est ici par PRÉVENTION, et elle est payée : le 2026-10-08, quatre de ces vidages
 # ont été commités à la racine du dépôt `air-service-locator-server` avec un changement de
 # toolchain, et ont atteint sa branche par défaut parce que RIEN ne les retenait. Un ICE
-# n'est pas un évènement rare sur une toolchain nightly épinglée.
+# n'est pas un évènement rare sur une toolchain nightly épinglée — et une stable n'en est
+# pas exempte.
 rustc-ice-*.txt

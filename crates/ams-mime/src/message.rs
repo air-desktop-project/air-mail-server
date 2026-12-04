@@ -556,9 +556,9 @@ mod tests {
 ///
 /// **Ce n'est PAS une campagne de fuzz**, et l'appeler ainsi serait mentir : c'est
 /// un tirage pseudo-aléatoire à graine fixe, sans couverture guidée, sans
-/// minimisation, sans corpus qui s'enrichit. Le fuzz reste le contrôle qui manque
-/// à C3 — il exige `cargo-fuzz`, donc un nightly, donc une seconde toolchain que
-/// `rust-toolchain.toml` interdit aujourd'hui.
+/// minimisation, sans corpus qui s'enrichit. Le fuzz, lui, vit dans `fuzz/`
+/// (`fuzz_ams_mime_parse`), hors du workspace, sur la toolchain épinglée avec
+/// `RUSTC_BOOTSTRAP=1` pour les sanitizers — voir `fuzz/README.md`.
 ///
 /// Ce que ce test apporte quand même : il tire des octets là où la grammaire se
 /// décide — CR, LF, deux-points, blancs — plutôt qu'au hasard sur 256 valeurs, où

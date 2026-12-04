@@ -2,15 +2,28 @@
 
 Crate `cargo-fuzz` **hors du workspace**, et pas par commodité.
 
-`cargo-fuzz` exige un nightly ; le workspace est épinglé sur **stable 1.99.0 en
-version exacte**. Deux toolchains dans un même workspace, ce sont deux LLVM — et
-les profils de couverture que l'un écrit, l'autre ne sait pas les relire. Le gate
-de [C2](../docs/contraintes.md) ne pourrait plus conclure.
+Elle y a été mise quand `cargo-fuzz` tournait sur un nightly **roulant**, alors
+que le workspace était épinglé sur stable : deux toolchains, deux LLVM — et les
+profils de couverture que l'un écrit, l'autre ne sait pas les relire. Le gate de
+[C2](../docs/contraintes.md) n'aurait plus pu conclure.
 
-La séparation résout cela sans compromis : cette crate a son propre `Cargo.lock`,
-n'entre ni dans la mesure de couverture ni dans le lock du produit, et rien de ce
-qu'elle tire n'est jamais livré. Le nightly employé ici est **roulant**, ce qui est
-acceptable *ici seulement* : rien n'en sort qui doive s'accorder avec autre chose.
+**Depuis le 2026-12-04, plus aucun nightly** (ADR-207 du projet Air, D6) : cette
+crate se construit avec la toolchain épinglée du dépôt — **Rust 1.100.1**, que
+rustup lit dans `../rust-toolchain.toml` —, et les options instables des
+sanitizers (`-Zsanitizer`) y sont permises par **`RUSTC_BOOTSTRAP=1`**.
+`scripts/check-fuzz.sh` le pose lui-même ; un lancement à la main doit le poser :
+
+```sh
+export RUSTC_BOOTSTRAP=1
+```
+
+Sans lui, `cargo fuzz` échoue sur l'option instable : c'est voulu, la permission
+est nommée là où elle sert et nulle part ailleurs. Les commandes de ce document
+le supposent posé.
+
+La séparation demeure pour ses autres raisons : cette crate a son propre
+`Cargo.lock`, n'entre ni dans la mesure de couverture ni dans le lock du produit,
+et rien de ce qu'elle tire n'est jamais livré.
 
 ## UNE PROPRIÉTÉ MAL DITE N'EN TROUVE PAS : ELLE EN INVENTE
 
@@ -111,7 +124,7 @@ garde qu'un représentant par ensemble de chemins couverts, et ramène cela à
 26 000 fichiers pour 5,4 Mo — moins d'un sixième.
 
     for c in $(grep -oP '^name = "\Kfuzz_[a-z0-9_]+' Cargo.toml | sort -u); do
-        cargo +nightly fuzz cmin --target x86_64-unknown-linux-gnu "$c" "corpus/$c"
+        cargo fuzz cmin --target x86_64-unknown-linux-gnu "$c" "corpus/$c"
     done
 
 **LE COÛT N'EST PAS LE VOLUME, C'EST LE NOMBRE.** 5,4 Mo ne pèsent rien dans un
@@ -151,8 +164,8 @@ entrée écrivent le même fichier —, et **il écrit dans le PREMIER répertoi
 corpus qu'on lui donne**. D'où le piège, quand on lance une seule cible à la
 main :
 
-    cargo +nightly fuzz run <cible> seeds/<graines>                 # ← NON
-    cargo +nightly fuzz run <cible> corpus/<cible> seeds/<graines>  # ← ainsi
+    cargo fuzz run <cible> seeds/<graines>                 # ← NON
+    cargo fuzz run <cible> corpus/<cible> seeds/<graines>  # ← ainsi
 
 La première forme déverse des centaines de fichiers DANS les graines, et un
 `git add -A` les emporte. C'est arrivé : 656 fichiers dans un commit, retirés
@@ -790,7 +803,7 @@ attrapé, trois minutes plus tard, et c'est trois minutes de trop.
 Avant de pousser une modification d'API, une seule commande suffit :
 
 ```sh
-cd fuzz && cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+cd fuzz && cargo fuzz build --target x86_64-unknown-linux-gnu
 ```
 
 **Et il faut en LIRE le code de retour.** Passer cette commande dans un tube —
@@ -807,14 +820,14 @@ version de l'outil installée sur la machine.
 
 ```sh
 # Campagne (Ctrl-C pour arrêter)
-cargo +nightly fuzz run --target x86_64-unknown-linux-gnu fuzz_ams_mime_parse
-cargo +nightly fuzz run --target x86_64-unknown-linux-gnu fuzz_ams_smtp_command
+cargo fuzz run --target x86_64-unknown-linux-gnu fuzz_ams_mime_parse
+cargo fuzz run --target x86_64-unknown-linux-gnu fuzz_ams_smtp_command
 
 # Bornée, en partant du corpus versionné. Le `mkdir` n'est pas superflu :
 # libFuzzer REFUSE DE DÉMARRER si le premier répertoire de corpus n'existe pas,
 # et cargo-fuzz ne le crée que lorsqu'on ne lui en nomme aucun.
 mkdir -p corpus/fuzz_ams_smtp_command
-cargo +nightly fuzz run --target x86_64-unknown-linux-gnu fuzz_ams_smtp_command \
+cargo fuzz run --target x86_64-unknown-linux-gnu fuzz_ams_smtp_command \
   corpus/fuzz_ams_smtp_command seeds/smtp -- -max_total_time=30
 ```
 
@@ -831,11 +844,11 @@ consomme :
 ```sh
 cd fuzz
 cargo fmt                       # elle a son propre formatage à faire
-cargo +nightly fuzz build       # ET ON EN LIT LE CODE DE RETOUR
+cargo fuzz build       # ET ON EN LIT LE CODE DE RETOUR
 ```
 
 **La leçon n'est pas « lancer la commande », c'est « en lire le code de
-retour »** : `cargo +nightly fuzz build | tail -1` rend celui de `tail`, qui
+retour »** : `cargo fuzz build | tail -1` rend celui de `tail`, qui
 réussit toujours.
 
 `corpus/` et `artifacts/` ne sont **pas** versionnés : ils sont propres à une

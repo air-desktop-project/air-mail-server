@@ -6037,8 +6037,11 @@ réactivé et relancé, et rien du laboratoire ne tourne plus.
 ## `fuzz/` ne se compilait qu'au bout de vingt-cinq minutes
 
 `fuzz/` vit hors du workspace, et pour une raison écrite dans son propre
-`Cargo.toml` : `cargo-fuzz` exige un nightly, le workspace est épinglé sur
-stable, et deux LLVM dans une même mesure de couverture ne se relisent pas.
+`Cargo.toml` : `cargo-fuzz` exigeait alors un nightly, le workspace était épinglé
+sur stable, et deux LLVM dans une même mesure de couverture ne se relisent pas.
+*(Depuis le 2026-12-04, le fuzz tourne sur la toolchain épinglée sous
+`RUSTC_BOOTSTRAP=1` — ADR-207 du projet Air ; la séparation demeure pour ses
+autres raisons.)*
 
 **La conséquence n'était écrite nulle part : aucune commande ordinaire ne le
 compile.** Ni `cargo build --workspace`, ni `cargo clippy --workspace
@@ -6087,8 +6090,8 @@ et l'y ajouter ferait entrer les règles du produit dans du code qui n'est jamai
 livré. Ce qui manquait n'était pas du style, c'était la compilation. On vérifie ce
 qui manquait, et rien de plus.
 
-**Et cela ne demande ni nightly ni `cargo-fuzz`** : leur nécessité tient à
-l'INSTRUMENTATION, pas au typage. `cargo check` tourne sur la toolchain épinglée,
+**Et cela ne demande ni nightly ni `cargo-fuzz`** *(ni, depuis le 2026-12-04,
+`RUSTC_BOOTSTRAP=1`)* : leur nécessité tient à l'INSTRUMENTATION, pas au typage. `cargo check` tourne sur la toolchain épinglée,
 en une seconde, et cette barrière peut donc vivre dans le job de vérification
 ordinaire plutôt que dans celui du fuzz.
 
