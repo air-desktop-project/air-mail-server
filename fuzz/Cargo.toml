@@ -1,20 +1,21 @@
 # Crate de fuzzing d'air-mail-server (cargo-fuzz). **HORS du workspace**, et pour
 # une raison précise.
 #
-# `cargo-fuzz` exige un nightly. Le workspace, lui, est épinglé sur stable 1.99.0
-# en version exacte (cf. `../rust-toolchain.toml`). Deux toolchains dans un même
-# workspace, ce sont deux LLVM — et les profils de couverture que l'un écrit,
-# l'autre ne sait pas les relire. Le gate de C2 ne pourrait plus conclure.
+# Elle y a été mise quand `cargo-fuzz` tournait sur un nightly ROULANT, alors que
+# le workspace était épinglé sur stable : deux toolchains, deux LLVM, et des
+# profils de couverture que l'un écrit et que l'autre ne relit pas.
 #
-# La séparation résout cela sans compromis : cette crate a son propre `Cargo.lock`,
-# n'entre pas dans la mesure de couverture, ne participe pas au `Cargo.lock` du
-# produit, et rien de ce qu'elle tire n'est jamais livré.
+# DEPUIS LE 2026-12-04 (ADR-207 du projet Air, D6), le nightly a disparu : cette
+# crate se construit avec la toolchain épinglée du dépôt (`../rust-toolchain.toml`,
+# que rustup trouve en remontant l'arborescence), et les options instables des
+# sanitizers (`-Zsanitizer`) y sont permises par `RUSTC_BOOTSTRAP=1` — posé par
+# `scripts/check-fuzz.sh`, et à poser à la main pour un lancement manuel.
 #
-# Le nightly employé ici est ROULANT, et c'est acceptable ICI seulement : rien n'y
-# est livré, et aucun profil de couverture n'en sort qui devrait s'accorder avec un
-# autre. C'est exactement la distinction que `../rust-toolchain.toml` établit.
+# La séparation demeure pour ses autres raisons : cette crate a son propre
+# `Cargo.lock`, n'entre pas dans la mesure de couverture, ne participe pas au
+# `Cargo.lock` du produit, et rien de ce qu'elle tire n'est jamais livré.
 #
-# Lancement : `cargo +nightly fuzz run <cible>` (cf. README.md).
+# Lancement : `RUSTC_BOOTSTRAP=1 cargo fuzz run <cible>` (cf. README.md).
 
 [package]
 name = "air-mail-server-fuzz"

@@ -83,13 +83,16 @@ members = [
     "crates/ams-admin-options",
 ]
 
-# `fuzz/` est une crate cargo-fuzz HORS de ce workspace, et pas par commodité :
-# `cargo-fuzz` exige un nightly, tandis que ce workspace est épinglé sur stable
-# 1.99.0 en version exacte. Deux toolchains, ce sont deux LLVM, et les profils de
-# couverture que l'un écrit, l'autre ne sait pas les relire — le gate de C2 ne
-# pourrait plus conclure. La crate a donc son propre `Cargo.lock`, n'entre ni dans
-# la mesure de couverture ni dans le lock du produit, et rien de ce qu'elle tire
-# n'est jamais livré. Lancement : `cargo +nightly fuzz run <cible>` (fuzz/README.md).
+# `fuzz/` est une crate cargo-fuzz HORS de ce workspace. Elle y a été mise quand
+# `cargo-fuzz` tournait sur un nightly roulant, alors que ce workspace était
+# épinglé sur stable : deux toolchains, deux LLVM, et des profils de couverture
+# que l'un écrit et que l'autre ne relit pas. Depuis le 2026-12-04 (ADR-207 du
+# projet Air), le fuzz tourne sur la MÊME version épinglée, sous
+# `RUSTC_BOOTSTRAP=1` — cette raison-là est tombée. La séparation demeure pour
+# les autres : la crate a son propre `Cargo.lock`, n'entre ni dans la mesure de
+# couverture ni dans le lock du produit, et rien de ce qu'elle tire n'est jamais
+# livré. La réintégrer serait une décision distincte, non prise ici.
+# Lancement : `RUSTC_BOOTSTRAP=1 cargo fuzz run <cible>` (fuzz/README.md).
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -101,7 +104,8 @@ edition = "2024"
 # Égale au `channel` de `rust-toolchain.toml`. Les deux doivent bouger ensemble :
 # ce champ fait échouer le build avec un message clair si quelqu'un compile avec
 # une toolchain plus ancienne que celle sur laquelle le projet est vérifié.
-rust-version = "1.99.0"
+# AUCUN CONTRÔLE ne vérifie aujourd'hui cette égalité : elle se tient à la main.
+rust-version = "1.100.1"
 license = "MPL-2.0"
 authors = ["air-mail-server contributors"]
 repository = "https://github.com/air-desktop-project/air-mail-server"

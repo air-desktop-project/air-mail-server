@@ -347,10 +347,13 @@ jobs:
   # attrape la panique qu'un changement vient d'introduire sur un chemin déjà
   # connu, et rien de plus. Une vraie campagne se lance à la main (fuzz/README).
   #
-  # Le nightly employé ici est ROULANT, à rebours du pin exact du workspace — et
-  # c'est acceptable ICI seulement : `fuzz/` vit hors du workspace, rien n'en est
-  # livré, et aucun profil de couverture n'en sort qui doive s'accorder avec un
-  # autre. C'est exactement la distinction que `rust-toolchain.toml` établit.
+  # PLUS DE NIGHTLY, ET C'EST UNE DÉCISION (ADR-207 du projet Air, D6). Ce job
+  # installait un nightly ROULANT — une troisième version de Rust, différente
+  # chaque jour, à rebours du pin exact du workspace. Il tourne désormais sur la
+  # toolchain épinglée (`rust-toolchain.toml`, 1.100.1), et les options
+  # instables des sanitizers sont permises par `RUSTC_BOOTSTRAP=1`, que
+  # `scripts/check-fuzz.sh` pose sur ses seuls appels à `cargo fuzz` — le même
+  # script en local et ici, donc la même permission, nommée une fois.
   fuzz:
     name: smoke-fuzz (C3)
     runs-on: ubuntu-26.04
@@ -362,8 +365,10 @@ jobs:
       # vérification l'appelle. Le laisser ici aussi ferait deux endroits qui
       # disent la même chose — et c'est le second, celui qu'on oublie, qui finit
       # par diverger.
-      - name: Nightly, pour cargo-fuzz seulement
-        run: rustup toolchain install nightly --profile minimal
+      - name: Toolchain épinglée
+        run: |
+          rustup show active-toolchain
+          rustc --version
 
       - uses: taiki-e/install-action@v2
         with:

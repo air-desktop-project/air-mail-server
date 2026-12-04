@@ -7,17 +7,27 @@
 # l'amont qui a bougé.
 #
 # Ce projet vise le portage ultérieur vers le stack Air (cf. README, « Portage »).
-# Air épingle un nightly daté parce que sa cible JSON custom l'exige ; ici rien ne
-# l'exige, donc on reste sur stable — la contrainte la plus faible qui suffit.
 #
-# 1.99.0 DEPUIS LE 2026-10-08, et c'est la version de référence de tous les
-# projets (décision de Thierry). Sortie le 1er octobre 2026, elle stabilise les
-# DÉFINITIONS de fonctions variadiques à l'ABI C — jusque-là Rust savait
-# seulement en appeler. Ce dépôt ne s'en sert pas encore ; ce qui compte est
-# qu'il n'y ait pas DEUX versions de référence dans la maison.
+# 1.100.1 DEPUIS LE 2026-12-04, en application d'ADR-207 du projet Air : Air, AMS
+# et les deux dépôts d'ASL épinglent la MÊME version stable exacte. La décision du
+# 2026-10-08 (« une seule version de référence pour tous les projets ») n'était
+# vraie qu'à moitié : AMS était sur 1.99.0 publiée, Air et ASL sur un nightly de
+# la même génération — deux compilateurs. La 1.99.0 portait en outre une
+# miscompilation des retours `bool` des fonctions `extern "C"` sur x86_64
+# (rust-lang/rust#163911), corrigée en 1.99.1.
+#
+# Le CODE de ce dépôt n'emploie aucune fonction instable : il est sur stable au
+# sens plein. Seul l'OUTIL de fuzz (`fuzz/`, hors du workspace, rien n'en est
+# livré) passe des options instables — les sanitizers de cargo-fuzz — et il le
+# fait sur CETTE MÊME version, sous `RUSTC_BOOTSTRAP=1` posé par
+# `scripts/check-fuzz.sh` seulement (ADR-207 D6). Aucun nightly, ni daté ni
+# roulant, ne reste dans ce dépôt.
+#
+# `rust-version` du `Cargo.toml` racine répète cette version : les deux bougent
+# ensemble.
 
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
 # `llvm-tools-preview` : exigé par `cargo llvm-cov`, qui outille le 100 % de
 # couverture de C2. Une seule toolchain, donc un seul LLVM : deux versions
 # produiraient des profils que l'autre ne sait pas relire, et la mesure ne

@@ -2598,8 +2598,9 @@ ce que ces contrôles valent honnêtement, et ce qu'ils n'attrapent pas.
 
 ## Construire
 
-La toolchain est épinglée dans `rust-toolchain.toml` (**Rust 1.99.0**, stable —
-la version de référence de tous les projets de la maison depuis le 2026-10-08).
+La toolchain est épinglée dans `rust-toolchain.toml` (**Rust 1.100.1**, stable —
+la même pour Air, AMS et ASL depuis le 2026-12-04, en application d'ADR-207 du
+projet Air).
 `rustup` la sélectionne tout seul dans ce répertoire.
 
 ```sh
@@ -2649,9 +2650,11 @@ jobs indépendants : la vérification du code (les quatre commandes ci-dessus, s
 
 ### Fuzzing (C3)
 
-`fuzz/` est une crate `cargo-fuzz` **hors du workspace** : elle exige un nightly,
-que le pin exact du workspace n'admet pas — deux LLVM produisent des profils de
-couverture mutuellement illisibles. **Soixante-six cibles** — le compte se lit
+`fuzz/` est une crate `cargo-fuzz` **hors du workspace** (son `Cargo.toml` dit
+pourquoi). Elle tourne sur la **même toolchain épinglée** que le workspace ; les
+options instables des sanitizers y sont permises par `RUSTC_BOOTSTRAP=1`, posé
+par `scripts/check-fuzz.sh` — **aucun nightly** depuis le 2026-12-04.
+**Soixante-six cibles** — le compte se lit
 dans `fuzz/Cargo.toml`, et `check-fuzz.sh` refuse de tourner si sa liste, celle
 du manifeste et le tableau de `fuzz/README.md` ne coïncident pas. **Trois cent cinquante-deux propriétés énoncées** — `grep -hE '^//! [0-9]+\.'
 fuzz/fuzz_targets/*.rs | wc -l` —, dont un **aller-retour** sur l'encodeur de
