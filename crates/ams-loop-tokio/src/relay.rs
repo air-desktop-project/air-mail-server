@@ -46,7 +46,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::connection::lire;
-use crate::resolver::{Mx, Resolver};
+use crate::resolver::{Mx, Resolver, Tlsa};
 
 /// Un relais de sortie : tout ce qui part passe par lui.
 ///
@@ -346,8 +346,10 @@ impl Relay {
                     SocketAddr::new(adresse, relais.port),
                     message,
                     None,
-                    // `sts` vaut ici « le chiffrement est exigé ». Il l'est.
-                    true,
+                    // Le chiffrement est exigé jusqu'au relais. La
+                    // configuration qui le vérifie est la sienne, choisie dans
+                    // `monter` avant toute autre.
+                    Exigence::Chiffrement,
                     relais.implicit_tls,
                 )
                 .await;
@@ -430,7 +432,21 @@ impl Relay {
             // **LE `TLSA` SE CHERCHE PAR SERVEUR, PAS PAR DOMAINE** (§3.1 de
             // RFC 7672) : c'est le nom du `MX` qui publie, et deux serveurs d'un
             // même domaine peuvent porter deux certificats.
-            let dane = self.dane_pour(hote, mx_authentique).await;
+            let (dane, chiffrement) = match self.dane_pour(hote, mx_authentique).await {
+                // **UNE PANNE DE RÉSOLUTION `TLSA` FERME CE SERVEUR** (§2.1.2
+                // de RFC 7672) : on ne sait pas ce que le domaine a publié, et
+                // remettre en opportuniste laisserait à qui a provoqué la panne
+                // le choix de nous faire parler en clair. Il est traité comme
+                // injoignable : on passe au suivant, et sans suivant la remise
+                // est ajournée.
+                Dane::Panne => {
+                    issue = RelayOutcome::Unreachable;
+                    continue;
+                }
+                Dane::Opportuniste => (None, false),
+                Dane::Chiffrement => (None, true),
+                Dane::Authentification(configuration) => (Some(configuration), false),
+            };
             // **DANE L'EMPORTE** (§2 de RFC 8461). Quand un domaine publie les
             // deux, c'est celui dont la confiance ne passe par aucun tiers qui
             // décide, et MTA-STS n'est même pas consulté.
@@ -445,7 +461,13 @@ impl Relay {
                 issue = RelayOutcome::PolicyMismatch;
                 continue;
             }
-            let exige = sts == Consigne::Exige;
+            // MTA-STS en `enforce` vérifie le certificat, ce qui contient le
+            // chiffrement ; un jeu `TLSA` inutilisable n'exige que le second.
+            let exigence = match (sts, chiffrement) {
+                (Consigne::Exige, _) => Exigence::MtaSts,
+                (_, true) => Exigence::Chiffrement,
+                (_, false) => Exigence::Aucune,
+            };
             for adresse in self.resolveur.addresses(hote.as_bytes()).await {
                 issue = self
                     .send_to_avec(
@@ -453,7 +475,7 @@ impl Relay {
                         SocketAddr::new(adresse, self.port),
                         message,
                         dane.as_ref(),
-                        exige,
+                        exigence,
                     )
                     .await;
                 // **ON CONSIGNE CHAQUE ESSAI, RÉUSSI COMME MANQUÉ.** §4.2 exige
@@ -568,37 +590,41 @@ impl Relay {
         sts.policy_for(domaine, maintenant).await
     }
 
-    /// Ce que DANE exige de ce serveur, s'il exige quelque chose.
+    /// Ce que DANE exige de ce serveur (§2.2 de RFC 7672).
     ///
-    /// `None` veut dire « rien » : pas de `TLSA`, une réponse non authentifiée,
-    /// ou un jeu dont aucun enregistrement n'est utilisable (§2.2 de RFC 7672).
-    /// La remise est alors opportuniste, exactement comme avant.
+    /// [`Dane::Opportuniste`] : pas de `TLSA`, une réponse non authentifiée, ou
+    /// un `MX` non authentifié — la remise est alors ce qu'elle était.
+    /// [`Dane::Chiffrement`] : un jeu authentifié dont aucun enregistrement
+    /// n'est utilisable — un `RDATA` malformé compris. [`Dane::Authentification`] :
+    /// au moins un utilisable. [`Dane::Panne`] : la question a échoué.
     ///
     /// **LES DEUX RÉPONSES DOIVENT ÊTRE AUTHENTIQUES**, celle du `MX` comme
     /// celle du `TLSA`. Un `MX` qu'un tiers a pu réécrire désignerait un serveur
     /// qu'il a choisi, dont le `TLSA` serait le sien : la chaîne doit être signée
     /// d'un bout à l'autre, ou elle ne vaut rien.
-    async fn dane_pour(
-        &self,
-        hote: &str,
-        mx_authentique: bool,
-    ) -> Option<Arc<rustls::ClientConfig>> {
+    async fn dane_pour(&self, hote: &str, mx_authentique: bool) -> Dane {
         if !mx_authentique {
-            return None;
+            return Dane::Opportuniste;
         }
         let nom = std::format!("{}{hote}", ams_dane::SMTP_PREFIX);
-        let (rdata, authentique) = self.resolveur.tlsa(nom.as_bytes()).await;
-        if !authentique {
-            return None;
+        let (rdata, authentique) = match self.resolveur.tlsa(nom.as_bytes()).await {
+            Tlsa::Reponse { rdata, authentique } => (rdata, authentique),
+            Tlsa::Absent => return Dane::Opportuniste,
+            Tlsa::Panne => return Dane::Panne,
+        };
+        // **L'EXIGENCE SE LIT SUR LES `RDATA` BRUTS**, pas sur ce qui s'en
+        // décode : un `RDATA` malformé dans une réponse signée est un
+        // enregistrement inutilisable, et l'écarter ferait d'un jeu
+        // entièrement malformé un jeu vide — donc une remise opportuniste.
+        let exigence =
+            ams_dane::Requirement::from_rdata(rdata.iter().map(Vec::as_slice), authentique);
+        match exigence {
+            ams_dane::Requirement::Opportunistic => Dane::Opportuniste,
+            ams_dane::Requirement::Encrypt => Dane::Chiffrement,
+            ams_dane::Requirement::Authenticate => {
+                Dane::Authentification(Arc::new(ams_tls::dane_config(rdata)))
+            }
         }
-        let records: Vec<ams_dane::Tlsa<'_>> = rdata
-            .iter()
-            .filter_map(|octets| ams_dane::Tlsa::parse(octets))
-            .collect();
-        if !ams_dane::Set::from_records(records, true).engage() {
-            return None;
-        }
-        Some(Arc::new(ams_tls::dane_config(rdata)))
     }
 
     /// Remet un message à un serveur nommé, à une adresse donnée.
@@ -612,7 +638,8 @@ impl Relay {
         adresse: SocketAddr,
         message: &Outgoing<'_>,
     ) -> RelayOutcome {
-        self.send_to_avec(hote, adresse, message, None, false).await
+        self.send_to_avec(hote, adresse, message, None, Exigence::Aucune)
+            .await
     }
 
     /// Le corps de [`Relay::send_to`], avec ce que DANE exige.
@@ -626,9 +653,9 @@ impl Relay {
         adresse: SocketAddr,
         message: &Outgoing<'_>,
         dane: Option<&Arc<rustls::ClientConfig>>,
-        sts: bool,
+        exigence: Exigence,
     ) -> RelayOutcome {
-        self.send_to_complet(hote, adresse, message, dane, sts, false)
+        self.send_to_complet(hote, adresse, message, dane, exigence, false)
             .await
     }
 
@@ -643,7 +670,7 @@ impl Relay {
         adresse: SocketAddr,
         message: &Outgoing<'_>,
         dane: Option<&Arc<rustls::ClientConfig>>,
-        sts: bool,
+        exigence: Exigence,
         implicite: bool,
     ) -> RelayOutcome {
         let Some(corps) = farcir(message.body) else {
@@ -664,7 +691,10 @@ impl Relay {
             // qui n'annonce pas `STARTTLS` alors que son domaine a publié est
             // soit en panne, soit déclassé par un tiers ; dans les deux cas on
             // n'émet pas.
-            require_tls: self.exige_tls || dane.is_some() || sts,
+            //
+            // **UN JEU `TLSA` AUTHENTIFIÉ MAIS INUTILISABLE L'EXIGE AUSSI**
+            // (§2.2) : `Exigence::Chiffrement`, sans authentification.
+            require_tls: self.exige_tls || dane.is_some() || exigence != Exigence::Aucune,
             credentials: self.identifiants_du_relais(),
             implicit_tls: implicite,
         }) else {
@@ -717,7 +747,7 @@ impl Relay {
         {
             Suite::Fini(issue) => issue,
             Suite::Monter => {
-                self.monter(flux, hote, &mut client, &corps, tampon, dane, sts)
+                self.monter(flux, hote, &mut client, &corps, tampon, dane, exigence)
                     .await
             }
         };
@@ -754,7 +784,7 @@ impl Relay {
         clippy::too_many_arguments,
         reason = "les trois configurations TLS possibles — opportuniste, DANE et \
                   MTA-STS — se décident ici, et les rassembler dans une structure \
-                  ne dirait rien de plus qu'un booléen et une option"
+                  ne dirait rien de plus qu'une exigence et une option"
     )]
     async fn monter(
         &self,
@@ -764,7 +794,7 @@ impl Relay {
         corps: &[u8],
         mut tampon: Vec<u8>,
         dane: Option<&Arc<rustls::ClientConfig>>,
-        sts: bool,
+        exigence: Exigence,
     ) -> RelayOutcome {
         let Ok(nom) = ServerName::try_from(hote.to_string()) else {
             // Un `MX` qui n'est pas un nom de domaine ne se joint pas en TLS, et
@@ -779,7 +809,15 @@ impl Relay {
         // **ET MTA-STS EN EXIGE UNE TROISIÈME**, quand un domaine l'applique :
         // la vérification ORDINAIRE de la WebPKI, contre les autorités que
         // l'exploitant a nommées et pour le nom du `MX`. DANE passe avant.
-        let sous_politique = if sts { self.sts.as_ref() } else { None };
+        //
+        // `Exigence::Chiffrement` n'en demande aucune : l'opportuniste, qui
+        // chiffre sans vérifier, est ce que §2.2 de RFC 7672 exige d'un jeu
+        // `TLSA` inutilisable.
+        let sous_politique = if exigence == Exigence::MtaSts {
+            self.sts.as_ref()
+        } else {
+            None
+        };
         // **ET UN RELAIS DE SORTIE PASSE AVANT TOUT LE RESTE.** On lui présente
         // un mot de passe ; l'opportuniste, qui accepte n'importe quel
         // certificat, ne convient pas. Le `STARTTLS` d'un 587 doit vérifier
@@ -951,6 +989,32 @@ fn cause_de(issue: &RelayOutcome, dane: bool) -> Option<ams_tlsrpt::ResultType> 
         | RelayOutcome::RelayAuth
         | RelayOutcome::Unsendable => None,
     }
+}
+
+/// Ce que DANE décide pour un serveur (§2.1.2 et §2.2 de RFC 7672).
+enum Dane {
+    /// Rien au titre de DANE : la remise est ce qu'elle était.
+    Opportuniste,
+    /// Un jeu authentifié dont aucun enregistrement n'est utilisable : le
+    /// chiffrement est obligatoire, l'authentification ne l'est pas.
+    Chiffrement,
+    /// La configuration TLS qui EXIGE un `TLSA` satisfait.
+    Authentification(Arc<rustls::ClientConfig>),
+    /// La question `TLSA` a échoué : on ne remet pas à ce serveur.
+    Panne,
+}
+
+/// Ce qu'une remise exige du chiffrement, DANE authentifiant mis à part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exigence {
+    /// Rien : chiffrement opportuniste, sauf `exige_tls`.
+    Aucune,
+    /// Le chiffrement, sans vérification du certificat — un jeu `TLSA`
+    /// inutilisable, ou le relais de sortie (qui vérifie avec sa propre
+    /// configuration).
+    Chiffrement,
+    /// MTA-STS en `enforce` : chiffrement ET vérification WebPKI.
+    MtaSts,
 }
 
 /// Ce que la politique MTA-STS d'un domaine dit d'un de ses serveurs.

@@ -130,6 +130,19 @@ fn tlsa_qui_ne_correspond_a_rien() -> std::vec::Vec<u8> {
 
 /// Monte un serveur qui annonce `STARTTLS`, et rend ce qu'il a reçu.
 async fn serveur(chiffrement: Arc<rustls::ServerConfig>) -> (std::net::SocketAddr, Cahier) {
+    serveur_avec(Some(chiffrement)).await
+}
+
+/// Monte un serveur qui n'annonce PAS `STARTTLS` — ce que voit un remetteur
+/// dont un tiers sur le chemin a retiré l'annonce — et rend ce qu'il a reçu en
+/// clair.
+async fn serveur_sans_starttls() -> (std::net::SocketAddr, Cahier) {
+    serveur_avec(None).await
+}
+
+async fn serveur_avec(
+    chiffrement: Option<Arc<rustls::ServerConfig>>,
+) -> (std::net::SocketAddr, Cahier) {
     let ecouteur = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
     let adresse = ecouteur.local_addr().expect("adresse");
     let cahier = Cahier::default();
@@ -142,13 +155,13 @@ async fn serveur(chiffrement: Arc<rustls::ServerConfig>) -> (std::net::SocketAdd
                 config: Config::new(b"mx.eux.test", 100, 10_485_760, Limits::DEFAULT)
                     .expect("configurable")
                     .with_capabilities(Capabilities {
-                        starttls: true,
+                        starttls: chiffrement.is_some(),
                         auth: false,
                         dsn: false,
                     }),
                 guard: &garde,
                 timeouts: Timeouts::default(),
-                tls: Some(Arc::clone(&chiffrement)),
+                tls: chiffrement.as_ref().map(Arc::clone),
                 spf: None,
                 dkim: None,
                 dmarc: None,
@@ -431,4 +444,169 @@ async fn sans_tlsa_la_remise_reste_opportuniste() {
     );
     assert!(!rapporte.contains("\"tlsa\""), "{rapporte:.400}");
     let _ = std::fs::remove_dir_all(&dossier);
+}
+
+/// Le domaine d'essai, dont le `TLSA` du `MX` est `tlsa`, servi SIGNÉ.
+fn zone_avec(tlsa: Enregistrement) -> std::vec::Vec<(std::string::String, Enregistrement)> {
+    let mut table = zone(None);
+    table.push((std::string::String::from("_25._tcp.mx.eux.test"), tlsa));
+    table
+}
+
+/// **UNE PANNE DE RÉSOLUTION `TLSA` NE FAIT PAS PARLER EN CLAIR** (§2.1.2 de
+/// RFC 7672).
+///
+/// Le `MX` est authentique, la question `TLSA` échoue, et le pair n'annonce
+/// pas `STARTTLS`. Rendre la panne comme une absence ferait remettre en
+/// opportuniste, donc EN CLAIR : la remise doit au contraire être ajournée, et
+/// le serveur ne rien recevoir.
+#[tokio::test]
+async fn une_panne_tlsa_ne_fait_pas_remettre_en_clair() {
+    let (adresse, recu) = serveur_sans_starttls().await;
+    let dns = resolveur_courrier_signe(zone_avec(Enregistrement::TlsaEnPanne), true).await;
+    let remetteur = remetteur(dns, adresse.port());
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert_eq!(
+        issue,
+        RelayOutcome::Unreachable,
+        "une panne `TLSA` doit rendre le serveur injoignable, donc ajourner"
+    );
+    assert!(
+        recu.0.lock().expect("verrou").is_empty(),
+        "le message est parti en clair malgré une panne `TLSA`"
+    );
+}
+
+/// **ET LA PANNE FERME CE SERVEUR MÊME QUAND IL SAIT CHIFFRER** : on ne sait
+/// pas ce que le domaine a publié, donc pas quel certificat il faudrait
+/// exiger.
+#[tokio::test]
+async fn une_panne_tlsa_ferme_le_serveur() {
+    let Some(atelier) = materiel("dane-panne") else {
+        return;
+    };
+    let (adresse, recu) = serveur(Arc::clone(&atelier.tls)).await;
+    let dns = resolveur_courrier_signe(zone_avec(Enregistrement::TlsaEnPanne), true).await;
+    let remetteur = remetteur(dns, adresse.port());
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert_eq!(issue, RelayOutcome::Unreachable, "{issue:?}");
+    assert!(recu.0.lock().expect("verrou").is_empty());
+}
+
+/// Un `TLSA` bien formé, mais d'usage `PKIX-EE(1)` : inutilisable pour SMTP
+/// (§3.1.3 de RFC 7672).
+fn tlsa_pkix() -> std::vec::Vec<u8> {
+    let mut rdata = std::vec![1_u8, 1, 1];
+    rdata.extend_from_slice(&[0xAA; 32]);
+    rdata
+}
+
+/// **UN JEU AUTHENTIFIÉ INUTILISABLE EXIGE LE CHIFFREMENT** (§2.2 de RFC 7672) :
+/// un pair qui n'annonce pas `STARTTLS` ne reçoit rien.
+///
+/// Trois jeux : un usage inconnu, un `RDATA` malformé — qu'un décodage écartait
+/// en silence, faisant d'un jeu présent un jeu vide —, et les deux ensemble.
+#[tokio::test]
+async fn un_jeu_inutilisable_refuse_le_clair() {
+    for (nom, rdata) in [
+        ("pkix", std::vec![tlsa_pkix()]),
+        ("malforme", std::vec![std::vec![3_u8, 1]]),
+        ("les-deux", std::vec![tlsa_pkix(), std::vec![3_u8, 1, 1]]),
+    ] {
+        let (adresse, recu) = serveur_sans_starttls().await;
+        let mut table = zone(None);
+        for un in rdata {
+            table.push((
+                std::string::String::from("_25._tcp.mx.eux.test"),
+                Enregistrement::Tlsa(un),
+            ));
+        }
+        let dns = resolveur_courrier_signe(table, true).await;
+        let remetteur = remetteur(dns, adresse.port());
+
+        let destinataires = std::vec![std::string::String::from("marie@example.com")];
+        let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+        assert_eq!(issue, RelayOutcome::NoEncryption, "{nom} : {issue:?}");
+        assert!(
+            recu.0.lock().expect("verrou").is_empty(),
+            "{nom} : le message est parti en clair"
+        );
+    }
+}
+
+/// **ET IL N'EXIGE PAS D'AUTHENTIFIER** : un pair qui chiffre reçoit le
+/// message, quel que soit son certificat — chiffré, non authentifié.
+#[tokio::test]
+async fn un_jeu_inutilisable_remet_chiffre_sans_authentifier() {
+    let Some(atelier) = materiel("dane-inutilisable") else {
+        return;
+    };
+    let (adresse, recu) = serveur(Arc::clone(&atelier.tls)).await;
+    let dns = resolveur_courrier_signe(zone_avec(Enregistrement::Tlsa(tlsa_pkix())), true).await;
+    let remetteur = remetteur(dns, adresse.port());
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                encrypted: true,
+                authenticated: false,
+                ..
+            }
+        ),
+        "attendu : remis chiffré, non authentifié — {issue:?}"
+    );
+    assert!(!recu.0.lock().expect("verrou").is_empty());
+}
+
+/// **SANS `TLSA` NI `STARTTLS`, LA REMISE RESTE OPPORTUNISTE** : le témoin des
+/// deux épreuves en clair ci-dessus. Sans lui, un remetteur qui refuserait
+/// TOUT pair sans `STARTTLS` les passerait aussi.
+#[tokio::test]
+async fn sans_tlsa_un_pair_sans_starttls_recoit_en_clair() {
+    let (adresse, recu) = serveur_sans_starttls().await;
+    let dns = resolveur_courrier_signe(zone(None), true).await;
+    let remetteur = remetteur(dns, adresse.port());
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                encrypted: false,
+                ..
+            }
+        ),
+        "{issue:?}"
+    );
+    assert!(!recu.0.lock().expect("verrou").is_empty());
+}
+
+/// **UNE RÉPONSE `TLSA` NON AUTHENTIFIÉE (« insecure ») RESTE OPPORTUNISTE**,
+/// même inutilisable : c'est l'autre moitié de §2.2, et elle ne doit pas
+/// changer.
+#[tokio::test]
+async fn un_jeu_inutilisable_non_authentifie_reste_opportuniste() {
+    let (adresse, recu) = serveur_sans_starttls().await;
+    let dns =
+        resolveur_courrier_signe(zone_avec(Enregistrement::TlsaNonSigne(tlsa_pkix())), true).await;
+    let remetteur = remetteur(dns, adresse.port());
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(matches!(issue, RelayOutcome::Delivered { .. }), "{issue:?}");
+    assert!(!recu.0.lock().expect("verrou").is_empty());
 }
