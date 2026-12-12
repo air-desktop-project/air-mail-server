@@ -28,8 +28,8 @@
 
 mod commun;
 
-use ams_loop_tokio::{Resolver, Sts};
-use commun::{Enregistrement, resolveur_courrier};
+use ams_loop_tokio::{Outgoing, Relay, RelayOutcome, Resolver, Sts};
+use commun::{Enregistrement, ecouteurs, resolveur_courrier, resolveur_courrier_signe, servir};
 use core::time::Duration;
 use std::path::PathBuf;
 use std::process::Command;
@@ -84,6 +84,12 @@ impl Drop for Autorite {
 /// Rend `None` si `openssl` n'est pas là ou refuse : le test se saute alors, en
 /// le disant. Un essai qui échouerait faute d'outil accuserait le produit.
 fn autorite(cas: &str, nom: &str) -> Option<Autorite> {
+    autorite_pour(cas, &[nom])
+}
+
+/// La même, mais un certificat qui porte TOUS les `noms` en `subjectAltName`.
+fn autorite_pour(cas: &str, noms: &[&str]) -> Option<Autorite> {
+    let nom = *noms.first()?;
     let repertoire = std::env::temp_dir().join(std::format!(
         "ams-mtasts-{cas}-{}-{:?}",
         std::process::id(),
@@ -101,7 +107,12 @@ fn autorite(cas: &str, nom: &str) -> Option<Autorite> {
     let cert_der = repertoire.join("hote.der");
     let cle_der = repertoire.join("hote.p8");
     let extensions = repertoire.join("ext.cnf");
-    std::fs::write(&extensions, std::format!("subjectAltName=DNS:{nom}\n")).ok()?;
+    let alternatifs: Vec<String> = noms.iter().map(|un| std::format!("DNS:{un}")).collect();
+    std::fs::write(
+        &extensions,
+        std::format!("subjectAltName={}\n", alternatifs.join(",")),
+    )
+    .ok()?;
 
     let ok = |commande: &mut Command| commande.output().ok().is_some_and(|s| s.status.success());
 
@@ -480,4 +491,103 @@ async fn sans_hote_de_politique_rien_ne_se_connecte() {
         "la recherche a duré {:?} — elle a dû tenter une connexion",
         debut.elapsed()
     );
+}
+
+/// **`enforce` : UN MX QUI ÉCHOUE LA VÉRIFICATION WebPKI CÈDE AU SUIVANT** (§5.1
+/// de RFC 8461 : « If a candidate fails validation, continue to the next
+/// candidate (if there is one). »).
+///
+/// La politique nomme `mx1` et `mx2`. `mx1` présente un certificat à son nom,
+/// mais signé d'une autorité que le remetteur ne croit pas : il ne reçoit rien.
+/// `mx2` présente un certificat de l'autorité crue : il reçoit, chiffré.
+#[tokio::test]
+async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
+    let Some(crue) = autorite_pour("crue", &["mta-sts.eux.test", "mx2.eux.test"]) else {
+        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer d'autorité.");
+        return;
+    };
+    let Some(inconnue) = autorite("inconnue", "mx1.eux.test") else {
+        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer d'autorité.");
+        return;
+    };
+    let politique = "version: STSv1\nmode: enforce\nmx: mx1.eux.test\nmx: mx2.eux.test\n\
+                     max_age: 86400\n";
+    let https = hote(Arc::clone(&crue.serveur), deux_cents(politique)).await;
+    let Some((port, ouverts)) = ecouteurs(&[[127, 0, 0, 1], [127, 0, 0, 2]]).await else {
+        return;
+    };
+    let mut ouverts = ouverts.into_iter();
+    let (Some(sur_un), Some(sur_deux)) = (ouverts.next(), ouverts.next()) else {
+        return;
+    };
+    let (_, recu2) = servir(sur_un, Some(Arc::clone(&crue.serveur)));
+    let (_, recu1) = servir(sur_deux, Some(Arc::clone(&inconnue.serveur)));
+
+    let table = std::vec![
+        (
+            String::from("eux.test"),
+            Enregistrement::Mx(10, "mx1.eux.test")
+        ),
+        (
+            String::from("eux.test"),
+            Enregistrement::Mx(20, "mx2.eux.test")
+        ),
+        (
+            String::from("mx1.eux.test"),
+            Enregistrement::A([127, 0, 0, 2])
+        ),
+        (
+            String::from("mx2.eux.test"),
+            Enregistrement::A([127, 0, 0, 1])
+        ),
+        (
+            String::from("_mta-sts.eux.test"),
+            Enregistrement::Txt("v=STSv1; id=1"),
+        ),
+        (
+            String::from("mta-sts.eux.test"),
+            Enregistrement::A([127, 0, 0, 1])
+        ),
+    ];
+    // Réponses NON authentifiées : DANE ne s'engage pas, MTA-STS décide.
+    let dns = resolveur_courrier_signe(table, false).await;
+    let sts = monter(
+        &crue.ca_der,
+        dns,
+        https.port(),
+        crue.repertoire.join("cache"),
+    )
+    .await;
+    let remetteur = Relay::new(
+        Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
+        Arc::new(ams_tls::relay_config()),
+        String::from("mail.nous.test"),
+        false,
+        Duration::from_secs(5),
+    )
+    .with_mtasts(Arc::new(sts))
+    .with_port(port);
+
+    let destinataires = std::vec![String::from("marie@example.com")];
+    let message = Outgoing {
+        sender: "nous@nous.test",
+        recipients: &destinataires,
+        body: b"From: nous@nous.test\r\nTo: marie@example.com\r\n\
+                Subject: essai MTA-STS\r\n\r\nBonjour.\r\n",
+        dsn: None,
+    };
+    let issue = remetteur.send("eux.test", &message).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                encrypted: true,
+                ..
+            }
+        ),
+        "attendu : remis à `mx2` — {issue:?}"
+    );
+    assert!(recu1.vide(), "`mx1` a reçu malgré un certificat refusé");
+    assert!(!recu2.vide(), "`mx2` n'a rien reçu");
 }
