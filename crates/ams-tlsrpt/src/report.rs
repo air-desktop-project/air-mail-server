@@ -72,6 +72,11 @@ pub enum ResultType {
     /// délai, réponse illisible (§4.3.2.1, « no valid records were returned
     /// from the recursive resolver »).
     DnssecInvalid,
+    /// Le jeu `TLSA` a été lu, et il est refusé tel quel : plus
+    /// d'enregistrements que la borne d'`air-dane` (`MAX_TLSA_RECORDS`), ou
+    /// une réponse « secure » sans enregistrement (§4.3.2.1, « a validation
+    /// error in the TLSA record associated with a DANE policy »).
+    TlsaInvalid,
 }
 
 impl ResultType {
@@ -88,6 +93,7 @@ impl ResultType {
             Self::CertificateExpired => "certificate-expired",
             Self::CertificateNotTrusted => "certificate-not-trusted",
             Self::DnssecInvalid => "dnssec-invalid",
+            Self::TlsaInvalid => "tlsa-invalid",
         }
     }
 }

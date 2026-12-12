@@ -14,7 +14,7 @@
 //!
 //! # ET IL FAUT UN VRAI CERTIFICAT
 //!
-//! Pour la même raison que `ams-tls/tests/materiel.rs` : `rustls` ne monte pas
+//! Pour la même raison que `air-tls/tests/materiel.rs` : `rustls` ne monte pas
 //! de configuration serveur sans paire valide, et rien dans ce dépôt ne sait en
 //! fabriquer une. Le test **échoue** au lieu de se sauter quand `openssl`
 //! manque — un test sauté ferait tomber le gate des 100 % (C2) quelques secondes
@@ -142,7 +142,13 @@ fn config_serveur(cert: &[u8], cle: &[u8], alpn: Vec<Vec<u8>>) -> Arc<ServerConf
     // **`quic_server_config`, ET NON `server_config`** : le fournisseur ordinaire
     // ne sait pas chiffrer un paquet QUIC, et c'est précisément ce que
     // `Reason::NoQuicSuite` reproche quand on l'oublie.
-    let mut config = ams_tls::quic_server_config(cert, cle).expect("la paire est bonne");
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        cert,
+        cle,
+    )
+    .expect("la paire est bonne");
     config.alpn_protocols = alpn;
     Arc::new(config)
 }
@@ -155,11 +161,13 @@ fn config_client(cert: &[u8], alpn: Vec<Vec<u8>>) -> Arc<ClientConfig> {
             .add(der.expect("certificat lisible"))
             .expect("racine ajoutable");
     }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ams_tls::provider_quic()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(racines)
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(air_tls::provider_quic(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(racines)
+    .with_no_client_auth();
     config.alpn_protocols = alpn;
     Arc::new(config)
 }
@@ -234,6 +242,10 @@ impl Client {
     /// Écoute ce que le serveur dit.
     fn ecouter(&mut self, octets: &[u8]) {
         if !octets.is_empty() {
+            #[expect(
+                deprecated,
+                reason = "client d'essai : la production passe par `read_hs_in_space`"
+            )]
             self.tls
                 .read_hs(octets)
                 .expect("le client accepte ce que le serveur dit");
@@ -359,7 +371,13 @@ fn un_fournisseur_sans_quic_se_refuse_a_la_construction() {
     let (_autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
 
     // Celle-ci monte sur le fournisseur ORDINAIRE — c'est la faute qu'on éprouve.
-    let mut config = ams_tls::server_config(&cert, &cle).expect("la paire est bonne");
+    let mut config = air_tls::server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
     config.alpn_protocols = std::vec![b"h3".to_vec()];
 
     let issue = Poignee::serveur(Arc::new(config), NOS_PARAMETRES.to_vec())
@@ -546,7 +564,13 @@ fn le_serveur_hello_part_en_initial() {
 fn une_autre_faute_de_configuration_ne_s_appelle_pas_no_quic_suite() {
     let atelier = atelier("early-data");
     let (_autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
     config.alpn_protocols = std::vec![b"h3".to_vec()];
     config.max_early_data_size = 5;
 
@@ -771,11 +795,13 @@ fn un_client_sans_suite_quic_se_refuse_a_la_construction() {
     // refuserait plus tard, par une phrase qu'on aurait dû chercher dans un
     // texte.
     // Celle-ci monte sur le fournisseur ORDINAIRE — c'est la faute qu'on éprouve.
-    let config = ClientConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(air_tls::provider(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(RootCertStore::empty())
+    .with_no_client_auth();
 
     let issue = Poignee::client(
         Arc::new(config),
@@ -791,11 +817,13 @@ fn une_autre_faute_de_configuration_cliente_ne_s_appelle_pas_no_quic_suite() {
     // Le fournisseur sait chiffrer QUIC ; c'est la taille de fragment qui est
     // absurde. **La faute doit se distinguer** : confondre les deux enverrait
     // chercher un fournisseur là où c'est un réglage qui est faux.
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ams_tls::provider_quic()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(air_tls::provider_quic(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(RootCertStore::empty())
+    .with_no_client_auth();
     config.max_fragment_size = Some(4);
 
     let issue = Poignee::client(

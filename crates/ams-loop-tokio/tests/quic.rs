@@ -66,8 +66,14 @@ async fn une_poignee_de_main_sur_une_vraie_socket() {
     let atelier = atelier("poignee");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -133,8 +139,14 @@ async fn du_bruit_sur_le_port_n_ouvre_rien() {
     let atelier = atelier("bruit");
     let (_autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -204,8 +216,14 @@ async fn un_flux_traverse_la_vraie_socket() {
     let atelier = atelier("flux");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -280,8 +298,14 @@ async fn une_faute_de_flux_ferme_sur_la_vraie_socket() {
     let atelier = atelier("faute-de-flux");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -422,8 +446,14 @@ async fn des_octets_d_application_font_l_aller_retour() {
     let atelier = atelier("echo");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -616,8 +646,14 @@ async fn une_requete_h3_traverse_toute_la_chaine() {
     let atelier = atelier("h3");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -712,8 +748,14 @@ async fn l_extinction_se_dit_au_client_avant_de_fermer() {
     let atelier = atelier("h3-extinction");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -849,8 +891,14 @@ async fn un_pair_banni_n_obtient_pas_de_poignee_de_main() {
     let atelier = atelier("banni");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -936,8 +984,14 @@ async fn la_borne_de_connexions_est_celle_qu_on_a_demandee() {
     let atelier = atelier("borne");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -1017,15 +1071,16 @@ fn config_cliente_bavarde(autorite: &[u8]) -> Arc<rustls::ClientConfig> {
             .add(der.expect("certificat lisible"))
             .expect("racine ajoutable");
     }
-    let mut config =
-        rustls::ClientConfig::builder_with_provider(Arc::new(ams_tls::provider_quic()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3")
-            .with_root_certificates(racines)
-            .with_no_client_auth();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(air_tls::provider_quic(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(racines)
+    .with_no_client_auth();
 
     // `h3` d'abord — c'est celui que l'écoute offre —, puis du lest.
-    let mut alpn = ams_tls::alpn_h3();
+    let mut alpn = air_tls::alpn_h3();
     for rang in 0..24_u8 {
         alpn.push(format!("lest-{rang:02}-{}", "x".repeat(48)).into_bytes());
     }
@@ -1059,8 +1114,14 @@ async fn un_client_hello_en_deux_paquets_monte_une_seule_connexion() {
     let atelier = atelier("hello-long");
     let (autorite, cert, cle) = materiel(atelier.chemin()).expect(SANS_OPENSSL);
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 

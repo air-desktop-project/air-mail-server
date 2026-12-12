@@ -94,7 +94,7 @@ deux fois, les deux fois en changeant un trait que les cibles implémentent ; la
 première, la cible ne compilait plus depuis deux commits sans que rien ne le
 dise.
 
-    scripts/check-fuzz.sh            # la liste, et la compilation des 72 cibles
+    scripts/check-fuzz.sh            # la liste, et la compilation des 69 cibles
     scripts/check-fuzz.sh --smoke    # et vingt secondes chacune
     AMS_FUZZ_SECONDES=300 scripts/check-fuzz.sh --smoke   # une vraie campagne
 
@@ -257,11 +257,14 @@ offert à qui sait écrire quinze octets.
 
 **Le transport chiffré** — à qui l'on parle, et sous quelle garantie.
 
+`fuzz_ams_tls_kx`, `fuzz_ams_tls_quic` et `fuzz_ams_dane` ont quitté ce dépôt en
+0.2.72 avec les crates qu'elles éprouvaient : `ams-tls` et `ams-dane` sont
+devenues `air-tls` et `air-dane`, dans le dépôt d'Air, où leurs cibles
+(`fuzz_air_tls_kx`, `fuzz_air_tls_quic`, `fuzz_air_dane_jeu`, …) tournent. Les
+récits qui les nomment plus bas sont gardés tels qu'ils ont été écrits.
+
 | Cible | Graines | Ce qu'elle éprouve |
 | --- | --- | --- |
-| `fuzz_ams_tls_kx` | `seeds/tls` | la part de clé TLS du pair — **les deux rôles** |
-| `fuzz_ams_tls_quic` | `seeds/tls-quic` | le pont entre `rustls::quic` et notre protection — **le pont chiffre comme la crate en dessous** |
-| `fuzz_ams_dane` | `seeds/dane` | ce qu'un `TLSA` autorise — **un jeu non authentifié n'engage jamais**, et un inutilisable ne satisfait rien |
 | `fuzz_ams_mtasts` | `seeds/mtasts` | une politique MTA-STS — **le joker couvre exactement une étiquette**, et ce qu'elle permet vient de ses `mx` |
 | `fuzz_ams_tlsrpt` | `seeds/tlsrpt` | un rapport TLS et ses destinations — **jamais plus que la borne**, et **un domaine ne s'autorise pas lui-même** |
 

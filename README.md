@@ -208,9 +208,17 @@ Proto, stockage Maildir, DKIM/SPF/DMARC, et détection de flooding avec
 bannissement par source.
 
 La cryptographie est **pure Rust, sans une ligne de C** : `rustls` sur
-`rustls-rustcrypto`, et un échange de clés hybride **que le projet a écrit
-lui-même**, aucun fournisseur pur Rust ne l'offrant — `ml-kem` et
-`x25519-dalek`, composés dans `ams-tls`.
+`air-tls-provider` (le fork d'Air de `rustls-rustcrypto`), et un échange de
+clés hybride **que le projet a écrit lui-même**, aucun fournisseur pur Rust ne
+l'offrant — `ml-kem` et `x25519-dalek`, composés dans `air-tls`.
+
+**Depuis 0.2.72, TLS et DANE sont des crates d'Air** : `ams-tls` et `ams-dane`
+ont été reprises par le projet Air sous les noms `air-tls` et `air-dane`
+(ADR-206 d'Air), et ce serveur les consomme du dépôt d'Air, à une révision
+épinglée dans le `Cargo.toml` racine — de même que les crates
+d'`air-service-locator` qu'il emploie, devenues `air-locator-*`. Elles ne
+reçoivent plus l'aléa ni l'heure du système d'elles-mêmes : `ams-tls-systeme`
+les leur apporte.
 
 Cette phrase disait « devra écrire », au futur, longtemps après que ce fut fait.
 Mesuré le 2026-09-06 contre le serveur vivant :
@@ -259,12 +267,10 @@ des octets **et des actions**. Elles n'attendent jamais.
 | --- | --- | --- |
 | `ams-session` | les sessions, serveur ET cliente | **SMTP, POP3, IMAP et HTTP en réception, SMTP à l'émission** |
 | `ams-guard` | flooding et bannissement par source | **implémenté** |
-| `ams-dane` | DANE pour SMTP (RFC 7672) : ce qu'un `TLSA` autorise | **implémenté, et câblé** |
 | `ams-mtasts` | MTA-STS (RFC 8461) : la politique d'un domaine | **implémenté, et câblé** |
 | `ams-tlsrpt` | TLSRPT (RFC 8460) : ce qu'on rapporte du chiffrement sortant | **implémenté, et câblé** |
 | `ams-queue` | file de réémission : quand réessayer, quand renoncer | **implémenté, câblé, et il porte les demandes de RFC 3461** |
 | `ams-auth` | le magasin d'identifiants, vérification Argon2id | **implémenté** |
-| `ams-tls` | TLS 1.3 partout, TLS 1.2 toléré sur les écoutes de courrier (C4, 2026-09-22), échange de clés post-quantique | **implémenté, en entrant et en sortant** |
 | `ams-dkim` | RFC 6376 | **vérifiées, câblées, et posées** |
 | `ams-push` | RFC 8291, RFC 8292 — chiffrement Web Push et jeton VAPID | **implémenté, éprouvé contre l'annexe A de RFC 8291** |
 | `ams-attest` | l'attestation de clef d'Android : chaîne, `KeyDescription`, politique — sans Google Play | **implémenté, éprouvé contre de vraies chaînes de Google** |
@@ -287,6 +293,7 @@ Les seules crates qui lisent, écrivent et attendent. Elles ne décident de rien
 | Crate | Périmètre | État |
 | --- | --- | --- |
 | `ams-fichier` | poser un fichier : atomique pour qui le lit, durable pour la machine | **le seul chemin par lequel ce dépôt remplace un fichier** |
+| `ams-tls-systeme` | l'aléa (`/dev/urandom`) et l'horloge du système, que les configurations d'`air-tls` reçoivent | **une seule source d'aléa pour tout le processus** |
 | `ams-loop-tokio` | les boucles Unix, sur tokio | **SMTP, POP3, IMAP, HTTP/2, HTTP/3 sur QUIC, la file, MTA-STS et les rapports** |
 | `ams-store` | Maildir : les fichiers, seule source de vérité | **implémenté** |
 | `ams-quic-client` | un client QUIC et HTTP/3 **pour les essais**, et pour eux seuls | **il parle à notre serveur** |
@@ -294,7 +301,7 @@ Les seules crates qui lisent, écrivent et attendent. Elles ne décident de rien
 | `ams-server` | le binaire `air-mail-server` | **il tourne** |
 | `ams-admin` | le binaire `air-mail-admin` | **`config write`, `config show`, `account add/list/remove`, `token`** |
 
-**Quarante crates portent du code**, et ce tableau les nomme toutes :
+**Trente-neuf crates portent du code**, et ce tableau les nomme toutes :
 `scripts/check-etages.sh` confronte ses lignes au contenu de `crates/`, et
 l'écart échoue. Un tableau tenu à la main dérive — celui-ci en décrivait
 vingt-quatre sur trente-quatre, et rien ne le disait ; toute la pile QUIC,
@@ -1632,7 +1639,7 @@ rejoué au-dessus du flux chiffré**, la session remise à zéro. Ce qu'un pair 
 derrière son `STARTTLS` n'est jamais exécuté — c'est la faille de 2011, et le
 tampon n'est pas vidé en silence : le pair reçoit un `421` au lieu de son `220`.
 Le fournisseur cryptographique, lui, ne vient jamais d'ici : l'appelant apporte
-celui de `ams-tls`. De l'échange SASL, elle ne sait qu'une chose : après un
+celui d'`air-tls`. De l'échange SASL, elle ne sait qu'une chose : après un
 défi, la ligne suivante va à la session plutôt qu'à la grammaire des commandes.
 
 `ams-guard` : la détection de flooding et le bannissement par source (C8), dans
@@ -1641,8 +1648,8 @@ jamais évincée. La clé est un **préfixe**, pas une adresse : bannir une IPv6
 ne sert à rien. Le garde est consulté avant la bannière, puis à chaque commande ;
 **on ne dit pas un mot à un banni**.
 
-`ams-tls` : le fournisseur cryptographique — pur Rust, **trois suites, toutes
-TLS 1.3**, aucune ligne de C — et l'échange de clés hybride `X25519MLKEM768`
+`air-tls` (`ams-tls` jusqu'à 0.2.71, aujourd'hui dans le dépôt d'Air) : le
+fournisseur cryptographique — pur Rust, **trois suites, toutes TLS 1.3**, aucune ligne de C — et l'échange de clés hybride `X25519MLKEM768`
 (C14), que `rustls-rustcrypto` ne fournit pas. C'est la seule crate du dépôt qui
 porte de la **cryptographie composée** : les primitives viennent de `ml-kem` et
 `x25519-dalek`, mais l'ordre des octets sur le fil est notre code. Il a été relevé

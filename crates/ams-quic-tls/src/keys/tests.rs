@@ -40,7 +40,7 @@ fn nos_clefs(role: Role) -> Keys {
 /// C'est ce qui rend la comparaison forte : les deux chemins partent du même
 /// identifiant en clair, et rien d'autre ne circule entre eux.
 fn celles_de_rustls(role: Role) -> Clefs {
-    let fournisseur = ams_tls::provider_quic();
+    let fournisseur = air_tls::provider_quic(&ams_tls_systeme::CRYPTOGRAPHIE);
     let suite = fournisseur
         .cipher_suites
         .iter()
@@ -412,7 +412,7 @@ impl rustls::quic::HeaderProtectionKey for Bougonne {
 #[test]
 fn ce_qu_une_protection_refuse_remonte() {
     let vraies = celles_de_rustls(Role::Server);
-    let fournisseur = ams_tls::provider_quic();
+    let fournisseur = air_tls::provider_quic(&ams_tls_systeme::CRYPTOGRAPHIE);
     let suite = fournisseur
         .cipher_suites
         .iter()

@@ -10,12 +10,34 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aead"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
+dependencies = [
+ "crypto-common 0.1.7",
+ "generic-array",
+]
+
+[[package]]
+name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
- "crypto-common",
- "inout",
+ "crypto-common 0.2.2",
+ "inout 0.2.2",
+]
+
+[[package]]
+name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+dependencies = [
+ "cfg-if",
+ "cipher 0.4.4",
+ "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -24,9 +46,24 @@ version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35f0f96ce78e38c3dc6d8948aa8163d06385be74000f3c7a95bf1eef35d3ea32"
 dependencies = [
- "cipher",
+ "cipher 0.5.2",
  "cpubits",
- "cpufeatures",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "aes-gcm"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
+dependencies = [
+ "aead 0.5.2",
+ "aes 0.8.4",
+ "cipher 0.4.4",
+ "ctr 0.9.2",
+ "ghash 0.5.1",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -35,18 +72,158 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
- "aead",
- "aes",
- "cipher",
- "ctr",
+ "aead 0.6.1",
+ "aes 0.9.3",
+ "cipher 0.5.2",
+ "ctr 0.10.1",
  "ctutils",
- "ghash",
+ "ghash 0.6.0",
+]
+
+[[package]]
+name = "air-dane"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "air-locator-api"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-echo",
+ "air-locator-id",
+ "air-locator-protocol",
+]
+
+[[package]]
+name = "air-locator-client"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-api",
+ "air-locator-echo",
+ "air-locator-id",
+ "air-locator-key",
+ "air-locator-protocol",
+ "air-locator-roots",
+]
+
+[[package]]
+name = "air-locator-echo"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-id",
+ "air-locator-key",
+]
+
+[[package]]
+name = "air-locator-id"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+
+[[package]]
+name = "air-locator-key"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-id",
+ "ed25519-dalek",
+ "p256",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "air-locator-protocol"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-id",
+]
+
+[[package]]
+name = "air-locator-roots"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-api",
+ "air-locator-id",
+ "air-locator-key",
+]
+
+[[package]]
+name = "air-quic-codec"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+
+[[package]]
+name = "air-quic-crypto"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "air-quic-codec",
+ "chacha20 0.9.1",
+ "chacha20poly1305 0.10.1",
+ "hkdf 0.12.4",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
+name = "air-tls"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-dane",
+ "air-locator-id",
+ "air-locator-roots",
+ "air-quic-crypto",
+ "air-tls-provider",
+ "ml-kem",
+ "rustls",
+ "rustls-webpki",
+ "sha2 0.10.9",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "air-tls-provider"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "chacha20 0.9.1",
+ "chacha20poly1305 0.10.1",
+ "ed25519-dalek",
+ "hmac 0.12.1",
+ "p256",
+ "p384",
+ "polyval 0.6.2",
+ "rand_core",
+ "rsa",
+ "rustls",
+ "sha2 0.10.9",
+ "sha2 0.11.3",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
 name = "ams-admin"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
+ "air-locator-client",
+ "air-locator-id",
+ "air-locator-key",
+ "air-locator-roots",
+ "air-tls",
  "ams-admin-options",
  "ams-api",
  "ams-asl",
@@ -63,71 +240,67 @@ dependencies = [
  "ams-quic-dial",
  "ams-sasl",
  "ams-store",
- "ams-tls",
- "asl-cle",
- "asl-client",
- "asl-id",
- "asl-racines",
- "chacha20poly1305",
+ "ams-tls-systeme",
+ "chacha20poly1305 0.11.0",
  "libc",
  "tokio",
 ]
 
 [[package]]
 name = "ams-admin-options"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
+ "air-locator-protocol",
  "ams-asl",
  "ams-config",
  "ams-guard",
  "ams-proto-imap",
  "ams-proto-smtp",
  "ams-queue",
- "asl-proto",
 ]
 
 [[package]]
 name = "ams-api"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-proto-http",
  "ams-sasl",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "ams-asl"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
- "asl-client",
- "asl-id",
- "asl-proto",
- "asl-racines",
+ "air-locator-client",
+ "air-locator-id",
+ "air-locator-protocol",
+ "air-locator-roots",
 ]
 
 [[package]]
 name = "ams-attest"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "p256",
  "p384",
  "rsa",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "ams-auth"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-sasl",
  "argon2",
- "chacha20poly1305",
+ "chacha20poly1305 0.11.0",
  "p256",
 ]
 
 [[package]]
 name = "ams-config"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-auth",
  "ams-guard",
@@ -136,51 +309,44 @@ dependencies = [
  "ams-queue",
  "ams-sasl",
  "capnp",
- "sha2",
-]
-
-[[package]]
-name = "ams-dane"
-version = "0.2.71"
-dependencies = [
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "ams-dkim"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ed25519-dalek",
  "rsa",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "ams-dmarc"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-dns"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-fichier"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ams-field-codec"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-guard"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-h3"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-proto-h3",
  "ams-proto-http",
@@ -190,16 +356,20 @@ dependencies = [
 
 [[package]]
 name = "ams-index"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-loop-tokio"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
+ "air-dane",
+ "air-locator-client",
+ "air-locator-id",
+ "air-locator-key",
+ "air-tls",
  "ams-api",
  "ams-asl",
  "ams-config",
- "ams-dane",
  "ams-dkim",
  "ams-dmarc",
  "ams-dns",
@@ -224,11 +394,8 @@ dependencies = [
  "ams-sasl",
  "ams-session",
  "ams-spf",
- "ams-tls",
+ "ams-tls-systeme",
  "ams-tlsrpt",
- "asl-cle",
- "asl-client",
- "asl-id",
  "flate2",
  "libc",
  "rustls",
@@ -238,15 +405,15 @@ dependencies = [
 
 [[package]]
 name = "ams-mime"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-mtasts"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-h2"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-field-codec",
  "ams-proto-http",
@@ -254,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "ams-proto-h3"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-field-codec",
  "ams-proto-http",
@@ -263,41 +430,41 @@ dependencies = [
 
 [[package]]
 name = "ams-proto-http"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-imap"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-pop3"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-quic"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-smtp"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-push"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
- "aes-gcm",
- "hkdf",
+ "aes-gcm 0.11.1",
+ "hkdf 0.13.0",
  "p256",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "ams-queue"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-quic"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-proto-quic",
  "ams-quic-crypto",
@@ -305,35 +472,37 @@ dependencies = [
 
 [[package]]
 name = "ams-quic-client"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
+ "air-tls",
  "ams-proto-h3",
  "ams-proto-quic",
  "ams-quic",
  "ams-quic-crypto",
  "ams-quic-tls",
- "ams-tls",
+ "ams-tls-systeme",
  "rustls",
  "tokio",
 ]
 
 [[package]]
 name = "ams-quic-crypto"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
- "aes",
- "aes-gcm",
+ "aes 0.9.3",
+ "aes-gcm 0.11.1",
  "ams-proto-quic",
- "chacha20",
- "chacha20poly1305",
- "hkdf",
- "sha2",
+ "chacha20 0.10.2",
+ "chacha20poly1305 0.11.0",
+ "hkdf 0.13.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "ams-quic-dial"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
+ "air-tls",
  "ams-api",
  "ams-guard",
  "ams-h3",
@@ -344,34 +513,39 @@ dependencies = [
  "ams-quic-client",
  "ams-quic-tls",
  "ams-session",
- "ams-tls",
+ "ams-tls-systeme",
  "rustls",
  "tokio",
 ]
 
 [[package]]
 name = "ams-quic-tls"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
+ "air-tls",
  "ams-proto-quic",
  "ams-quic",
  "ams-quic-crypto",
- "ams-tls",
+ "ams-tls-systeme",
  "rustls",
 ]
 
 [[package]]
 name = "ams-sasl"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "ams-server"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
- "aes-gcm",
+ "aes-gcm 0.11.1",
+ "air-locator-id",
+ "air-locator-protocol",
+ "air-locator-roots",
+ "air-tls",
  "ams-api",
  "ams-asl",
  "ams-attest",
@@ -393,20 +567,17 @@ dependencies = [
  "ams-sasl",
  "ams-session",
  "ams-store",
- "ams-tls",
- "asl-id",
- "asl-proto",
- "asl-racines",
- "hkdf",
+ "ams-tls-systeme",
+ "hkdf 0.13.0",
  "p256",
  "rustls",
- "sha2",
+ "sha2 0.11.3",
  "tokio",
 ]
 
 [[package]]
 name = "ams-session"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-api",
  "ams-mime",
@@ -420,11 +591,11 @@ dependencies = [
 
 [[package]]
 name = "ams-spf"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-store"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-config",
  "ams-index",
@@ -432,25 +603,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "ams-tls"
-version = "0.2.71"
+name = "ams-tls-systeme"
+version = "0.2.72"
 dependencies = [
- "ams-dane",
- "ams-quic-crypto",
- "asl-cle",
- "asl-id",
- "asl-racines",
- "ml-kem",
+ "air-tls",
  "rustls",
- "rustls-rustcrypto",
- "rustls-webpki",
- "sha2",
- "x25519-dalek",
 ]
 
 [[package]]
 name = "ams-tlsrpt"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-mime",
 ]
@@ -463,74 +625,8 @@ checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
 dependencies = [
  "base64ct",
  "blake2",
- "cpufeatures",
+ "cpufeatures 0.3.1",
  "password-hash",
-]
-
-[[package]]
-name = "asl-api"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-echo",
- "asl-id",
- "asl-proto",
-]
-
-[[package]]
-name = "asl-cle"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-id",
- "ed25519-dalek",
- "p256",
- "sha2",
-]
-
-[[package]]
-name = "asl-client"
-version = "0.27.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-client.git?rev=7db07a5#7db07a55e45fe477112be1f3313c1a4b813eda97"
-dependencies = [
- "asl-api",
- "asl-cle",
- "asl-echo",
- "asl-id",
- "asl-proto",
- "asl-racines",
-]
-
-[[package]]
-name = "asl-echo"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-cle",
- "asl-id",
-]
-
-[[package]]
-name = "asl-id"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-
-[[package]]
-name = "asl-proto"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-id",
-]
-
-[[package]]
-name = "asl-racines"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-api",
- "asl-cle",
- "asl-id",
 ]
 
 [[package]]
@@ -557,7 +653,16 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
 dependencies = [
- "digest",
+ "digest 0.11.3",
+]
+
+[[package]]
+name = "block-buffer"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+dependencies = [
+ "generic-array",
 ]
 
 [[package]]
@@ -567,6 +672,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -602,13 +708,37 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chacha20"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
+dependencies = [
+ "cfg-if",
+ "cipher 0.4.4",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "chacha20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher",
- "cpufeatures",
+ "cipher 0.5.2",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
+dependencies = [
+ "aead 0.5.2",
+ "chacha20 0.9.1",
+ "cipher 0.4.4",
+ "poly1305 0.8.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -617,10 +747,21 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
- "aead",
- "chacha20",
- "cipher",
- "poly1305",
+ "aead 0.6.1",
+ "chacha20 0.10.2",
+ "cipher 0.5.2",
+ "poly1305 0.9.1",
+]
+
+[[package]]
+name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common 0.1.7",
+ "inout 0.1.4",
+ "zeroize",
 ]
 
 [[package]]
@@ -629,9 +770,9 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
- "block-buffer",
- "crypto-common",
- "inout",
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
+ "inout 0.2.2",
 ]
 
 [[package]]
@@ -654,6 +795,15 @@ checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
@@ -672,9 +822,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.5"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a52aa3fcda4e6302a9f48734f234d35d4721b96f8fe07d073f07ce9df4f0271"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -684,6 +834,16 @@ dependencies = [
  "serdect",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "crypto-common"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
+dependencies = [
+ "generic-array",
+ "typenum",
 ]
 
 [[package]]
@@ -708,18 +868,27 @@ dependencies = [
 
 [[package]]
 name = "ctr"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
+dependencies = [
+ "cipher 0.4.4",
+]
+
+[[package]]
+name = "ctr"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
 dependencies = [
- "cipher",
+ "cipher 0.5.2",
 ]
 
 [[package]]
 name = "ctutils"
-version = "0.4.3"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -732,9 +901,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
- "digest",
+ "digest 0.11.3",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -765,14 +934,26 @@ dependencies = [
 
 [[package]]
 name = "digest"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+dependencies = [
+ "block-buffer 0.10.4",
+ "crypto-common 0.1.7",
+ "subtle",
+]
+
+[[package]]
+name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer",
+ "block-buffer 0.12.1",
  "const-oid",
- "crypto-common",
+ "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -782,11 +963,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
 dependencies = [
  "der",
- "digest",
+ "digest 0.11.3",
  "elliptic-curve",
  "rfc6979",
  "signature",
- "spki",
  "zeroize",
 ]
 
@@ -808,9 +988,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "serde",
- "sha2",
- "signature",
+ "sha2 0.11.3",
  "subtle",
  "zeroize",
 ]
@@ -823,13 +1001,12 @@ checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
 dependencies = [
  "base16ct",
  "crypto-bigint",
- "crypto-common",
- "digest",
+ "crypto-common 0.2.2",
+ "digest 0.11.3",
  "ff",
  "group",
- "hkdf",
+ "hkdf 0.13.0",
  "hybrid-array",
- "pem-rfc7468",
  "pkcs8",
  "rand_core",
  "sec1",
@@ -886,6 +1063,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "generic-array"
+version = "0.14.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+dependencies = [
+ "typenum",
+ "version_check",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -897,15 +1084,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "getrandom"
-version = "0.4.3"
+name = "ghash"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
- "cfg-if",
- "libc",
- "r-efi",
- "rand_core",
+ "opaque-debug",
+ "polyval 0.6.2",
 ]
 
 [[package]]
@@ -914,7 +1099,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
- "polyval",
+ "polyval 0.7.3",
 ]
 
 [[package]]
@@ -930,11 +1115,29 @@ dependencies = [
 
 [[package]]
 name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac 0.12.1",
+]
+
+[[package]]
+name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
 dependencies = [
- "hmac",
+ "hmac 0.13.0",
+]
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -943,7 +1146,7 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
- "digest",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -956,6 +1159,15 @@ dependencies = [
  "subtle",
  "typenum",
  "zeroize",
+]
+
+[[package]]
+name = "inout"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+dependencies = [
+ "generic-array",
 ]
 
 [[package]]
@@ -974,7 +1186,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.3.1",
 ]
 
 [[package]]
@@ -983,7 +1195,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
- "crypto-common",
+ "crypto-common 0.2.2",
  "rand_core",
 ]
 
@@ -1056,6 +1268,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opaque-debug"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1065,7 +1283,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1079,7 +1297,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1090,12 +1308,6 @@ checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
  "phc",
 ]
-
-[[package]]
-name = "paste"
-version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pem-rfc7468"
@@ -1124,9 +1336,9 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f485dbafe293ea6ccaa7d82bc591651a796eb8a9aec3df040b057b706073dbc3"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
  "der",
  "spki",
@@ -1144,12 +1356,36 @@ dependencies = [
 
 [[package]]
 name = "poly1305"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
+dependencies = [
+ "cpufeatures 0.2.17",
+ "opaque-debug",
+ "universal-hash 0.5.1",
+]
+
+[[package]]
+name = "poly1305"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
- "cpufeatures",
- "universal-hash",
+ "cpufeatures 0.3.1",
+ "universal-hash 0.6.1",
+]
+
+[[package]]
+name = "polyval"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "opaque-debug",
+ "universal-hash 0.5.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1159,8 +1395,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
 dependencies = [
  "cpubits",
- "cpufeatures",
- "universal-hash",
+ "cpufeatures 0.3.1",
+ "universal-hash 0.6.1",
 ]
 
 [[package]]
@@ -1170,7 +1406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
 dependencies = [
  "crypto-bigint",
- "crypto-common",
+ "crypto-common 0.2.2",
  "ff",
  "rand_core",
  "subtle",
@@ -1207,12 +1443,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "r-efi"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-
-[[package]]
 name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1225,7 +1455,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
  "crypto-bigint",
- "hmac",
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -1236,7 +1466,7 @@ checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
 dependencies = [
  "cc",
  "cfg-if",
- "getrandom 0.2.17",
+ "getrandom",
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
@@ -1244,18 +1474,20 @@ dependencies = [
 
 [[package]]
 name = "rsa"
-version = "0.10.0-rc.19"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33405e321e16ef941ca66e254f6904c3aafd3c7ff001fb88bf11c73eb75c2b85"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
 dependencies = [
  "const-oid",
  "crypto-bigint",
+ "crypto-common 0.2.2",
  "crypto-primes",
- "digest",
+ "digest 0.11.3",
+ "hmac 0.13.0",
  "pkcs1",
  "pkcs8",
  "rand_core",
- "sha2",
+ "sha2 0.11.3",
  "signature",
  "spki",
  "zeroize",
@@ -1272,9 +1504,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.45"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "once_cell",
  "rustls-pki-types",
@@ -1293,38 +1525,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls-rustcrypto"
-version = "0.0.2-alpha"
-source = "git+https://github.com/RustCrypto/rustls-rustcrypto?rev=cb967bd6427865f72e5619326c16080cbfd98e53#cb967bd6427865f72e5619326c16080cbfd98e53"
-dependencies = [
- "aead",
- "aes-gcm",
- "chacha20poly1305",
- "crypto-common",
- "der",
- "digest",
- "ecdsa",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "hmac",
- "p256",
- "p384",
- "paste",
- "pkcs8",
- "rsa",
- "rustls",
- "rustls-pki-types",
- "sec1",
- "sha2",
- "signature",
- "x25519-dalek",
-]
-
-[[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -1392,13 +1596,24 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
- "cpufeatures",
- "digest",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -1407,7 +1622,7 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
 dependencies = [
- "digest",
+ "digest 0.11.3",
  "keccak",
 ]
 
@@ -1433,7 +1648,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
- "digest",
+ "digest 0.11.3",
  "rand_core",
 ]
 
@@ -1542,11 +1757,21 @@ checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
 
 [[package]]
 name = "universal-hash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+dependencies = [
+ "crypto-common 0.1.7",
+ "subtle",
+]
+
+[[package]]
+name = "universal-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
 dependencies = [
- "crypto-common",
+ "crypto-common 0.2.2",
  "ctutils",
 ]
 
@@ -1555,6 +1780,12 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "version_check"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wasi"
@@ -1675,6 +1906,20 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]

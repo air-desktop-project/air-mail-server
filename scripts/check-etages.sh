@@ -37,6 +37,13 @@
 
 set -euo pipefail
 
+# **L'ORDRE EST CELUI DES OCTETS.** `sort` et `comm` trient selon la locale ;
+# en `fr_FR.UTF-8`, le trait d'union compte à peine, et `ams-tls-systeme` se
+# range APRÈS `ams-tlsrpt` — ordre que `comm` juge ensuite non trié, et ce
+# contrôle échouait sur une crate parfaitement rangée (2026-12-12). La locale
+# `C` donne le même ordre partout : sur le Mac, sur carbon et en CI.
+export LC_ALL=C
+
 racine=$(cd "$(dirname "$0")/.." && pwd)
 cd "$racine"
 
@@ -107,6 +114,9 @@ HORS_PERIMETRE=(
     ams-store
     # L'écriture atomique par renommage : du fichier, rien que du fichier.
     ams-fichier
+    # L'aléa et l'horloge du système, que les configurations d'`air-tls`
+    # reçoivent : elle lit `/dev/urandom` et l'heure, c'est tout son métier.
+    ams-tls-systeme
     # Les deux binaires : ils ouvrent des sockets et lisent des fichiers.
     ams-server
     ams-admin

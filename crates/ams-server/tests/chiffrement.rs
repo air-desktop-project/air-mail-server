@@ -6,7 +6,7 @@
 //!
 //! # Pourquoi ce test-là, et pas un de plus en mémoire
 //!
-//! `ams-tls` prouve que le matériel s'assemble. `ams-loop-tokio` prouve que la
+//! `air-tls` prouve que le matériel s'assemble. `ams-loop-tokio` prouve que la
 //! boucle conduit `STARTTLS`. Aucun des deux ne prouve que **le programme qu'on
 //! installe** lit sa configuration, y trouve un certificat, et l'offre.
 //!

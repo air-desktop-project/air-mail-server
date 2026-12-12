@@ -185,7 +185,7 @@ pub struct Service<'a> {
     /// [`Error::CapabilityNotSupported`] avant d'ouvrir la bouche.
     ///
     /// La boucle ne construit **aucun** fournisseur cryptographique : celui-ci
-    /// vient de `ams-tls`, et l'appelant l'apporte tout fait. C'est ce qui garde
+    /// vient de `air-tls`, et l'appelant l'apporte tout fait. C'est ce qui garde
     /// C4 et C14 à un seul endroit du dépôt.
     pub tls: Option<Arc<ServerConfig>>,
     /// De quoi vérifier l'expéditeur (C9), si le service sait le faire.

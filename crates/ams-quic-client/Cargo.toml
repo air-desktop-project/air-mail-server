@@ -18,7 +18,8 @@ ams-quic-tls = { workspace = true }
 # Les trames et les entiers à préfixe d'HTTP/3.
 ams-proto-h3 = { workspace = true }
 # LE FOURNISSEUR CAPABLE DE QUIC, et l'ALPN `h3`.
-ams-tls = { workspace = true }
+air-tls = { workspace = true }
+ams-tls-systeme = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true }
 

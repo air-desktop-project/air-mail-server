@@ -123,11 +123,13 @@ fn materiel(cas: &str, nom: &str) -> Option<Materiel> {
             std::fs::read(&ca_der).ok()?,
         ))
         .ok()?;
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .ok()?
-        .with_root_certificates(magasin)
-        .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(air_tls::provider(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .ok()?
+    .with_root_certificates(magasin)
+    .with_no_client_auth();
     Some(Materiel {
         repertoire,
         tls: Arc::new(tls),
@@ -170,7 +172,10 @@ fn relais(atelier: &Materiel, mode: &str) -> Option<(u16, std::process::Child)> 
 fn remetteur(dns: std::net::SocketAddr) -> Relay {
     Relay::new(
         Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
-        Arc::new(ams_tls::relay_config()),
+        Arc::new(air_tls::relay_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+        )),
         std::string::String::from("mail.nous.test"),
         false,
         Duration::from_secs(5),

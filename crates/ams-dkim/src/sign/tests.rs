@@ -540,7 +540,7 @@ fn une_cle_trop_petite_pour_le_remplissage_ne_signe_pas() {
     // petites, et OpenSSL aussi. Elle est pourtant cohérente — `e·d ≡ 1` modulo
     // λ(n) — et c'est tout ce qu'il faut pour éprouver ce refus-là.
     let composantes = |valeur: u64| rsa::BoxedUint::from(valeur);
-    let minuscule = rsa::RsaPrivateKey::from_components(
+    let minuscule = rsa::PrivateKey::from_components(
         composantes(1_000_036_000_099),
         composantes(65_537),
         composantes(149_902_609_889),

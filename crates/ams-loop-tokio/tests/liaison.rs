@@ -49,11 +49,13 @@ fn client_tls(cert: &std::path::Path) -> Arc<rustls::ClientConfig> {
     // **LE FOURNISSEUR DU PRODUIT, ET NON UN AUTRE** : c'est lui qui décide du
     // groupe d'échange et des suites, et un banc qui en prendrait un autre
     // mesurerait autre chose que ce qu'on livre.
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("versions")
-        .with_root_certificates(racines)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(air_tls::provider(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("versions")
+    .with_root_certificates(racines)
+    .with_no_client_auth();
     Arc::new(config)
 }
 

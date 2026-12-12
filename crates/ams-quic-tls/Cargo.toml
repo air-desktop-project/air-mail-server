@@ -13,7 +13,7 @@ repository.workspace = true
 # eux. Elles n'allouent pas, et ne connaissent pas rustls.
 ams-quic = { workspace = true }
 # LE FOURNISSEUR CAPABLE DE QUIC, et l'ALPN qu'on annonce.
-ams-tls = { workspace = true }
+air-tls = { workspace = true }
 # CELUI QUI CONDUIT LA POIGNÉE DE MAIN. `rustls::quic` traite des tampons, pas
 # des sockets : C1 tient.
 rustls = { workspace = true }
@@ -21,6 +21,10 @@ rustls = { workspace = true }
 ams-proto-quic = { workspace = true }
 # Les erreurs de protection de paquet, pour ne pas en inventer d'autres.
 ams-quic-crypto = { workspace = true }
+
+[dev-dependencies]
+# L'aléa et l'horloge que les configurations des essais reçoivent.
+ams-tls-systeme = { workspace = true }
 
 [lints]
 workspace = true

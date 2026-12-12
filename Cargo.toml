@@ -12,9 +12,9 @@
 #   1. GRAMMAIRES      `ams-proto-*`, `ams-mime` — des octets vers des commandes,
 #                      et retour. Aucune socket, aucun fichier, aucune horloge.
 #   2. DÉCISIONS       `ams-session`, `ams-guard`, `ams-queue`, `ams-dkim`,
-#                      `ams-spf`, `ams-dmarc`, `ams-dane`, `ams-mtasts`, `ams-tlsrpt`,
-#                      `ams-tls` — des machines à
-#                      états. Elles
+#                      `ams-spf`, `ams-dmarc`, `ams-mtasts`, `ams-tlsrpt` — des
+#                      machines à états (DANE et TLS : `air-dane` et `air-tls`,
+#                      crates d'Air depuis 0.2.72, voir plus bas). Elles
 #                      reçoivent des octets et l'heure ; elles rendent des octets
 #                      et des ACTIONS. Elles n'attendent jamais.
 #   3. EXÉCUTION       `ams-loop-tokio`, `ams-store` — les seules crates qui
@@ -52,10 +52,9 @@ members = [
     "crates/ams-session",
     "crates/ams-guard",
     "crates/ams-queue",
-    "crates/ams-dane",
     "crates/ams-mtasts",
     "crates/ams-tlsrpt",
-    "crates/ams-tls",
+    "crates/ams-tls-systeme",
     "crates/ams-dkim",
     "crates/ams-push",
     "crates/ams-attest",
@@ -99,7 +98,7 @@ exclude = ["fuzz"]
 # Version en LOCKSTEP : toutes les crates du workspace la partagent via
 # `version.workspace = true`. Un seul numéro à incrémenter par release, donc
 # aucune dérive possible entre les paquets.
-version = "0.2.71"
+version = "0.2.72"
 edition = "2024"
 # Égale au `channel` de `rust-toolchain.toml`. Les deux doivent bouger ensemble :
 # ce champ fait échouer le build avec un message clair si quelqu'un compile avec
@@ -114,7 +113,6 @@ repository = "https://github.com/air-desktop-project/air-mail-server"
 # Les arêtes INTERNES ne se déclarent qu'à mesure qu'elles servent : une
 # dépendance posée d'avance affirmerait un assemblage qui n'existe pas.
 ams-config = { path = "crates/ams-config", version = "0.2.45" }
-ams-dane = { path = "crates/ams-dane", version = "0.2.45" }
 ams-dkim = { path = "crates/ams-dkim", version = "0.2.45" }
 ams-push = { path = "crates/ams-push", version = "0.2.45" }
 ams-attest = { path = "crates/ams-attest", version = "0.2.45" }
@@ -142,35 +140,36 @@ ams-quic-client = { path = "crates/ams-quic-client", version = "0.2.45" }
 ams-quic-dial = { path = "crates/ams-quic-dial", version = "0.2.56" }
 ams-asl = { path = "crates/ams-asl", version = "0.2.57" }
 
-# ── `air-service-locator` : SA GRAMMAIRE ET SA POLITIQUE, PAS NOTRE COPIE ───
+# ── Air : TLS, DANE et `air-service-locator`, PAS NOTRE COPIE ──────────────
 #
-# Pour s'annoncer auprès d'un annuaire, ce serveur a besoin de six choses :
-# les identifiants, le codec du protocole, les clés, la liste embarquée des
-# racines, et la politique de reprise. **Toutes existent là-bas, éprouvées**,
-# et les réécrire ici donnerait deux lectures du même protocole dont une
-# finirait par mentir.
+# Depuis 0.2.72, AMS consomme ces crates DU DÉPÔT D'AIR, à une révision
+# épinglée (ADR-206 d'Air, D10). Air en est propriétaire (D1) : `ams-tls` et
+# `ams-dane` y sont devenues `air-tls` et `air-dane` (PR d'Air #1404 et
+# #1410), et les crates d'ASL dont ce serveur se sert — identifiants, codec du
+# protocole, clés, racines embarquées, politique de reprise — y ont été
+# reprises sous les noms `air-locator-*`. Elles n'existent plus ici.
 #
-# Elles n'apportent AUCUNE dépendance tierce : mesuré le 2026-10-08, trente-deux
-# crates de leur graphe sont déjà dans le nôtre à la version exacte —
-# `ed25519-dalek`, `sha2`, `p256`, `curve25519-dalek`, `der`, `ecdsa` — et les
-# sept seules nouvelles sont les crates ASL elles-mêmes.
+# **UNE SEULE RÉVISION POUR TOUTES**, et c'est le piège que l'ancien bloc ASL
+# nommait déjà : `air-tls` prend ses identifiants dans `air-locator-id`, et
+# `air-locator-client` les siens aussi. Deux révisions donneraient deux
+# `Identifiant` que le compilateur tient pour deux types, et un message
+# d'erreur qui ne dirait pas pourquoi. Cargo résout tout le dépôt d'Air à une
+# seule révision tant que ces lignes en nomment une seule.
 #
-# **LES DEUX RÉVISIONS NE SE CHOISISSENT PAS SÉPARÉMENT**, et c'est le piège de
-# ce bloc. `asl-client` vit dans le dépôt CLIENT, et son manifeste épingle
-# lui-même `asl-id`, `asl-proto`, `asl-cle` et `asl-racines` sur un commit du
-# dépôt SERVEUR. Si nous en nommions un autre, cargo résoudrait DEUX jeux de
-# ces crates — deux `Identifiant` que le compilateur tient pour deux types
-# différents, et un message d'erreur qui ne dirait pas pourquoi.
+# **LE DÉPÔT D'AIR EST PRIVÉ.** Il se lit par SSH : en local, par la clé de qui
+# construit ; en CI, par la clé de déploiement en lecture seule « ams-ci (ro) »,
+# chargée en mémoire par `.github/workflows/ci.yml`. `.cargo/config.toml` fait
+# passer cargo par le `git` du système, seul à savoir parler à un agent SSH.
 #
-# `f984ae8` est donc le commit que le dépôt client épingle, et non le dernier
-# de `main` là-bas (`81d23c3` au 2026-10-08, un cran plus loin). **Pour avancer
-# ici, il faut avancer là-bas d'abord** : c'est le dépôt client qui décide, et
-# `scripts/check-doublons.sh` attrape l'écart si on l'oublie.
-asl-client = { git = "https://github.com/air-desktop-project/air-service-locator-client.git", rev = "7db07a5" }
-asl-id = { git = "https://github.com/air-desktop-project/air-service-locator-server.git", rev = "f984ae8" }
-asl-proto = { git = "https://github.com/air-desktop-project/air-service-locator-server.git", rev = "f984ae8" }
-asl-cle = { git = "https://github.com/air-desktop-project/air-service-locator-server.git", rev = "f984ae8" }
-asl-racines = { git = "https://github.com/air-desktop-project/air-service-locator-server.git", rev = "f984ae8" }
+# **AVANCER LA RÉVISION** : la même, partout dans ce bloc, et dans
+# `fuzz/Cargo.toml` — `scripts/check-doublons.sh` attrape l'écart.
+air-tls = { git = "ssh://git@github.com/air-desktop-project/air.git", rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0" }
+air-dane = { git = "ssh://git@github.com/air-desktop-project/air.git", rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0" }
+air-locator-client = { git = "ssh://git@github.com/air-desktop-project/air.git", rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0" }
+air-locator-id = { git = "ssh://git@github.com/air-desktop-project/air.git", rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0" }
+air-locator-protocol = { git = "ssh://git@github.com/air-desktop-project/air.git", rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0" }
+air-locator-key = { git = "ssh://git@github.com/air-desktop-project/air.git", rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0" }
+air-locator-roots = { git = "ssh://git@github.com/air-desktop-project/air.git", rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0" }
 ams-proto-smtp = { path = "crates/ams-proto-smtp", version = "0.2.45" }
 ams-queue = { path = "crates/ams-queue", version = "0.2.45" }
 ams-api = { path = "crates/ams-api", version = "0.2.45" }
@@ -179,7 +178,7 @@ ams-sasl = { path = "crates/ams-sasl", version = "0.2.45" }
 ams-spf = { path = "crates/ams-spf", version = "0.2.45" }
 ams-session = { path = "crates/ams-session", version = "0.2.45" }
 ams-store = { path = "crates/ams-store", version = "0.2.45" }
-ams-tls = { path = "crates/ams-tls", version = "0.2.45" }
+ams-tls-systeme = { path = "crates/ams-tls-systeme", version = "0.2.72" }
 
 #
 # LES DÉPENDANCES EXTERNES n'entrent qu'au moment où une crate les consomme.
@@ -231,44 +230,13 @@ libc = "0.2"
 # `tls12` est dans les défauts, et la laisser active ferait entrer TLS 1.2 par la
 # porte de derrière, sans qu'aucune ligne de notre code ne le demande.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-# Le fournisseur cryptographique PUR RUST — pas une ligne de C (C4). `aws-lc-rs`
-# et `ring` en embarquent, et le portage vers Air ne peut pas payer ce prix.
-#
-# Dépendance `git` figée sur un SHA : la version publiée sur crates.io est
-# `0.0.2-alpha` du 2024-04-24, alors que le dépôt amont est vivant. Le SHA est ce
-# qui préserve la reproductibilité — et ce qui doit être revu à chaque
-# changement, puisqu'une dépendance `git` échappe à `cargo audit`.
-rustls-rustcrypto = { git = "https://github.com/RustCrypto/rustls-rustcrypto", rev = "cb967bd6427865f72e5619326c16080cbfd98e53", default-features = false, features = ["std", "tls12"] }
-# webpki — VÉRIFIER UNE SIGNATURE CONTRE UN CERTIFICAT, et rien d'autre.
-#
-# DÉJÀ DANS L'ARBRE : `rustls` la tire, et cette ligne ne fait que la DÉCLARER
-# là où on s'en sert. Aucune crate n'entre dans le graphe à cause d'elle.
-#
-# POURQUOI ON EN A BESOIN : `rustls-rustcrypto` n'implémente pas
-# `SigningKey::public_key`, si bien que `keys_match` ne peut RIEN comparer et
-# qu'une paire clé/certificat dépareillée passe. On la vérifie donc en signant
-# et en vérifiant — et vérifier contre un certificat, c'est ce que cette crate
-# sait faire.
-webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
+# LE FOURNISSEUR, L'ÉCHANGE DE CLÉS POST-QUANTIQUE ET LES VÉRIFICATEURS ne sont
+# plus déclarés ici : ils vivent dans `air-tls` (et `air-tls-provider`, le fork
+# d'Air de `rustls-rustcrypto`), qui épinglent eux-mêmes `rustls`,
+# `rustls-webpki`, `ml-kem` et `x25519-dalek`. Cette ligne-ci ne nomme `rustls`
+# que pour ses TYPES (`ServerConfig`, `ClientConfig`), que la boucle consomme ;
+# cargo l'unifie avec l'épingle d'`air-tls`.
 
-# ML-KEM-768 (FIPS 203) — la moitié post-quantique du KEX hybride de C14. Pur
-# Rust, `no_std`, sans dépendance C. EXACTEMENT la version qu'Air épingle et a
-# validée contre les vecteurs FIPS 203.
-ml-kem = { version = "=0.3.2", default-features = false, features = ["zeroize"] }
-# X25519 — l'autre moitié. Déjà tirée par `rustls-rustcrypto` ; déclarée en
-# direct parce que nous l'appelons nous-mêmes.
-#
-# **ELLE DOIT ÊTRE LA MÊME QUE CELLE D'AMONT, ET ELLE NE L'ÉTAIT PLUS.**
-# Depuis `b7e53e902` — le 2026-08-28, le commit même qui a posé l'échange
-# de clés hybride — cette ligne demandait `"2"` quand `rustls-rustcrypto`
-# demandait `"3"` : le binaire portait **deux X25519** —
-# la 2.0.1 pour notre moitié classique du KEX hybride, la 3.0.0 pour TLS.
-# Rien ne le disait, et c'est exactement ce que le commentaire de `rsa`
-# juste au-dessus interdit, arrivé sans bruit à la crate qui fait l'échange
-# de clés. Le passage en `"3"` n'a demandé aucun changement de code.
-#
-#     grep -c 'name = "x25519-dalek"' Cargo.lock    # doit rendre 1
-x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 # LA CRYPTOGRAPHIE DE DKIM (C9), et RIEN DE PLUS QUE CE QUI EST DÉJÀ LÀ.
 #
 # Ces trois crates étaient DÉJÀ dans l'arbre, tirées par `rustls-rustcrypto` :
@@ -279,7 +247,7 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 # `default-features = false` partout : `rsa` et `sha2` tirent `std` par défaut,
 # et `ams-dkim` est `no_std`.
 #
-# `rsa` est une VERSION CANDIDATE, et le pin exact n'est PAS celui d'amont :
+# `rsa` ÉTAIT une VERSION CANDIDATE jusqu'à 0.2.71 (voir la fin de ce bloc), et le pin exact n'était PAS celui d'amont :
 # `rustls-rustcrypto` écrit `rsa = "0.10.0-rc.18"`, ce qui est une exigence
 # ouverte (`^`) et non une épingle — cargo y fait entrer rc.19 sans broncher.
 # Ce qui compte, et que ce pin tient, c'est qu'il n'y ait **qu'un seul `rsa`
@@ -300,10 +268,23 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 # d'un cran répare, et les deux repartent ensemble. C'est arrivé le
 # 2026-10-08 en passant de rc.18 à rc.19 ; c'est écrit ici pour que la
 # prochaine fois se reconnaisse en une lecture.
-rsa = { version = "=0.10.0-rc.19", default-features = false, features = ["encoding"] }
+#
+# **0.2.72 : `=0.10.0` (la version publiée) ET `sha2 = "=0.11.3"`, CEUX
+# D'AIR.** `air-tls-provider` (le fournisseur qu'`air-tls` emploie) épingle
+# `rsa = "=0.10.0"` et `air-locator-key` `sha2 = "=0.11.3"`. Deux épingles
+# exactes d'une même série ne se résolvent pas ensemble : cargo refuse le
+# graphe. C'est donc Air qui fixe ces deux versions, et elles se relisent à
+# chaque avance de la révision d'Air. Les AUTRES primitives — `sha2` 0.10,
+# `aes-gcm` 0.10… — qu'Air porte en plus des nôtres sont des doublons hérités,
+# que `scripts/check-doublons.sh` écrit à chaque passage.
+#
+# `pkcs1v15` est NOMMÉE : en 0.10.0, `Pkcs1v15Sign` n'est plus livré sans elle.
+# Le workspace l'obtenait par unification (`air-tls-provider` la demande) ;
+# `fuzz/`, qui ne tire pas `air-tls`, ne compilait plus `ams-dkim`.
+rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
 # SHA-256, avec son OID : `Pkcs1v15Sign` en a besoin pour composer le préfixe
 # `DigestInfo` que la signature couvre.
-sha2 = { version = "=0.11.0", default-features = false, features = ["oid"] }
+sha2 = { version = "=0.11.3", default-features = false, features = ["oid"] }
 # LA VÉRIFICATION DES SIGNATURES D'APPAREIL (ECDSA P-256). DÉJÀ DANS L'ARBRE :
 # `rustls-rustcrypto` la tire pour TLS, et cette ligne ne fait que la déclarer
 # là où on s'en sert. Aucune crate n'entre dans le graphe à cause d'elle.
@@ -323,6 +304,14 @@ p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 # épingler aux mêmes versions évite d'en avoir deux copies. Une seconde copie
 # d'un chiffrement n'est pas une gêne de taille — c'est deux implémentations
 # dont une seule sera auditée.
+#
+# **CE N'EST PLUS VRAI DEPUIS 0.2.72, ET C'EST ÉCRIT.** `rustls-rustcrypto` a
+# quitté le graphe ; le fournisseur est `air-tls-provider`, qui épingle la
+# génération PRÉCÉDENTE de ces crates (`aes-gcm` 0.10, `chacha20poly1305` 0.10,
+# `hkdf` 0.12, `aes` 0.8, `chacha20` 0.9, `sha2` 0.10). Le binaire en porte donc
+# deux, et seule une révision d'Air qui les aligne les réunira — ou un recul de
+# nos crates QUIC sur la génération d'Air, que cette tranche n'a pas fait.
+# `scripts/check-doublons.sh` les nomme à chaque passage.
 aes = { version = "=0.9.3", default-features = false }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 chacha20 = { version = "=0.10.2", default-features = false }

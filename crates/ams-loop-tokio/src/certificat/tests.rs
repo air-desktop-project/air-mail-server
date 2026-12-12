@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// Un matériel reconnaissable à sa chaîne, sans rien signer.
 ///
 /// `CertifiedKey::new` n'exige pas que la clé corresponde — c'est `from_der` qui
-/// le vérifie, et c'est lui que `ams_tls::certified_key` emploie. Ici, on veut
+/// le vérifie, et c'est lui que `air_tls::certified_key` emploie. Ici, on veut
 /// deux objets DISTINCTS et rien de plus.
 fn materiel(marque: u8) -> CertifiedKey {
     #[derive(Debug)]

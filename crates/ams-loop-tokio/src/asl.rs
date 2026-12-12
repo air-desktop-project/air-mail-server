@@ -27,7 +27,7 @@
 //! # LA POLITIQUE N'EST PAS ICI
 //!
 //! Quel annuaire essayer, dans quel ordre, après quelle attente : tout cela est
-//! décidé par [`asl_client::Tournee`], sans une entrée-sortie, et éprouvé
+//! décidé par [`air_locator_client::Tournee`], sans une entrée-sortie, et éprouvé
 //! là-bas sur des listes littérales. Ce fichier-ci ouvre, attend, recommence.
 //!
 //! **Le bruit du recul n'est pas du raffinement** : sans lui, mille daemons
@@ -38,7 +38,7 @@
 //!
 //! **Le `421` n'est pas suivi.** Un annuaire racine peut renvoyer une machine
 //! vers un annuaire LOCAL (`protocole.md` §3 ter) : le corps dit où aller, et
-//! `asl_client::renvoi` sait le lire. Ici, un `421` est compté comme un refus
+//! `air_locator_client::renvoi` sait le lire. Ici, un `421` est compté comme un refus
 //! et la tournée passe au suivant — ce qui est juste tant que la machine n'est
 //! rangée dans aucun domaine confié, et faux le jour où elle l'est. C'est dit
 //! plutôt que découvert.
@@ -48,9 +48,9 @@ use core::time::Duration;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use air_locator_client::{Identite, Reprise, Tournee};
+use air_locator_id::Identifiant;
 use ams_quic_dial::Appel;
-use asl_client::{Identite, Reprise, Tournee};
-use asl_id::Identifiant;
 
 use crate::error::Error;
 
@@ -287,13 +287,17 @@ async fn tenir_une_fois(
     annonces: &[Vec<u8>],
     partage: &Partage,
 ) -> Verdict {
-    let Ok(confiance) = ams_tls::asl_config(&[annuaire.identite]) else {
+    let Ok(confiance) = air_tls::asl_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &[annuaire.identite],
+    ) else {
         return Verdict::Refus;
     };
     let autorite = annuaire.identite.texte();
     let Ok(mut appel) = Appel::ouvrir(
         annuaire.adresse,
-        ams_tls::nom_de_serveur(annuaire.adresse),
+        air_tls::nom_de_serveur(annuaire.adresse),
         autorite.as_str(),
         confiance,
         &alea16_octets,
@@ -304,8 +308,8 @@ async fn tenir_une_fois(
     };
 
     let Ok(liaison) = appel
-        .exporter(asl_client::ETIQUETTE_LIAISON, None)
-        .map(asl_cle::LiaisonDeCanal::depuis_octets)
+        .exporter(air_locator_client::ETIQUETTE_LIAISON, None)
+        .map(air_locator_key::LiaisonDeCanal::depuis_octets)
     else {
         return Verdict::Refus;
     };
@@ -357,7 +361,7 @@ async fn tenir_une_fois(
 async fn authentifier(
     appel: &mut Appel,
     identite: &Identite,
-    liaison: &asl_cle::LiaisonDeCanal,
+    liaison: &air_locator_key::LiaisonDeCanal,
 ) -> bool {
     let Ok(defi) = appel.requete("GET", "/v1/defi", &[], &[]).await else {
         return false;
@@ -365,15 +369,16 @@ async fn authentifier(
     if defi.statut.value() != 200 {
         return false;
     }
-    let Ok(octets) = <[u8; asl_cle::DEFI_OCTETS]>::try_from(defi.corps) else {
+    let Ok(octets) = <[u8; air_locator_key::DEFI_OCTETS]>::try_from(defi.corps) else {
         return false;
     };
-    let Ok(signature) = identite.repondre(&asl_cle::Defi::depuis_octets(octets), liaison) else {
+    let Ok(signature) = identite.repondre(&air_locator_key::Defi::depuis_octets(octets), liaison)
+    else {
         return false;
     };
 
     let mut preuve = Vec::with_capacity(81);
-    preuve.push(asl_id::Genre::Machine.prefixe());
+    preuve.push(air_locator_id::Genre::Machine.prefixe());
     preuve.extend_from_slice(identite.machine().octets());
     preuve.extend_from_slice(signature.octets());
 

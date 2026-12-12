@@ -114,7 +114,7 @@ fn enroler_ou_dire(config: &Path, code: &str) -> Result<String, String> {
 
     // **LA FORME DU CODE SE JUGE AVANT DE L'EMPLOYER.** Un code mal recopié
     // refusé par l'annuaire coûterait l'aller-retour, et le code est périssable.
-    asl_cle::CodeEnrolement::analyser(code)
+    air_locator_key::CodeEnrolement::analyser(code)
         .map_err(|_| format!("`{code}` n'est pas un code d'enrôlement"))?;
 
     let cibles = cibles(&configuration.asl.directories)?;
@@ -124,7 +124,7 @@ fn enroler_ou_dire(config: &Path, code: &str) -> Result<String, String> {
     // **ELLE EST GÉNÉRÉE ICI, ET SA MOITIÉ PRIVÉE NE SORTIRA PAS.** L'annuaire
     // ne connaîtra que la moitié publique.
     let graine = du_noyau::<GRAINE_OCTETS>()?;
-    let enrolement = asl_client::Enrolement::nouveau(graine);
+    let enrolement = air_locator_client::Enrolement::nouveau(graine);
 
     // ── 3. LA TOURNÉE ───────────────────────────────────────────────────────
     let executeur = tokio::runtime::Builder::new_current_thread()
@@ -165,12 +165,28 @@ fn enroler_ou_dire(config: &Path, code: &str) -> Result<String, String> {
 /// Rend la machine, et le compte quand l'annuaire le nomme.
 async fn demander(
     adresse: std::net::SocketAddr,
-    identite: asl_id::Identifiant,
-    enrolement: &asl_client::Enrolement,
+    identite: air_locator_id::Identifiant,
+    enrolement: &air_locator_client::Enrolement,
     code: &str,
-) -> Result<(asl_id::Identifiant, Option<asl_id::Identifiant>), String> {
-    let confiance = ams_tls::asl_config(&[identite])
-        .map_err(|erreur| format!("la confiance ne se monte pas : {erreur}"))?;
+) -> Result<
+    (
+        air_locator_id::Identifiant,
+        Option<air_locator_id::Identifiant>,
+    ),
+    String,
+> {
+    // L'aléa de TLS s'ouvre ICI, avant toute connexion : une source absente ou
+    // qui n'est pas `/dev/urandom` se dit en clair, au lieu d'une poignée de
+    // main qui échoue sans dire pourquoi.
+    ams_tls_systeme::ALEA
+        .amorcer()
+        .map_err(|erreur| format!("aléa de TLS : {erreur}"))?;
+    let confiance = air_tls::asl_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &[identite],
+    )
+    .map_err(|erreur| format!("la confiance ne se monte pas : {erreur}"))?;
 
     // **L'ALÉA VIENT DU NOYAU** : §5.2 de RFC 9001 dérive les clés `Initial` de
     // l'identifiant de connexion, et un identifiant devinable les rendrait
@@ -184,7 +200,7 @@ async fn demander(
     let autorite = identite.texte();
     let mut appel = Appel::ouvrir(
         adresse,
-        ams_tls::nom_de_serveur(adresse),
+        air_tls::nom_de_serveur(adresse),
         autorite.as_str(),
         confiance,
         &alea,
@@ -194,9 +210,9 @@ async fn demander(
 
     // **LA LIAISON DE CANAL LIE LA PREUVE À CETTE CONNEXION-CI** (RFC 8446
     // §7.5). Sans elle, une preuve captée ailleurs vaudrait ici.
-    let liaison = asl_cle::LiaisonDeCanal::depuis_octets(
+    let liaison = air_locator_key::LiaisonDeCanal::depuis_octets(
         appel
-            .exporter(asl_client::ETIQUETTE_LIAISON, None)
+            .exporter(air_locator_client::ETIQUETTE_LIAISON, None)
             .map_err(|quoi| format!("{quoi}"))?,
     );
 
@@ -209,13 +225,13 @@ async fn demander(
     }
     // **LA LONGUEUR EXACTE, ET NON « AU MOINS »** : un défi plus court complété
     // de zéros serait un défi plus faible que ce que son nom promet.
-    let defi: [u8; asl_cle::DEFI_OCTETS] = defi
+    let defi: [u8; air_locator_key::DEFI_OCTETS] = defi
         .corps
         .try_into()
         .map_err(|_| String::from("défi : la longueur n'est pas celle attendue"))?;
 
     let corps = enrolement
-        .corps(code, &asl_cle::Defi::depuis_octets(defi), &liaison)
+        .corps(code, &air_locator_key::Defi::depuis_octets(defi), &liaison)
         .map_err(|_| String::from("le code ne se compose pas"))?;
 
     let reponse = appel
@@ -252,7 +268,13 @@ async fn demander(
 /// annuaire d'avant 0.3.0 ne le rend pas, et `GET /v1/moi` l'apprendra.
 fn lire_l_enrolee(
     corps: &[u8],
-) -> Result<(asl_id::Identifiant, Option<asl_id::Identifiant>), String> {
+) -> Result<
+    (
+        air_locator_id::Identifiant,
+        Option<air_locator_id::Identifiant>,
+    ),
+    String,
+> {
     let mut lecteur = ams_api::Reader::new(corps);
     let mut machine = None;
     let mut proprietaire = None;
@@ -269,7 +291,7 @@ fn lire_l_enrolee(
             }
             ams_api::Event::Text(texte) => {
                 if let (Some(champ), Some(lu)) = (attendu, texte.as_plain()) {
-                    let identifiant = asl_id::Identifiant::analyser(lu).ok();
+                    let identifiant = air_locator_id::Identifiant::analyser(lu).ok();
                     if champ == "machine" {
                         machine = identifiant;
                     } else {
@@ -293,10 +315,12 @@ fn lire_l_enrolee(
 /// adresses et leurs identités vivent dans la bibliothèque, et ASL fonctionne
 /// sans DNS (C20). Un locateur qui n'est pas une adresse littérale est donc
 /// sauté — c'est un nom, et nous n'en résolvons pas.
-fn cibles(declares: &[String]) -> Result<Vec<(std::net::SocketAddr, asl_id::Identifiant)>, String> {
+fn cibles(
+    declares: &[String],
+) -> Result<Vec<(std::net::SocketAddr, air_locator_id::Identifiant)>, String> {
     if declares.is_empty() {
         let mut cibles = Vec::new();
-        for racine in &asl_racines::RACINES {
+        for racine in &air_locator_roots::RACINES {
             let Some(identite) = racine.identite() else {
                 continue;
             };
@@ -327,8 +351,9 @@ fn cibles(declares: &[String]) -> Result<Vec<(std::net::SocketAddr, asl_id::Iden
         let adresse = hote
             .parse()
             .map_err(|_| format!("`{hote}` n'est pas une adresse : ASL ne résout aucun nom"))?;
-        let identite = asl_id::Identifiant::analyser_genre(asl_id::Genre::Annuaire, identite)
-            .map_err(|_| format!("`{identite}` n'est pas l'identifiant d'un annuaire"))?;
+        let identite =
+            air_locator_id::Identifiant::analyser_genre(air_locator_id::Genre::Annuaire, identite)
+                .map_err(|_| format!("`{identite}` n'est pas l'identifiant d'un annuaire"))?;
         cibles.push((adresse, identite));
     }
     Ok(cibles)
@@ -338,8 +363,8 @@ fn cibles(declares: &[String]) -> Result<Vec<(std::net::SocketAddr, asl_id::Iden
 fn poser_la_fiche(
     fiche: &Path,
     repertoire: &std::fs::Metadata,
-    machine: asl_id::Identifiant,
-    compte: Option<asl_id::Identifiant>,
+    machine: air_locator_id::Identifiant,
+    compte: Option<air_locator_id::Identifiant>,
     graine: &[u8; GRAINE_OCTETS],
 ) -> Result<(), String> {
     let mut place = [0_u8; ams_asl::FICHE_OCTETS_MAX];
@@ -398,8 +423,8 @@ fn du_noyau<const N: usize>() -> Result<[u8; N], String> {
 /// Ce qu'on dit à qui vient d'enrôler sa machine.
 fn dire(
     fiche: &Path,
-    machine: asl_id::Identifiant,
-    compte: Option<asl_id::Identifiant>,
+    machine: air_locator_id::Identifiant,
+    compte: Option<air_locator_id::Identifiant>,
     annuaire: std::net::SocketAddr,
 ) -> String {
     let mut dit = format!(

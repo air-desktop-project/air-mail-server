@@ -1,0 +1,21 @@
+[package]
+name = "ams-tls-systeme"
+description = "L'aléa et l'horloge du système, que les configurations d'air-tls reçoivent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# `Cryptography` : le fournisseur et le groupe hybride, montés sur UNE source
+# d'aléa que cette crate apporte.
+air-tls = { workspace = true }
+# Pour ses seuls traits : `SecureRandom` (que la source implémente) et
+# `TimeProvider` (dont l'horloge du système, `DefaultTimeProvider`, est celle
+# de `rustls` sous sa feature `std`).
+rustls = { workspace = true }
+
+[lints]
+workspace = true

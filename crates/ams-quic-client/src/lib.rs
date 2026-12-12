@@ -176,12 +176,14 @@ pub fn config_client(autorite: &[u8]) -> Arc<ClientConfig> {
             .add(der.expect("certificat lisible"))
             .expect("racine ajoutable");
     }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ams_tls::provider_quic()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(racines)
-        .with_no_client_auth();
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(air_tls::provider_quic(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(racines)
+    .with_no_client_auth();
+    config.alpn_protocols = air_tls::alpn_h3();
     Arc::new(config)
 }
 
@@ -594,6 +596,10 @@ impl Client {
                 if pris == 0 {
                     break;
                 }
+                #[expect(
+                    deprecated,
+                    reason = "client d'essai : la production (`ams-quic-tls`) passe par `read_hs_in_space`"
+                )]
                 self.tls
                     .read_hs(&vers[..pris])
                     .expect("le client accepte ce que le serveur dit");

@@ -500,7 +500,10 @@ async fn un_echange_scram_en_deux_tours_ouvre_la_session() {
     ecrire(&mut lecteur, b"a001 STARTTLS\r\n").await;
     assert!(ligne(&mut lecteur).await.starts_with("a001 OK Begin TLS"));
 
-    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(ams_tls::relay_config()));
+    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(air_tls::relay_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+    )));
     let chiffre = connecteur
         .connect("localhost".try_into().expect("nom"), lecteur.into_inner())
         .await
@@ -709,7 +712,10 @@ async fn un_litteral_synchronisant_traverse_la_socket() {
     assert!(ligne(&mut lecteur).await.starts_with("a001 OK Begin TLS"));
 
     let flux = lecteur.into_inner();
-    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(ams_tls::relay_config()));
+    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(air_tls::relay_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+    )));
     let chiffre = connecteur
         .connect("localhost".try_into().expect("nom"), flux)
         .await
@@ -824,7 +830,10 @@ async fn authenticate_plain_traverse_la_socket() {
     ecrire(&mut lecteur, b"a001 STARTTLS\r\n").await;
     ligne(&mut lecteur).await;
 
-    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(ams_tls::relay_config()));
+    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(air_tls::relay_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+    )));
     let chiffre = connecteur
         .connect("localhost".try_into().expect("nom"), lecteur.into_inner())
         .await
@@ -925,7 +934,10 @@ async fn authentifiee(
     ligne(&mut lecteur).await;
     ecrire(&mut lecteur, b"a001 STARTTLS\r\n").await;
     ligne(&mut lecteur).await;
-    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(ams_tls::relay_config()));
+    let connecteur = tokio_rustls::TlsConnector::from(Arc::new(air_tls::relay_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+    )));
     let chiffre = connecteur
         .connect("localhost".try_into().expect("nom"), lecteur.into_inner())
         .await

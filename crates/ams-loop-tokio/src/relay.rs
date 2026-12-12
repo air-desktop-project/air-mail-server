@@ -20,7 +20,7 @@
 //!
 //! # LE CHIFFREMENT EST OPPORTUNISTE, ET IL N'AUTHENTIFIE PERSONNE
 //!
-//! Voir `ams_tls::relay_config` : le `MX` vient d'un DNS non validé, et vérifier
+//! Voir `air_tls::relay_config` : le `MX` vient d'un DNS non validé, et vérifier
 //! un certificat contre un nom qu'un attaquant vient de choisir ne prouverait
 //! rien. Ce qui est acquis est réel et limité — un espion passif ne lit plus
 //! rien — et ce qui ne l'est pas est écrit plutôt que tu.
@@ -35,10 +35,12 @@ use std::string::{String, ToString as _};
 use std::sync::Arc;
 use std::vec::Vec;
 
+use air_dane::{Policy, Unreachable};
 use ams_proto_smtp::{Limits, Reply, Status, Stuffer, reply_len, stuffed_max};
 use ams_session::{
     CLIENT_COMMAND_MAX, ClientConfig, ClientDsn, ClientOutcome, ClientStep, SmtpClient,
 };
+use ams_tls_systeme::{CRYPTOGRAPHIE, horloge};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -46,7 +48,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::connection::lire;
-use crate::resolver::{Mx, Resolver, Tlsa};
+use crate::resolver::{Mx, Resolver};
 
 /// Un relais de sortie : tout ce qui part passe par lui.
 ///
@@ -489,9 +491,9 @@ impl Relay {
                 // le choix de nous faire parler en clair. Il est traité comme
                 // injoignable : on passe au suivant, et sans suivant la remise
                 // est ajournée.
-                Dane::Panne => {
+                Dane::Panne(echec) => {
                     candidats = candidats.saturating_add(1);
-                    self.consigner_panne_tlsa(domaine, hote);
+                    self.consigner_panne_tlsa(domaine, hote, echec);
                     issue = plus_parlante(issue, RelayOutcome::Unreachable);
                     continue;
                 }
@@ -569,13 +571,17 @@ impl Relay {
     }
 
     /// Consigne une panne de la question `TLSA` d'un serveur, pour le rapport
-    /// TLS (RFC 8460).
+    /// TLS (RFC 8460), sous le genre `tlsa` : c'est une défaillance propre à
+    /// DANE, et la politique — les `TLSA` — n'a pas pu être retenue, d'où des
+    /// lignes vides.
     ///
-    /// **`dnssec-invalid`** (§4.3.2.1 : « no valid records were returned from
-    /// the recursive resolver »), sous le genre `tlsa` : c'est une défaillance
-    /// propre à DANE, et la politique — les `TLSA` — n'a pas pu être lue, d'où
-    /// des lignes vides.
-    fn consigner_panne_tlsa(&self, domaine: &str, hote: &str) {
+    /// - **`dnssec-invalid`** (§4.3.2.1 : « no valid records were returned
+    ///   from the recursive resolver ») : la réponse « bogus », ou la question
+    ///   qui a échoué ;
+    /// - **`tlsa-invalid`** (« a validation error in the TLSA record ») : le
+    ///   jeu a été lu, et `air-dane` le refuse tel quel — au-delà de sa borne,
+    ///   ou une réponse « secure » vide.
+    fn consigner_panne_tlsa(&self, domaine: &str, hote: &str, echec: ams_tlsrpt::ResultType) {
         let Some(rapports) = self.rapports.as_ref() else {
             return;
         };
@@ -585,7 +591,7 @@ impl Relay {
             policy_type: ams_tlsrpt::PolicyType::Tlsa,
             policy_strings: Vec::new(),
             mx_hosts: Vec::new(),
-            failure: Some(ams_tlsrpt::ResultType::DnssecInvalid),
+            failure: Some(echec),
         });
     }
 
@@ -684,11 +690,21 @@ impl Relay {
 
     /// Ce que DANE exige de ce serveur (§2.2 de RFC 7672).
     ///
-    /// [`Dane::Opportuniste`] : pas de `TLSA`, une réponse non authentifiée, ou
-    /// un `MX` non authentifié — la remise est alors ce qu'elle était.
-    /// [`Dane::Chiffrement`] : un jeu authentifié dont aucun enregistrement
-    /// n'est utilisable — un `RDATA` malformé compris. [`Dane::Authentification`] :
-    /// au moins un utilisable. [`Dane::Panne`] : la question a échoué.
+    /// C'est [`Policy::from_resolution`] d'`air-dane` qui décide, sur la
+    /// [`air_dane::Resolution`] que le résolveur a rangée (voir
+    /// `Resolver::tlsa`, seul endroit où l'authenticité s'affirme) :
+    ///
+    /// - [`Dane::Opportuniste`] : pas de `TLSA` (absence, prouvée ou non), une
+    ///   réponse non authentifiée, ou un `MX` non authentifié — la remise est
+    ///   alors ce qu'elle était ;
+    /// - [`Dane::Chiffrement`] : un jeu authentifié dont aucun enregistrement
+    ///   n'est utilisable — un `RDATA` malformé compris ;
+    /// - [`Dane::Authentification`] : au moins un utilisable, et la
+    ///   configuration qui l'EXIGE, sur le jeu retenu par `air-dane` (agilité
+    ///   d'empreinte appliquée) ;
+    /// - [`Dane::Panne`] : la question a échoué, ou le jeu est refusé tel quel
+    ///   (plus de `MAX_TLSA_RECORDS` enregistrements) — ce serveur est
+    ///   injoignable (§2.1.2).
     ///
     /// **LES DEUX RÉPONSES DOIVENT ÊTRE AUTHENTIQUES**, celle du `MX` comme
     /// celle du `TLSA`. Un `MX` qu'un tiers a pu réécrire désignerait un serveur
@@ -698,24 +714,28 @@ impl Relay {
         if !mx_authentique {
             return Dane::Opportuniste;
         }
-        let nom = std::format!("{}{hote}", ams_dane::SMTP_PREFIX);
-        let (rdata, authentique) = match self.resolveur.tlsa(nom.as_bytes()).await {
-            Tlsa::Reponse { rdata, authentique } => (rdata, authentique),
-            Tlsa::Absent => return Dane::Opportuniste,
-            Tlsa::Panne => return Dane::Panne,
-        };
-        // **L'EXIGENCE SE LIT SUR LES `RDATA` BRUTS**, pas sur ce qui s'en
+        let nom = std::format!("{}{hote}", air_dane::SMTP_PREFIX);
+        let resolution = self.resolveur.tlsa(nom.as_bytes()).await;
+        // **LA POLITIQUE SE LIT SUR LES `RDATA` BRUTS**, pas sur ce qui s'en
         // décode : un `RDATA` malformé dans une réponse signée est un
         // enregistrement inutilisable, et l'écarter ferait d'un jeu
         // entièrement malformé un jeu vide — donc une remise opportuniste.
-        let exigence =
-            ams_dane::Requirement::from_rdata(rdata.iter().map(Vec::as_slice), authentique);
-        match exigence {
-            ams_dane::Requirement::Opportunistic => Dane::Opportuniste,
-            ams_dane::Requirement::Encrypt => Dane::Chiffrement,
-            ams_dane::Requirement::Authenticate => {
-                Dane::Authentification(Arc::new(ams_tls::dane_config(rdata)))
-            }
+        // `air-dane` les reçoit tels quels.
+        match Policy::from_resolution(&resolution) {
+            Ok(Policy::Opportunistic) => Dane::Opportuniste,
+            Ok(Policy::EncryptionRequired) => Dane::Chiffrement,
+            Ok(Policy::AuthenticationRequired(jeu)) => Dane::Authentification(Arc::new(
+                air_tls::dane_config(&CRYPTOGRAPHIE, horloge(), jeu),
+            )),
+            // `Policy` est `#[non_exhaustive]`. Une politique qu'on ne connaît
+            // pas ne s'applique pas à moitié : ce serveur est tenu pour
+            // injoignable, jamais pour opportuniste.
+            //
+            // Au rapport, `tlsa-invalid` : la résolution a RÉUSSI — c'est le
+            // jeu lu qui n'a pas pu être appliqué. `dnssec-invalid` accuserait
+            // à tort le DNS du domaine.
+            Ok(_) => Dane::Panne(ams_tlsrpt::ResultType::TlsaInvalid),
+            Err(raison) => Dane::Panne(type_de_panne(raison)),
         }
     }
 
@@ -1156,8 +1176,25 @@ enum Dane {
     Chiffrement,
     /// La configuration TLS qui EXIGE un `TLSA` satisfait.
     Authentification(Arc<rustls::ClientConfig>),
-    /// La question `TLSA` a échoué : on ne remet pas à ce serveur.
-    Panne,
+    /// La question `TLSA` a échoué, ou son jeu est refusé : on ne remet pas
+    /// à ce serveur. Le type de résultat va au rapport TLS (RFC 8460).
+    Panne(ams_tlsrpt::ResultType),
+}
+
+/// Le type de résultat TLSRPT d'un refus d'`air-dane`.
+///
+/// Une RÉSOLUTION en échec (`Bogus`, panne) est `dnssec-invalid` ; un jeu
+/// obtenu mais refusé tel quel (trop d'enregistrements, réponse signée vide)
+/// est `tlsa-invalid`.
+fn type_de_panne(raison: Unreachable) -> ams_tlsrpt::ResultType {
+    match raison {
+        Unreachable::Bogus | Unreachable::ResolutionFailure => {
+            ams_tlsrpt::ResultType::DnssecInvalid
+        }
+        // `Unreachable` est `#[non_exhaustive]` : une raison qu'`air-dane`
+        // ajouterait un jour porte sur le jeu lu, pas sur la résolution.
+        _ => ams_tlsrpt::ResultType::TlsaInvalid,
+    }
 }
 
 /// Ce qu'une remise exige du chiffrement, DANE authentifiant mis à part.

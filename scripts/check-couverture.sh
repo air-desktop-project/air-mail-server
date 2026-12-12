@@ -57,14 +57,12 @@ CRATES_SANS_IO=(
     ams-session
     ams-guard
     ams-queue
-    ams-tls
     ams-dkim
     ams-push
     ams-attest
     ams-spf
     ams-dns
     ams-dmarc
-    ams-dane
     ams-mtasts
     ams-tlsrpt
     ams-config

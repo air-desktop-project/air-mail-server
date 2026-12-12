@@ -36,8 +36,8 @@
 //!   machine — **un diagnostic faux, sur une machine saine**, et personne ne
 //!   saurait d'où il vient.
 
-use asl_id::{Genre, Identifiant};
-use asl_proto::{Annonce, NOM_ASL_ECHO, NomService, PointEcoute, Port, Protocole};
+use air_locator_id::{Genre, Identifiant};
+use air_locator_protocol::{Annonce, NOM_ASL_ECHO, NomService, PointEcoute, Port, Protocole};
 use core::net::IpAddr;
 
 use crate::Faute;

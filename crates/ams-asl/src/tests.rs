@@ -18,8 +18,8 @@ use alloc::string::ToString as _;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use asl_id::{Genre, Identifiant};
-use asl_proto::Protocole;
+use air_locator_id::{Genre, Identifiant};
+use air_locator_protocol::Protocole;
 
 use crate::annonce::{
     Declaration, composer_une_annonce, verifier_les_declarations, verifier_un_nom,
@@ -374,7 +374,7 @@ fn les_huit_noms_d_usage_s_annoncent() {
     verifier_les_declarations(&declarations).expect("les huit tiennent ensemble");
 
     let locales = [IpAddr::V6(Ipv6Addr::LOCALHOST)];
-    let mut place = [0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = [0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     for declaration in &declarations {
         let combien = composer_une_annonce(machine(), declaration, &locales, &mut place)
             .expect("elle s'encode");
@@ -397,7 +397,7 @@ fn un_point_udp_s_annonce() {
         protocole: Protocole::Udp,
         port: 8443,
     };
-    let mut place = [0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = [0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     let combien =
         composer_une_annonce(machine(), &declaration, &[], &mut place).expect("elle s'encode");
     let texte = core::str::from_utf8(&place[..combien]).expect("de l'UTF-8");
@@ -413,7 +413,7 @@ fn sans_adresse_locale_l_annonce_n_en_porte_aucune() {
         protocole: Protocole::Tcp,
         port: 25,
     };
-    let mut place = [0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = [0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     let combien =
         composer_une_annonce(machine(), &declaration, &[], &mut place).expect("elle s'encode");
     let texte = core::str::from_utf8(&place[..combien]).expect("de l'UTF-8");
@@ -456,7 +456,7 @@ fn un_mauvais_nom_est_refuse_par_les_deux_portes() {
         verifier_les_declarations(&[declaration]),
         Err(Faute::NomRefuse)
     );
-    let mut place = [0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = [0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     assert_eq!(
         composer_une_annonce(machine(), &declaration, &[], &mut place),
         Err(Faute::NomRefuse)
@@ -513,7 +513,7 @@ fn un_port_nul_est_refuse() {
         verifier_les_declarations(&[declaration]),
         Err(Faute::PortNul)
     );
-    let mut place = [0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = [0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     assert_eq!(
         composer_une_annonce(machine(), &declaration, &[], &mut place),
         Err(Faute::PortNul)
@@ -554,7 +554,7 @@ fn seule_une_machine_annonce() {
         protocole: Protocole::Tcp,
         port: 25,
     };
-    let mut place = [0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = [0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     assert_eq!(
         composer_une_annonce(compte(), &declaration, &[], &mut place),
         Err(Faute::PasUneMachine)
@@ -568,7 +568,8 @@ fn seule_une_machine_annonce() {
 /// ferait rendre `indetermine` sans qu'on sache pourquoi.
 #[test]
 fn trop_d_adresses_locales_fait_refuser_le_protocole() {
-    let locales: Vec<IpAddr> = (0..=u8::try_from(asl_proto::ADRESSES_MAX).unwrap_or(u8::MAX))
+    let locales: Vec<IpAddr> = (0..=u8::try_from(air_locator_protocol::ADRESSES_MAX)
+        .unwrap_or(u8::MAX))
         .map(|rang| IpAddr::V4(Ipv4Addr::new(192, 0, 2, rang)))
         .collect();
     let declaration = Declaration {
@@ -576,7 +577,7 @@ fn trop_d_adresses_locales_fait_refuser_le_protocole() {
         protocole: Protocole::Tcp,
         port: 25,
     };
-    let mut place = [0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = [0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     assert_eq!(
         composer_une_annonce(machine(), &declaration, &locales, &mut place),
         Err(Faute::ProtocoleRefuse)
@@ -625,7 +626,7 @@ fn ce_qu_on_retient_d_une_reponse() {
     let cadence = lire_la_reponse(corps.as_bytes()).expect("elle se lit");
     assert_eq!(cadence.keepalive_secondes, 10);
     assert_eq!(cadence.inactivite_secondes, 30);
-    assert_eq!(cadence.derriere_nat, asl_proto::VerdictNat::Non);
+    assert_eq!(cadence.derriere_nat, air_locator_protocol::VerdictNat::Non);
     assert_eq!(cadence.joignables, 1);
     assert_eq!(cadence.injoignables, 1);
     assert_eq!(

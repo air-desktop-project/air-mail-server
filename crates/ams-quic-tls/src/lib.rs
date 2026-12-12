@@ -12,7 +12,7 @@
 //! - `ams-quic` tient les règles de §4 — quels octets vont à quel niveau, ce qui
 //!   se refuse entre eux. **Elle n'alloue pas**, et `rustls::quic::write_hs`
 //!   demande un `Vec`.
-//! - `ams-tls` rend un fournisseur capable de chiffrer un paquet QUIC. Elle
+//! - `air-tls` rend un fournisseur capable de chiffrer un paquet QUIC. Elle
 //!   décrit « TLS 1.3 : établissement et chiffrement d'enregistrements » — y
 //!   loger une machine de connexion QUIC ferait mentir son manifeste.
 //!
@@ -479,7 +479,7 @@ impl Poignee {
     /// `no_application_protocol` (§4.8).
     pub fn check_alpn(&self) -> Result<(), Error> {
         match self.alpn() {
-            Some(dit) if dit == ams_tls::ALPN_H3 => Ok(()),
+            Some(dit) if dit == air_tls::ALPN_H3 => Ok(()),
             _ => Err(Error::new(Reason::WrongAlpn)),
         }
     }
@@ -504,9 +504,24 @@ impl Poignee {
             if pris == 0 {
                 return Ok(());
             }
+            // **L'ESPACE EST DIT À `rustls`** (`read_hs_in_space`, depuis
+            // `rustls` 0.23.47) : un message de poignée de main coupé à cheval
+            // sur un changement de niveau est refusé (`unexpected_message`),
+            // au lieu d'être recollé d'un niveau sur l'autre. `read_hs`, qui
+            // ne le vérifiait pas, est déprécié.
             self.tls
-                .read_hs(&vers[..pris])
+                .read_hs_in_space(&vers[..pris], Self::espace(niveau))
                 .map_err(|erreur| Error::depuis_alerte(&erreur, self.tls.alert()))?;
+        }
+    }
+
+    /// L'espace de numéros de paquet d'un niveau (§12.3 de RFC 9000) : `0-RTT`
+    /// et `1-RTT` partagent celui des données d'application.
+    const fn espace(level: Level) -> rustls::quic::Space {
+        match level {
+            Level::Initial => rustls::quic::Space::Initial,
+            Level::Handshake => rustls::quic::Space::Handshake,
+            Level::ZeroRtt | Level::OneRtt => rustls::quic::Space::ApplicationData,
         }
     }
 
@@ -557,7 +572,7 @@ pub fn generic_close_code() -> u64 {
 ///
 /// §5 de RFC 9001 : la protection de paquet n'est pas celle des enregistrements
 /// TLS. Une suite peut savoir l'une sans savoir l'autre, et c'est exactement le
-/// cas du fournisseur pur Rust monté sans [`ams_tls::provider_quic`].
+/// cas du fournisseur pur Rust monté sans [`air_tls::provider_quic`].
 fn sait_chiffrer_quic(config: &ServerConfig) -> bool {
     suites_savent_chiffrer_quic(&config.crypto_provider().cipher_suites)
 }

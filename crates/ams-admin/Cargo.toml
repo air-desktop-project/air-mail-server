@@ -42,17 +42,18 @@ ams-store = { workspace = true }
 # générée ici, sa moitié privée ne sort pas, et l'annuaire n'en connaît que la
 # moitié publique (C14 : aucun secret partagé).
 #
-# `ams-asl` compose la fiche, `ams-quic-dial` porte la connexion, `ams-tls` la
-# confiance — ni autorité ni nom, une clé. `asl-client` compose la preuve de
-# possession, `asl-cle` lit le code et le défi, `asl-id` nomme les
-# identifiants, `asl-racines` donne les racines embarquées et leurs adresses.
+# `ams-asl` compose la fiche, `ams-quic-dial` porte la connexion, `air-tls` la
+# confiance — ni autorité ni nom, une clé. `air-locator-client` compose la preuve de
+# possession, `air-locator-key` lit le code et le défi, `air-locator-id` nomme les
+# identifiants, `air-locator-roots` donne les racines embarquées et leurs adresses.
 ams-asl = { workspace = true }
 ams-quic-dial = { workspace = true }
-ams-tls = { workspace = true }
-asl-client = { workspace = true }
-asl-cle = { workspace = true }
-asl-id = { workspace = true }
-asl-racines = { workspace = true }
+air-tls = { workspace = true }
+ams-tls-systeme = { workspace = true }
+air-locator-client = { workspace = true }
+air-locator-key = { workspace = true }
+air-locator-id = { workspace = true }
+air-locator-roots = { workspace = true }
 # UN EXÉCUTEUR POUR UN SEUL VERBE. Le reste de cet outil est synchrone, et le
 # reste. `new_current_thread` : un enrôlement est un aller-retour, pas une
 # charge — un ordonnanceur à plusieurs fils serait du poids pour rien.

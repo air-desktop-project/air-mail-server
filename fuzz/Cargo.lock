@@ -38,15 +38,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "air-locator-api"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-echo",
+ "air-locator-id",
+ "air-locator-protocol",
+]
+
+[[package]]
+name = "air-locator-client"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-api",
+ "air-locator-echo",
+ "air-locator-id",
+ "air-locator-key",
+ "air-locator-protocol",
+ "air-locator-roots",
+]
+
+[[package]]
+name = "air-locator-echo"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-id",
+ "air-locator-key",
+]
+
+[[package]]
+name = "air-locator-id"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+
+[[package]]
+name = "air-locator-key"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-id",
+ "ed25519-dalek",
+ "p256",
+ "sha2",
+]
+
+[[package]]
+name = "air-locator-protocol"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-id",
+]
+
+[[package]]
+name = "air-locator-roots"
+version = "0.8.0"
+source = "git+ssh://git@github.com/air-desktop-project/air.git?rev=03ec378c49db2039028fa1aea6cbd72ae5dd7eb0#03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
+dependencies = [
+ "air-locator-api",
+ "air-locator-id",
+ "air-locator-key",
+]
+
+[[package]]
 name = "air-mail-server-fuzz"
 version = "0.0.0"
 dependencies = [
+ "air-locator-id",
  "ams-api",
  "ams-asl",
  "ams-attest",
  "ams-auth",
  "ams-config",
- "ams-dane",
  "ams-dkim",
  "ams-dmarc",
  "ams-dns",
@@ -70,17 +136,14 @@ dependencies = [
  "ams-sasl",
  "ams-session",
  "ams-spf",
- "ams-tls",
  "ams-tlsrpt",
  "arbitrary",
- "asl-id",
  "libfuzzer-sys",
- "rustls",
 ]
 
 [[package]]
 name = "ams-api"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-proto-http",
  "ams-sasl",
@@ -89,17 +152,17 @@ dependencies = [
 
 [[package]]
 name = "ams-asl"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
- "asl-client",
- "asl-id",
- "asl-proto",
- "asl-racines",
+ "air-locator-client",
+ "air-locator-id",
+ "air-locator-protocol",
+ "air-locator-roots",
 ]
 
 [[package]]
 name = "ams-attest"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "p256",
  "p384",
@@ -109,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "ams-auth"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-sasl",
  "argon2",
@@ -119,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "ams-config"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-auth",
  "ams-guard",
@@ -132,15 +195,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "ams-dane"
-version = "0.2.71"
-dependencies = [
- "sha2",
-]
-
-[[package]]
 name = "ams-dkim"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ed25519-dalek",
  "rsa",
@@ -149,23 +205,23 @@ dependencies = [
 
 [[package]]
 name = "ams-dmarc"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-dns"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-field-codec"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-guard"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-h3"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-proto-h3",
  "ams-proto-http",
@@ -175,19 +231,19 @@ dependencies = [
 
 [[package]]
 name = "ams-index"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-mime"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-mtasts"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-h2"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-field-codec",
  "ams-proto-http",
@@ -195,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "ams-proto-h3"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-field-codec",
  "ams-proto-http",
@@ -204,27 +260,27 @@ dependencies = [
 
 [[package]]
 name = "ams-proto-http"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-imap"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-pop3"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-quic"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-proto-smtp"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-push"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -234,11 +290,11 @@ dependencies = [
 
 [[package]]
 name = "ams-queue"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "ams-quic"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-proto-quic",
  "ams-quic-crypto",
@@ -246,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "ams-quic-crypto"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -259,14 +315,14 @@ dependencies = [
 
 [[package]]
 name = "ams-sasl"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "ams-session"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-api",
  "ams-mime",
@@ -280,26 +336,11 @@ dependencies = [
 
 [[package]]
 name = "ams-spf"
-version = "0.2.71"
-
-[[package]]
-name = "ams-tls"
-version = "0.2.71"
-dependencies = [
- "ams-dane",
- "ams-quic-crypto",
- "asl-id",
- "asl-racines",
- "ml-kem",
- "rustls",
- "rustls-rustcrypto",
- "rustls-webpki",
- "x25519-dalek",
-]
+version = "0.2.72"
 
 [[package]]
 name = "ams-tlsrpt"
-version = "0.2.71"
+version = "0.2.72"
 dependencies = [
  "ams-mime",
 ]
@@ -323,72 +364,6 @@ dependencies = [
  "blake2",
  "cpufeatures",
  "password-hash",
-]
-
-[[package]]
-name = "asl-api"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-echo",
- "asl-id",
- "asl-proto",
-]
-
-[[package]]
-name = "asl-cle"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-id",
- "ed25519-dalek",
- "p256",
- "sha2",
-]
-
-[[package]]
-name = "asl-client"
-version = "0.27.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-client.git?rev=7db07a5#7db07a55e45fe477112be1f3313c1a4b813eda97"
-dependencies = [
- "asl-api",
- "asl-cle",
- "asl-echo",
- "asl-id",
- "asl-proto",
- "asl-racines",
-]
-
-[[package]]
-name = "asl-echo"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-cle",
- "asl-id",
-]
-
-[[package]]
-name = "asl-id"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-
-[[package]]
-name = "asl-proto"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-id",
-]
-
-[[package]]
-name = "asl-racines"
-version = "0.45.0"
-source = "git+https://github.com/air-desktop-project/air-service-locator-server.git?rev=f984ae8#f984ae887429d42c3bc990420138ec6ee804eb20"
-dependencies = [
- "asl-api",
- "asl-cle",
- "asl-id",
 ]
 
 [[package]]
@@ -425,6 +400,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -517,9 +493,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.5"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a52aa3fcda4e6302a9f48734f234d35d4721b96f8fe07d073f07ce9df4f0271"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -562,9 +538,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.3"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -629,6 +605,7 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -642,7 +619,6 @@ dependencies = [
  "elliptic-curve",
  "rfc6979",
  "signature",
- "spki",
  "zeroize",
 ]
 
@@ -652,7 +628,6 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
- "pkcs8",
  "signature",
 ]
 
@@ -664,9 +639,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "serde",
  "sha2",
- "signature",
  "subtle",
  "zeroize",
 ]
@@ -685,8 +658,6 @@ dependencies = [
  "group",
  "hkdf",
  "hybrid-array",
- "pem-rfc7468",
- "pkcs8",
  "rand_core",
  "sec1",
  "subtle",
@@ -723,17 +694,6 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 
 [[package]]
 name = "getrandom"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
-dependencies = [
- "cfg-if",
- "libc",
- "wasi",
-]
-
-[[package]]
-name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
@@ -741,7 +701,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
- "rand_core",
 ]
 
 [[package]]
@@ -788,7 +747,6 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
- "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -809,28 +767,8 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom",
  "libc",
-]
-
-[[package]]
-name = "keccak"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
-dependencies = [
- "cfg-if",
- "cpufeatures",
-]
-
-[[package]]
-name = "kem"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
-dependencies = [
- "crypto-common",
- "rand_core",
 ]
 
 [[package]]
@@ -850,32 +788,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ml-kem"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e15f3e5b957493873e396a66914e83e616b6afe335cdef7efe5c6e1216aba66"
-dependencies = [
- "hybrid-array",
- "kem",
- "module-lattice",
- "rand_core",
- "sha3",
- "zeroize",
-]
-
-[[package]]
-name = "module-lattice"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c61b87c9683ab7cb1c6871d261ad5479b6b10ceb52c4352aaca3b5d35a8febe"
-dependencies = [
- "ctutils",
- "hybrid-array",
- "num-traits",
- "zeroize",
-]
-
-[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -883,12 +795,6 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
 ]
-
-[[package]]
-name = "once_cell"
-version = "1.21.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "p256"
@@ -927,12 +833,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "paste"
-version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
-
-[[package]]
 name = "pem-rfc7468"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -953,9 +853,9 @@ dependencies = [
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0-rc.5"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f485dbafe293ea6ccaa7d82bc591651a796eb8a9aec3df040b057b706073dbc3"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
  "der",
  "spki",
@@ -1058,29 +958,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "ring"
-version = "0.17.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
-dependencies = [
- "cc",
- "cfg-if",
- "getrandom 0.2.17",
- "libc",
- "untrusted",
- "windows-sys",
-]
-
-[[package]]
 name = "rsa"
-version = "0.10.0-rc.19"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33405e321e16ef941ca66e254f6904c3aafd3c7ff001fb88bf11c73eb75c2b85"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
 dependencies = [
  "const-oid",
  "crypto-bigint",
+ "crypto-common",
  "crypto-primes",
  "digest",
+ "hmac",
  "pkcs1",
  "pkcs8",
  "rand_core",
@@ -1097,67 +985,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
-]
-
-[[package]]
-name = "rustls"
-version = "0.23.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
-dependencies = [
- "once_cell",
- "rustls-pki-types",
- "rustls-webpki",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "rustls-pki-types"
-version = "1.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f4925028c7eb5d1fcdaf196971378ed9d2c1c4efc7dc5d011256f76c99c0a96"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
-name = "rustls-rustcrypto"
-version = "0.0.2-alpha"
-source = "git+https://github.com/RustCrypto/rustls-rustcrypto?rev=cb967bd6427865f72e5619326c16080cbfd98e53#cb967bd6427865f72e5619326c16080cbfd98e53"
-dependencies = [
- "aead",
- "aes-gcm",
- "chacha20poly1305",
- "crypto-common",
- "der",
- "digest",
- "ecdsa",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "hmac",
- "p256",
- "p384",
- "paste",
- "pkcs8",
- "rsa",
- "rustls",
- "rustls-pki-types",
- "sec1",
- "sha2",
- "signature",
- "x25519-dalek",
-]
-
-[[package]]
-name = "rustls-webpki"
-version = "0.103.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
-dependencies = [
- "ring",
- "rustls-pki-types",
- "untrusted",
 ]
 
 [[package]]
@@ -1221,23 +1048,13 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
-]
-
-[[package]]
-name = "sha3"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
-dependencies = [
- "digest",
- "keccak",
 ]
 
 [[package]]
@@ -1317,91 +1134,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "untrusted"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "wasi"
-version = "0.11.1+wasi-snapshot-preview1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
-
-[[package]]
-name = "windows-sys"
-version = "0.52.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-targets"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
-dependencies = [
- "windows_aarch64_gnullvm",
- "windows_aarch64_msvc",
- "windows_i686_gnu",
- "windows_i686_gnullvm",
- "windows_i686_msvc",
- "windows_x86_64_gnu",
- "windows_x86_64_gnullvm",
- "windows_x86_64_msvc",
-]
-
-[[package]]
-name = "windows_aarch64_gnullvm"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
-
-[[package]]
-name = "windows_aarch64_msvc"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
-
-[[package]]
-name = "windows_i686_gnu"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
-
-[[package]]
-name = "windows_i686_gnullvm"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
-
-[[package]]
-name = "windows_i686_msvc"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
-
-[[package]]
-name = "windows_x86_64_gnu"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
-
-[[package]]
-name = "windows_x86_64_gnullvm"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
-
-[[package]]
-name = "windows_x86_64_msvc"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
 name = "wnaf"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1411,17 +1143,6 @@ dependencies = [
  "group",
  "hybrid-array",
  "primefield",
-]
-
-[[package]]
-name = "x25519-dalek"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
-dependencies = [
- "curve25519-dalek",
- "rand_core",
- "zeroize",
 ]
 
 [[package]]

@@ -438,7 +438,7 @@ fn rsa_pkcs1(
     condensat: &[u8],
     signature: &[u8],
 ) -> bool {
-    rsa::RsaPublicKey::from_public_key_der(spki)
+    rsa::PublicKey::from_public_key_der(spki)
         .is_ok_and(|cle| schema.verify(&cle, condensat, signature).is_ok())
 }
 

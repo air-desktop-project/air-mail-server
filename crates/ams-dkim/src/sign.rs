@@ -34,7 +34,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use ed25519_dalek::Signer as _;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey as _;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::pkcs8::DecodePrivateKey as _;
@@ -74,7 +74,7 @@ const LIGNE_MAX: usize = 998;
 /// clé privée, et c'est le genre de fuite qu'on ne remarque qu'après.
 pub enum SigningKey {
     /// RSA (RFC 6376 §3.3.3).
-    Rsa(Box<RsaPrivateKey>),
+    Rsa(Box<PrivateKey>),
     /// Ed25519 (RFC 8463).
     Ed25519(Box<ed25519_dalek::SigningKey>),
 }
@@ -101,7 +101,7 @@ impl SigningKey {
         let ecrits = crate::base64::decoder_base64(corps, &mut der)?;
         let der = der.get(..ecrits).unwrap_or_default();
         if etiquette == b"RSA PRIVATE KEY" {
-            return RsaPrivateKey::from_pkcs1_der(der)
+            return PrivateKey::from_pkcs1_der(der)
                 .map(|cle| Self::Rsa(Box::new(cle)))
                 .map_err(|_| Error::MalformedKey);
         }
@@ -126,7 +126,7 @@ impl SigningKey {
     ///
     /// [`Error::MalformedKey`] si le DER n'est pas une clé RSA lisible.
     pub fn rsa_from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        RsaPrivateKey::from_pkcs8_der(der)
+        PrivateKey::from_pkcs8_der(der)
             .map(|cle| Self::Rsa(Box::new(cle)))
             .map_err(|_| Error::MalformedKey)
     }
@@ -175,7 +175,7 @@ impl SigningKey {
     pub fn public_record(&self) -> Vec<u8> {
         let (genre, brut): (&[u8], Vec<u8>) = match self {
             Self::Rsa(privee) => {
-                let publique = rsa::RsaPublicKey::from(privee.as_ref());
+                let publique = rsa::PublicKey::from(privee.as_ref());
                 let der = publique
                     .to_public_key_der()
                     .expect("une clé privée lisible a une partie publique encodable");

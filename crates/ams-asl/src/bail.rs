@@ -21,19 +21,19 @@
 //!   nous atteindre, à la seconde où l'on démarre, et non le jour où un
 //!   utilisateur s'en plaint.
 //!
-//! # POURQUOI CE MODULE EXISTE, PUISQUE `asl-proto` DÉCODE DÉJÀ
+//! # POURQUOI CE MODULE EXISTE, PUISQUE `air-locator-protocol` DÉCODE DÉJÀ
 //!
 //! Parce que le décodage demande un jeu de tampons que l'appelant doit tenir,
 //! et que ce qui nous intéresse est une poignée de valeurs `Copy`. Rendre une
-//! `asl_proto::Reponse` obligerait l'étage 3 à garder les tampons vivants le
+//! `air_locator_protocol::Reponse` obligerait l'étage 3 à garder les tampons vivants le
 //! temps qu'il la lise, pour quatre nombres et deux verdicts.
 //!
 //! **Ce module ne juge rien** : il ne fait que prendre ce dont la boucle a
 //! besoin — la cadence à poser sur la connexion, et de quoi écrire une ligne
 //! de journal qui dise la vérité.
 
-use asl_id::Identifiant;
-use asl_proto::{Reponse, VerdictNat, cadrage::TamponsReponse};
+use air_locator_id::Identifiant;
+use air_locator_protocol::{Reponse, VerdictNat, cadrage::TamponsReponse};
 
 use crate::Faute;
 
@@ -74,7 +74,7 @@ pub struct Cadence {
 ///
 /// [`Faute::ProtocoleRefuse`] si le corps ne se décode pas, ou s'il dit quelque
 /// chose que le protocole interdit — un point UDP jugé joignable, par exemple,
-/// qu'`asl-proto` refuse parce que rien ne l'a mesuré.
+/// qu'`air-locator-protocol` refuse parce que rien ne l'a mesuré.
 pub fn lire_la_reponse(corps: &[u8]) -> Result<Cadence, Faute> {
     let mut tampons = TamponsReponse::nouveaux();
     let lue = Reponse::decoder(corps, &mut tampons).map_err(|_| Faute::ProtocoleRefuse)?;
@@ -91,12 +91,17 @@ fn resumer(lue: &Reponse<'_>) -> Cadence {
         joignables: lue
             .joignabilite
             .iter()
-            .filter(|un| matches!(un.verdict, asl_proto::Verdict::Joignable { .. }))
+            .filter(|un| matches!(un.verdict, air_locator_protocol::Verdict::Joignable { .. }))
             .count(),
         injoignables: lue
             .joignabilite
             .iter()
-            .filter(|un| matches!(un.verdict, asl_proto::Verdict::Injoignable { .. }))
+            .filter(|un| {
+                matches!(
+                    un.verdict,
+                    air_locator_protocol::Verdict::Injoignable { .. }
+                )
+            })
             .count(),
     }
 }

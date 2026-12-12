@@ -27,11 +27,11 @@
 extern crate alloc;
 
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey};
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1::DecodeRsaPublicKey as _;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::pkcs8::DecodePublicKey as _;
-use rsa::traits::{PublicKeyParts as _, SignatureScheme as _};
+use rsa::traits::SignatureScheme as _;
 use sha2::{Digest as _, Sha256};
 
 use crate::base64::decoder_base64;
@@ -286,21 +286,49 @@ fn verifier_rsa(key: &[u8], digest: &[u8; DIGEST_LEN], signature: &[u8]) -> Resu
     // RFC 6376 §3.6.1 veut un `SubjectPublicKeyInfo` (RFC 5280). Des zones en
     // publient pourtant sous la forme nue de PKCS#1, et un vérificateur qui les
     // refuserait ferait échouer des signataires par ailleurs corrects.
-    let publique = RsaPublicKey::from_public_key_der(key)
-        .or_else(|_| RsaPublicKey::from_pkcs1_der(key))
-        .map_err(|_| Error::MalformedKey)?;
-
-    let octets = publique.size();
+    //
+    // **LA TAILLE SE MESURE AVANT LA LECTURE.** Depuis `rsa` 0.10.0, la
+    // construction d'une clé publique refuse d'elle-même un module de moins de
+    // 1 024 bits — et le dit `KeyMalformed`, sans plus. Mesurer après coup
+    // rendrait donc la borne basse inatteignable, et une clé de 512 bits
+    // s'annoncerait « illisible » au lieu de « trop petite ». On lit le module
+    // dans la structure ASN.1, on borne, et seulement ensuite `rsa` construit.
+    let octets = octets_du_module(key).ok_or(Error::MalformedKey)?;
     if octets < RSA_MIN {
         return Err(Error::KeyTooSmall);
     }
     if octets > RSA_MAX {
         return Err(Error::KeyTooLarge);
     }
+    let publique = PublicKey::from_public_key_der(key)
+        .or_else(|_| PublicKey::from_pkcs1_der(key))
+        .map_err(|_| Error::MalformedKey)?;
 
     Pkcs1v15Sign::new::<Sha256>()
         .verify(&publique, digest, signature)
         .map_err(|_| Error::SignatureMismatch)
+}
+
+/// La longueur du module d'une clé RSA publique, en octets, sans la construire.
+///
+/// La clé vient sous l'une des deux formes que [`verifier_rsa`] accepte : un
+/// `SubjectPublicKeyInfo` dont l'algorithme est `rsaEncryption`, ou la forme
+/// nue de PKCS#1. `None` pour tout le reste — un SPKI d'un autre algorithme
+/// n'est pas une clé RSA, quelle que soit la forme de ce qu'il enveloppe.
+fn octets_du_module(key: &[u8]) -> Option<usize> {
+    use rsa::pkcs1::der::Decode as _;
+    let pkcs1 = match rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(key) {
+        // Les octets BRUTS : c'est une MESURE, pas une lecture. `rsa`, qui lit
+        // ensuite, refuse lui-même une chaîne de bits qui ne tombe pas sur
+        // l'octet.
+        Ok(spki) if spki.algorithm.oid == rsa::pkcs1::ALGORITHM_OID => {
+            spki.subject_public_key.raw_bytes()
+        }
+        Ok(_) => return None,
+        Err(_) => key,
+    };
+    let cle = rsa::pkcs1::RsaPublicKeyRef::from_der(pkcs1).ok()?;
+    Some(cle.modulus.as_bytes().len())
 }
 
 fn verifier_ed25519(key: &[u8], digest: &[u8; DIGEST_LEN], signature: &[u8]) -> Result<(), Error> {

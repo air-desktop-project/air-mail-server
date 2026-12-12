@@ -81,14 +81,25 @@ impl Drop for Autorite {
 
 /// Fabrique une autorité, et un certificat qu'elle signe pour `nom`.
 ///
-/// Rend `None` si `openssl` n'est pas là ou refuse : le test se saute alors, en
-/// le disant. Un essai qui échouerait faute d'outil accuserait le produit.
+/// Si `openssl` n'est pas là ou refuse : sous Linux, où il est attendu,
+/// l'épreuve ÉCHOUE ; ailleurs elle se saute en le disant ([`autorite_pour`]).
 fn autorite(cas: &str, nom: &str) -> Option<Autorite> {
     autorite_pour(cas, &[nom])
 }
 
 /// La même, mais un certificat qui porte TOUS les `noms` en `subjectAltName`.
+///
+/// Si `openssl` refuse : sous Linux l'épreuve ÉCHOUE, ailleurs elle se saute
+/// en le disant ([`commun::prerequis`]).
 fn autorite_pour(cas: &str, noms: &[&str]) -> Option<Autorite> {
+    commun::prerequis(
+        autorite_pour_ou_rien(cas, noms),
+        "`openssl` n'a pas su fabriquer d'autorité",
+    )
+}
+
+/// La fabrication elle-même, `None` à la première commande qui échoue.
+fn autorite_pour_ou_rien(cas: &str, noms: &[&str]) -> Option<Autorite> {
     let nom = *noms.first()?;
     let repertoire = std::env::temp_dir().join(std::format!(
         "ams-mtasts-{cas}-{}-{:?}",
@@ -189,12 +200,14 @@ fn autorite_pour(cas: &str, noms: &[&str]) -> Option<Autorite> {
 
     let chaine = rustls::pki_types::CertificateDer::from(std::fs::read(&cert_der).ok()?);
     let privee = rustls::pki_types::PrivateKeyDer::try_from(std::fs::read(&cle_der).ok()?).ok()?;
-    let serveur = rustls::ServerConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .ok()?
-        .with_no_client_auth()
-        .with_single_cert(std::vec![chaine], privee)
-        .ok()?;
+    let serveur = rustls::ServerConfig::builder_with_provider(Arc::new(air_tls::provider(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .ok()?
+    .with_no_client_auth()
+    .with_single_cert(std::vec![chaine], privee)
+    .ok()?;
 
     Some(Autorite {
         ca_der: std::fs::read(&ca_der).ok()?,
@@ -210,11 +223,13 @@ fn client_qui_croit(ca_der: &[u8]) -> Arc<rustls::ClientConfig> {
         .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
         .expect("autorité acceptée");
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3")
-            .with_root_certificates(magasin)
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(air_tls::provider(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+        )))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(magasin)
+        .with_no_client_auth(),
     )
 }
 
@@ -270,7 +285,6 @@ async fn monter(ca_der: &[u8], resolveur: std::net::SocketAddr, port: u16, cache
 #[tokio::test]
 async fn une_politique_se_recupere_puis_se_relit_du_cache() {
     let Some(ca) = autorite("juste", "mta-sts.essai.test") else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer d'autorité.");
         return;
     };
     let adresse = hote(Arc::clone(&ca.serveur), deux_cents(POLITIQUE)).await;
@@ -503,11 +517,9 @@ async fn sans_hote_de_politique_rien_ne_se_connecte() {
 #[tokio::test]
 async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
     let Some(crue) = autorite_pour("crue", &["mta-sts.eux.test", "mx2.eux.test"]) else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer d'autorité.");
         return;
     };
     let Some(inconnue) = autorite("inconnue", "mx1.eux.test") else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer d'autorité.");
         return;
     };
     let politique = "version: STSv1\nmode: enforce\nmx: mx1.eux.test\nmx: mx2.eux.test\n\
@@ -560,7 +572,10 @@ async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
     .await;
     let remetteur = Relay::new(
         Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
-        Arc::new(ams_tls::relay_config()),
+        Arc::new(air_tls::relay_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+        )),
         String::from("mail.nous.test"),
         false,
         Duration::from_secs(5),
@@ -604,7 +619,6 @@ async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
 async fn cinq_serveurs_ecartes_sans_essai_epuisent_la_borne() {
     for (avec_mx5, joint) in [(true, false), (false, true)] {
         let Some(crue) = autorite_pour("borne", &["mta-sts.eux.test", "mx6.eux.test"]) else {
-            eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer d'autorité.");
             return;
         };
         let politique = "version: STSv1\nmode: enforce\nmx: mx1.eux.test\nmx: mx2.eux.test\n\
@@ -693,7 +707,10 @@ async fn cinq_serveurs_ecartes_sans_essai_epuisent_la_borne() {
         .await;
         let remetteur = Relay::new(
             Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
-            Arc::new(ams_tls::relay_config()),
+            Arc::new(air_tls::relay_config(
+                &ams_tls_systeme::CRYPTOGRAPHIE,
+                ams_tls_systeme::horloge(),
+            )),
             String::from("mail.nous.test"),
             false,
             Duration::from_secs(5),

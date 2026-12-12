@@ -216,6 +216,24 @@ impl Drop for Materiel {
     }
 }
 
+/// Un prérequis d'épreuve (`openssl`, un certificat fabriqué…) qui manque.
+///
+/// **SOUS LINUX, L'ÉPREUVE ÉCHOUE** : `openssl` y est attendu, et un
+/// `eprintln!` que libtest avale ferait passer une épreuve sautée pour une
+/// épreuve réussie — en CI, un « ok » qui n'aurait rien prouvé. Ailleurs (le
+/// Mac de développement), elle se saute en le disant. La même règle
+/// qu'[`ecouteurs`].
+#[allow(dead_code)]
+pub fn prerequis<T>(valeur: Option<T>, quoi: &str) -> Option<T> {
+    if valeur.is_none() {
+        #[cfg(target_os = "linux")]
+        panic!("{quoi} : sous Linux, ce prérequis doit être là");
+        #[cfg(not(target_os = "linux"))]
+        eprintln!("SAUTÉ : {quoi}.");
+    }
+    valeur
+}
+
 /// Monte de quoi chiffrer, ou explique pourquoi le test se saute.
 pub fn materiel(nom: &str) -> Option<Materiel> {
     materiel_avec(nom, false)
@@ -235,8 +253,10 @@ fn materiel_avec(nom: &str, tolere_tls12: bool) -> Option<Materiel> {
     std::fs::create_dir_all(&repertoire).expect("répertoire temporaire");
     let Some((chemin_cert, chemin_cle)) = certificat(&repertoire) else {
         let _ = std::fs::remove_dir_all(&repertoire);
-        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer de certificat pour {nom}.");
-        return None;
+        return prerequis(
+            None,
+            &format!("`openssl` n'a pas su fabriquer de certificat pour {nom}"),
+        );
     };
 
     let cert = rustls::pki_types::CertificateDer::from(
@@ -247,16 +267,19 @@ fn materiel_avec(nom: &str, tolere_tls12: bool) -> Option<Materiel> {
     )
     .expect("clé PKCS#8");
 
-    // NOTRE fournisseur, celui de `ams-tls` : TLS 1.3 seul, groupe hybride en
+    // NOTRE fournisseur, celui de `air-tls` : TLS 1.3 seul, groupe hybride en
     // tête. La boucle n'en construit aucun — elle reçoit celui-ci tout fait.
     // Les écoutes de courrier, elles, prennent le fournisseur qui tolère 1.2.
     let (fournisseur, versions): (_, &[&rustls::SupportedProtocolVersion]) = if tolere_tls12 {
         (
-            ams_tls::provider_tls12(),
+            air_tls::provider_tls12(&ams_tls_systeme::CRYPTOGRAPHIE),
             &[&rustls::version::TLS13, &rustls::version::TLS12],
         )
     } else {
-        (ams_tls::provider(), &[&rustls::version::TLS13])
+        (
+            air_tls::provider(&ams_tls_systeme::CRYPTOGRAPHIE),
+            &[&rustls::version::TLS13],
+        )
     };
     let tls = ServerConfig::builder_with_provider(Arc::new(fournisseur))
         .with_protocol_versions(versions)
