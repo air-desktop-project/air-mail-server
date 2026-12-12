@@ -30,10 +30,14 @@
 //!    sa donnée EST le certificat, ou son empreinte. La propriété se pose par
 //!    enregistrement et non par jeu : un jeu peut en porter deux, un par
 //!    certificat, et c'est ainsi qu'un domaine renouvelle.
+//! 6. **L'EXIGENCE SUIT LES `RDATA` BRUTS** (§2.2 de RFC 7672) : non
+//!    authentifié ou vide, rien ; authentifié avec au moins un utilisable,
+//!    l'authentification ; authentifié, non vide, sans utilisable — un `RDATA`
+//!    malformé compris —, le chiffrement. Jamais moins.
 
 #![no_main]
 
-use ams_dane::{Set, Tlsa, subject_public_key_info};
+use ams_dane::{Requirement, Set, Tlsa, subject_public_key_info};
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
@@ -102,6 +106,32 @@ fuzz_target!(|entree: Entree| {
         entree.authentique && jeu.usable().count() > 0,
         "l'engagement ne suit pas ses deux conditions"
     );
+
+    // ── 6. L'EXIGENCE SUIT LES `RDATA` BRUTS ───────────────────────────────
+    //
+    // Le modèle est écrit À PART, sur les octets : un `RDATA` qui ne se décode
+    // pas COMPTE, et c'est le point que le décodage seul effaçait.
+    let attendue = if !entree.authentique || entree.rdata.is_empty() {
+        Requirement::Opportunistic
+    } else if entree
+        .rdata
+        .iter()
+        .any(|octets| Tlsa::parse(octets).is_some_and(Tlsa::usable))
+    {
+        Requirement::Authenticate
+    } else {
+        Requirement::Encrypt
+    };
+    let exigence =
+        Requirement::from_rdata(entree.rdata.iter().map(Vec::as_slice), entree.authentique);
+    assert_eq!(exigence, attendue, "l'exigence ne suit pas les `RDATA`");
+    // Sans authentification, jamais rien ; et l'authentification exigée est
+    // exactement l'engagement du jeu décodé.
+    assert_eq!(
+        Requirement::from_rdata(entree.rdata.iter().map(Vec::as_slice), false),
+        Requirement::Opportunistic
+    );
+    assert_eq!(exigence == Requirement::Authenticate, jeu.engage());
 
     // ── 5. DEUX CERTIFICATS NE SE CONFONDENT PAS ────────────────────────────
     //

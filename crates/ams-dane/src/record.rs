@@ -23,7 +23,8 @@ pub enum Usage {
     /// Tout le reste, `PKIX-TA(0)` et `PKIX-EE(1)` compris.
     ///
     /// **INUTILISABLE POUR SMTP** (§3.1.3 de RFC 7672), et non « refusé » : un
-    /// jeu qui n'en porterait que de ceux-là se comporte comme un jeu vide.
+    /// jeu authentifié qui n'en porterait que de ceux-là n'oblige pas à
+    /// authentifier, mais oblige à chiffrer — voir [`crate::Requirement`].
     Unusable(u8),
 }
 

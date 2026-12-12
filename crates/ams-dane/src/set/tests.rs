@@ -1,6 +1,6 @@
 //! Ce qu'un jeu de `TLSA` engage, et ce qu'il n'engage pas.
 
-use super::Set;
+use super::{Requirement, Set};
 use crate::record::tests::{AUTORITE, FEUILLE, rdata};
 use crate::record::{Match, Tlsa};
 use sha2::{Digest as _, Sha256};
@@ -29,11 +29,12 @@ fn un_jeu_non_authentifie_n_engage_a_rien() {
     assert!(!Set::from_records(std::vec![record], false).authentic());
 }
 
-/// **UN JEU ENTIÈREMENT INUTILISABLE SE TRAITE COMME UN JEU VIDE.**
+/// **UN JEU ENTIÈREMENT INUTILISABLE N'OBLIGE PAS À AUTHENTIFIER.**
 ///
-/// §2.2 de RFC 7672. C'est la bonne façon d'échouer : un domaine qui publie un
-/// usage ou un algorithme qu'on ne sait pas traiter ne doit pas voir son courrier
-/// s'arrêter.
+/// §2.2 de RFC 7672 : un domaine qui publie un usage ou un algorithme qu'on ne
+/// sait pas traiter ne doit pas voir son courrier s'arrêter. **Il oblige en
+/// revanche à chiffrer** — ce que `engage` ne dit pas, et que
+/// `un_jeu_inutilisable_exige_le_chiffrement` éprouve.
 #[test]
 fn un_jeu_entierement_inutilisable_n_engage_a_rien() {
     let pkix = rdata(1, 1, 1, &clef_de_la_feuille());
@@ -148,4 +149,114 @@ fn un_jeu_se_clone_et_se_debogue() {
     let copie = jeu.clone();
     assert_eq!(copie.engage(), jeu.engage());
     assert!(!std::format!("{jeu:?}").is_empty());
+}
+
+/// Un `TLSA` `3 1 1` bien formé et utilisable.
+fn utilisable() -> std::vec::Vec<u8> {
+    rdata(3, 1, 1, &clef_de_la_feuille())
+}
+
+/// **SANS AUTHENTIFICATION, RIEN N'EST EXIGÉ**, quoi que porte la réponse :
+/// c'est le cas « insecure » de §2.2, et un `TLSA` qu'un tiers a pu fabriquer
+/// ne décide de rien.
+#[test]
+fn une_reponse_non_authentifiee_n_exige_rien() {
+    let bon = utilisable();
+    let pkix = rdata(1, 1, 1, &clef_de_la_feuille());
+    let malforme = [3_u8, 1];
+    for jeu in [
+        std::vec![],
+        std::vec![&bon[..]],
+        std::vec![&pkix[..]],
+        std::vec![&malforme[..]],
+    ] {
+        assert_eq!(
+            Requirement::from_rdata(jeu, false),
+            Requirement::Opportunistic
+        );
+    }
+}
+
+/// **UN JEU AUTHENTIFIÉ MAIS VIDE N'EXIGE RIEN** : c'est l'absence prouvée.
+#[test]
+fn un_jeu_authentifie_vide_n_exige_rien() {
+    assert_eq!(
+        Requirement::from_rdata(std::iter::empty(), true),
+        Requirement::Opportunistic
+    );
+}
+
+/// **UN JEU INUTILISABLE EXIGE LE CHIFFREMENT** (§2.2 de RFC 7672, §4.1 de
+/// RFC 6698) : des usages inconnus, un algorithme de demain, une empreinte de
+/// la mauvaise longueur.
+#[test]
+fn un_jeu_inutilisable_exige_le_chiffrement() {
+    let pkix = rdata(1, 1, 1, &clef_de_la_feuille());
+    let futur = rdata(3, 1, 9, &[0xab; 32]);
+    let court = rdata(3, 1, 1, &[0xab; 31]);
+    assert_eq!(
+        Requirement::from_rdata([&pkix[..], &futur[..], &court[..]], true),
+        Requirement::Encrypt
+    );
+}
+
+/// **UN `RDATA` MALFORMÉ N'EST PAS UNE ABSENCE.** Il est là, dans une réponse
+/// signée : écarté par `Tlsa::parse`, il ferait d'un jeu entièrement malformé
+/// un jeu vide, et donc une remise opportuniste.
+#[test]
+fn un_rdata_malforme_compte_comme_inutilisable() {
+    for malforme in [&[][..], &[3][..], &[3, 1][..], &[3, 1, 1][..]] {
+        assert!(Tlsa::parse(malforme).is_none(), "{malforme:?} se décode");
+        assert_eq!(
+            Requirement::from_rdata([malforme], true),
+            Requirement::Encrypt,
+            "{malforme:?}"
+        );
+    }
+}
+
+/// **UN SEUL UTILISABLE SUFFIT À EXIGER L'AUTHENTIFICATION**, où qu'il soit
+/// dans le jeu, et quoi que portent les autres.
+#[test]
+fn un_seul_utilisable_exige_l_authentification() {
+    let bon = utilisable();
+    let pkix = rdata(1, 1, 1, &clef_de_la_feuille());
+    let malforme = [3_u8, 1];
+    for jeu in [
+        std::vec![&bon[..]],
+        std::vec![&malforme[..], &bon[..]],
+        std::vec![&bon[..], &pkix[..]],
+        std::vec![&pkix[..], &malforme[..], &bon[..]],
+    ] {
+        assert_eq!(
+            Requirement::from_rdata(jeu, true),
+            Requirement::Authenticate
+        );
+    }
+}
+
+/// L'exigence suit `engage` là où les deux se recouvrent : `Authenticate` si et
+/// seulement si le jeu décodé engage.
+#[test]
+fn l_exigence_suit_l_engagement() {
+    let bon = utilisable();
+    let pkix = rdata(1, 1, 1, &clef_de_la_feuille());
+    for (bruts, authentique) in [
+        (std::vec![&bon[..]], true),
+        (std::vec![&bon[..]], false),
+        (std::vec![&pkix[..]], true),
+        (std::vec![], true),
+    ] {
+        let decodes = bruts
+            .iter()
+            .filter_map(|octets| Tlsa::parse(octets))
+            .collect();
+        let engage = Set::from_records(decodes, authentique).engage();
+        let exigence = Requirement::from_rdata(bruts, authentique);
+        assert_eq!(engage, exigence == Requirement::Authenticate);
+        // Et l'exigence se copie, se compare et se débogue.
+        let copie = exigence;
+        assert_eq!(copie, exigence);
+        assert!(!std::format!("{exigence:?}").is_empty());
+    }
 }

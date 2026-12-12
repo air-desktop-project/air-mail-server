@@ -46,12 +46,15 @@ impl<'a> Set<'a> {
     /// Ce jeu OBLIGE-t-il à authentifier la remise ?
     ///
     /// Il faut les deux : une réponse authentifiée, et **au moins un
-    /// enregistrement utilisable**. §2.2 de RFC 7672 : un jeu dont aucun
-    /// enregistrement n'est utilisable se traite comme un jeu vide — chiffrement
-    /// opportuniste, et le courrier passe.
+    /// enregistrement utilisable**. Un jeu authentifié dont aucun enregistrement
+    /// n'est utilisable n'oblige pas à AUTHENTIFIER — un domaine qui publie un
+    /// algorithme de demain ne doit pas voir son courrier s'arrêter aujourd'hui.
     ///
-    /// C'est la bonne façon d'échouer : un domaine qui publie un algorithme de
-    /// demain ne doit pas voir son courrier s'arrêter aujourd'hui.
+    /// **MAIS IL N'EST PAS UN JEU VIDE** : §2.2 de RFC 7672 y exige le
+    /// chiffrement, sans authentification. `engage` ne répond qu'à la question
+    /// de l'authentification, et ne distingue donc pas ces deux cas ; ce qu'une
+    /// remise doit exiger se lit dans [`Requirement::from_rdata`], qui part des
+    /// `RDATA` bruts et compte un `RDATA` malformé comme inutilisable.
     #[must_use]
     pub fn engage(&self) -> bool {
         self.authentic && self.records.iter().any(|record| record.usable())
@@ -101,6 +104,66 @@ impl<'a> Set<'a> {
             }
         }
         ancre
+    }
+}
+
+/// Ce qu'un jeu de `TLSA` exige d'une remise SMTP (§2.2 de RFC 7672).
+///
+/// # TROIS ÉTATS, ET NON DEUX
+///
+/// | Ce que le DNS a rendu                                  | Exigence           |
+/// |--------------------------------------------------------|--------------------|
+/// | réponse non authentifiée (« insecure »), ou aucun `TLSA` | [`Opportunistic`](Requirement::Opportunistic) |
+/// | réponse authentifiée, au moins un `TLSA`, aucun utilisable | [`Encrypt`](Requirement::Encrypt) |
+/// | réponse authentifiée, au moins un `TLSA` utilisable      | [`Authenticate`](Requirement::Authenticate) |
+///
+/// **Le cas du milieu est celui qu'un booléen effaçait.** Le confondre avec
+/// l'absence laissait remettre en clair à un pair qui ne propose pas
+/// `STARTTLS`, alors que le domaine a publié, dans un DNS signé, qu'il
+/// chiffre : §2.2 exige alors le chiffrement, sans authentification.
+///
+/// # CE QUE CE TYPE NE DIT PAS
+///
+/// Une PANNE de résolution (`SERVFAIL`, délai, réponse illisible, réponse
+/// « bogus » qu'un résolveur valideur rend en `SERVFAIL`) n'a pas d'état ici :
+/// elle ne produit aucun `RDATA` à juger. §2.1.2 de RFC 7672 interdit alors de
+/// remettre à ce serveur, et c'est à l'appelant, qui seul voit la panne, de
+/// s'en abstenir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requirement {
+    /// Chiffrement opportuniste : rien n'est exigé au titre de DANE.
+    Opportunistic,
+    /// Le chiffrement est OBLIGATOIRE, l'authentification ne l'est pas.
+    Encrypt,
+    /// Le pair doit satisfaire au moins un `TLSA` utilisable.
+    Authenticate,
+}
+
+impl Requirement {
+    /// L'exigence d'un jeu, à partir des `RDATA` BRUTS que le DNS a rendus.
+    ///
+    /// `authentic` dit si la réponse était authentifiée — voir [`Set`].
+    ///
+    /// **UN `RDATA` MALFORMÉ COMPTE COMME UN ENREGISTREMENT INUTILISABLE**, et
+    /// non comme une absence : il est là, dans une réponse signée. Partir de
+    /// `Tlsa::parse` et écarter ce qui ne se décode pas ferait d'un jeu
+    /// entièrement malformé un jeu vide, donc une remise opportuniste.
+    #[must_use]
+    pub fn from_rdata<'r, I>(rdata: I, authentic: bool) -> Self
+    where
+        I: IntoIterator<Item = &'r [u8]>,
+    {
+        if !authentic {
+            return Self::Opportunistic;
+        }
+        let mut exigence = Self::Opportunistic;
+        for octets in rdata {
+            if Tlsa::parse(octets).is_some_and(Tlsa::usable) {
+                return Self::Authenticate;
+            }
+            exigence = Self::Encrypt;
+        }
+        exigence
     }
 }
 
