@@ -158,6 +158,48 @@ impl Resolver {
         Txt::Trouves(trouves)
     }
 
+    /// Les `TLSA` d'un nom, et si la réponse était AUTHENTIFIÉE.
+    ///
+    /// # LE BIT `AD` DÉCIDE DE TOUT
+    ///
+    /// Un `TLSA` lu dans une réponse non authentifiée ne vaut rien : un tiers
+    /// qui détourne la résolution le retire, et l'on retomberait sur le
+    /// chiffrement opportuniste en croyant être protégé. C'est le bit `AD` d'un
+    /// résolveur valideur qui le dit — voir `ams_dns::Message::authentic_data`,
+    /// qui dit aussi ce que ce bit vaut et ce qu'il ne vaut pas.
+    ///
+    /// # UNE PANNE N'EST PAS UNE ABSENCE
+    ///
+    /// §2.1.2 de RFC 7672 : une question `TLSA` qui échoue — `SERVFAIL`, délai,
+    /// réponse malformée ou trop grande — interdit de remettre à ce serveur.
+    /// La rendre comme un jeu vide ferait d'une panne qu'un tiers sur le chemin
+    /// peut provoquer un passage au chiffrement opportuniste — et donc, si ce
+    /// même tiers retire `STARTTLS`, une remise en clair.
+    ///
+    /// **Une réponse « bogus »** — signée mais invalide — ne se voit pas ici :
+    /// la question ne pose pas `CD`, et un résolveur valideur rend alors
+    /// `SERVFAIL` (§5.5 de RFC 4035), qui est une panne. Ce que ce résolveur ne
+    /// peut PAS distinguer est écrit sur [`Tlsa`].
+    pub(crate) async fn tlsa(&self, nom: &[u8]) -> Tlsa {
+        let octets = match self.interroger(nom, Kind::Tlsa).await {
+            Issue::Reponse(octets) => octets,
+            Issue::Absent => return Tlsa::Absent,
+            Issue::Panne => return Tlsa::Panne,
+        };
+        let Ok(message) = Message::parse(&octets) else {
+            return Tlsa::Panne;
+        };
+        let rdata = message
+            .answers()
+            .filter(|enregistrement| enregistrement.kind() == Kind::Tlsa.code())
+            .map(|enregistrement| enregistrement.rdata().to_vec())
+            .collect();
+        Tlsa::Reponse {
+            rdata,
+            authentique: message.authentic_data(),
+        }
+    }
+
     /// Les serveurs de courrier d'un domaine, du plus préféré au moins
     /// (RFC 5321 §5.1).
     ///
@@ -168,34 +210,6 @@ impl Resolver {
     /// absence de `MX` : c'est un refus, et il vaut un échec DÉFINITIF. Le
     /// confondre avec une panne ferait réessayer pendant des jours ce qu'un
     /// domaine a explicitement fermé.
-    /// Les `TLSA` d'un nom, et si la réponse était AUTHENTIFIÉE.
-    ///
-    /// # LE SECOND MEMBRE DÉCIDE DE TOUT
-    ///
-    /// Un `TLSA` lu dans une réponse non authentifiée ne vaut rien : un tiers
-    /// qui détourne la résolution le retire, et l'on retomberait sur le
-    /// chiffrement opportuniste en croyant être protégé. C'est le bit `AD` d'un
-    /// résolveur valideur qui le dit — voir `ams_dns::Message::authentic_data`,
-    /// qui dit aussi ce que ce bit vaut et ce qu'il ne vaut pas.
-    ///
-    /// **Une absence et une panne se rendent de la même façon** : un jeu vide et
-    /// non authentifié. Les distinguer ne servirait à rien — dans les deux cas,
-    /// DANE ne s'applique pas, et la remise est opportuniste.
-    pub(crate) async fn tlsa(&self, nom: &[u8]) -> (Vec<Vec<u8>>, bool) {
-        let Issue::Reponse(octets) = self.interroger(nom, Kind::Tlsa).await else {
-            return (Vec::new(), false);
-        };
-        let Ok(message) = Message::parse(&octets) else {
-            return (Vec::new(), false);
-        };
-        let records = message
-            .answers()
-            .filter(|enregistrement| enregistrement.kind() == Kind::Tlsa.code())
-            .map(|enregistrement| enregistrement.rdata().to_vec())
-            .collect();
-        (records, message.authentic_data())
-    }
-
     pub(crate) async fn mx(&self, domaine: &[u8]) -> Mx {
         let octets = match self.interroger(domaine, Kind::Mx).await {
             Issue::Reponse(octets) => octets,
@@ -423,6 +437,40 @@ pub(crate) enum Txt {
     /// Le nom n'existe pas, ou ne porte pas de `TXT`.
     Absent,
     /// On n'a pas su demander, ou pas su lire.
+    Panne,
+}
+
+/// Ce qu'une question `TLSA` a rendu.
+///
+/// # CE QUE CE TYPE NE PEUT PAS DISTINGUER
+///
+/// Il ne voit que ce que le résolveur dit : un code de réponse et un bit `AD`.
+///
+/// - **« bogus » et une panne quelconque** : un résolveur valideur rend l'un
+///   comme l'autre en `SERVFAIL`. Les deux sont une [`Tlsa::Panne`], et §2.1.2
+///   de RFC 7672 les traite de la même façon — la distinction ne changerait
+///   rien à la remise.
+/// - **« insecure » et « secure » vus par un résolveur qui ne valide pas**, ou
+///   joint par un lien non déclaré (le bit est alors effacé) : tout arrive sans
+///   `AD`, donc comme « insecure ». DANE ne s'engage jamais dans ce cas, et la
+///   remise est opportuniste — c'est la limite assumée de la configuration,
+///   pas une panne.
+/// - **Une absence prouvée et une absence non signée** : `NXDOMAIN` ou une
+///   réponse sans `TLSA` mènent tous deux à l'opportuniste (§2.2), et le bit
+///   `AD` n'y est pas lu.
+pub(crate) enum Tlsa {
+    /// Une réponse `NOERROR` : les `RDATA` bruts — éventuellement aucun, ce qui
+    /// est une absence —, et si le résolveur dit l'avoir validée.
+    Reponse {
+        /// Les `RDATA` tels qu'ils sont arrivés, **non décodés** : un `RDATA`
+        /// malformé est un enregistrement inutilisable, pas une absence.
+        rdata: Vec<Vec<u8>>,
+        /// Le bit `AD`, dépouillé s'il venait d'un canal non déclaré.
+        authentique: bool,
+    },
+    /// Le nom n'existe pas.
+    Absent,
+    /// On n'a pas su demander, ou pas su lire, ou le résolveur a échoué.
     Panne,
 }
 
@@ -660,7 +708,9 @@ mod confiance {
 
         // Non déclaré : le bit tombe, et DANE ne s'engagera pas.
         let strict = Resolver::new(std::vec![adresse], Duration::from_secs(2)).expect("résolveur");
-        let (_, authentique) = strict.tlsa(b"_25._tcp.exemple.test").await;
+        let Tlsa::Reponse { authentique, .. } = strict.tlsa(b"_25._tcp.exemple.test").await else {
+            panic!("le menteur répond NOERROR : ce n'est ni une absence ni une panne");
+        };
         assert!(
             !authentique,
             "le bit `AD` d'un résolveur distant non déclaré a été cru"
@@ -670,7 +720,9 @@ mod confiance {
         let declare = Resolver::new(std::vec![adresse], Duration::from_secs(2))
             .expect("résolveur")
             .avec_lien_de_confiance(true);
-        let (_, authentique) = declare.tlsa(b"_25._tcp.exemple.test").await;
+        let Tlsa::Reponse { authentique, .. } = declare.tlsa(b"_25._tcp.exemple.test").await else {
+            panic!("le menteur répond NOERROR : ce n'est ni une absence ni une panne");
+        };
         assert!(authentique, "une déclaration explicite n'a pas suffi");
     }
 

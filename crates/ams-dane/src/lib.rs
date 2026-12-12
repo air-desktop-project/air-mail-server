@@ -37,14 +37,15 @@
 //! Restent `DANE-TA(2)` — « voici mon autorité » — et `DANE-EE(3)` — « voici mon
 //! certificat ». Ils ne se vérifient pas de la même façon, et [`Match`] le dit.
 //!
-//! # UN JEU ENTIÈREMENT INUTILISABLE N'EST PAS UN ÉCHEC
+//! # UN JEU ENTIÈREMENT INUTILISABLE N'OBLIGE PAS À AUTHENTIFIER, MAIS À CHIFFRER
 //!
-//! §2.2 : si aucun enregistrement du jeu n'est utilisable, on fait **comme s'il
-//! n'y en avait aucun** — chiffrement opportuniste. C'est la bonne façon
-//! d'échouer : un domaine qui publie un usage qu'on ne sait pas traiter ne doit
-//! pas voir son courrier s'arrêter. **Un jeu qui porte au moins un enregistrement
-//! utilisable, lui, ENGAGE** : la remise doit être authentifiée, ou ne pas avoir
-//! lieu.
+//! §2.2 : si une réponse authentifiée porte des `TLSA` dont aucun n'est
+//! utilisable, la remise n'a pas à authentifier le pair — un domaine qui publie
+//! un usage qu'on ne sait pas traiter ne doit pas voir son courrier s'arrêter —,
+//! **mais elle doit être chiffrée**. Ce n'est pas un jeu vide. **Un jeu qui
+//! porte au moins un enregistrement utilisable, lui, ENGAGE** : la remise doit
+//! être authentifiée, ou ne pas avoir lieu. [`Requirement`] dit lequel des trois
+//! cas s'applique.
 //!
 //! # Exemple
 //!
@@ -80,7 +81,7 @@ mod set;
 mod spki;
 
 pub use record::{Match, Matching, Selector, Tlsa, Usage};
-pub use set::Set;
+pub use set::{Requirement, Set};
 pub use spki::subject_public_key_info;
 
 /// Le préfixe sous lequel un `TLSA` de SMTP se publie (§3.1 de RFC 7672).

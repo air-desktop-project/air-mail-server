@@ -471,6 +471,12 @@ pub enum Enregistrement {
     /// C'est aussi l'attaque : un pair capable de forger la réponse `TLSA`
     /// seule — sans toucher au `MX` — retirerait la protection.
     TlsaNonSigne(std::vec::Vec<u8>),
+    /// La question `TLSA` sur ce nom ÉCHOUE : le résolveur rend `SERVFAIL`.
+    ///
+    /// C'est ce qu'un résolveur valideur rend d'une réponse « bogus », et ce
+    /// qu'un tiers sur le chemin peut provoquer. §2.1.2 de RFC 7672 : le
+    /// serveur ne doit alors pas recevoir le message.
+    TlsaEnPanne,
 }
 
 /// Monte un résolveur qui répond des `MX` et des `A`.
@@ -524,7 +530,9 @@ pub async fn resolveur_courrier_signe(
                     Enregistrement::Mx(_, _) => genre == 15,
                     Enregistrement::A(_) => genre == 1,
                     Enregistrement::Txt(_) => genre == 16,
-                    Enregistrement::Tlsa(_) | Enregistrement::TlsaNonSigne(_) => genre == 52,
+                    Enregistrement::Tlsa(_)
+                    | Enregistrement::TlsaNonSigne(_)
+                    | Enregistrement::TlsaEnPanne => genre == 52,
                 })
                 .collect();
 
@@ -538,7 +546,14 @@ pub async fn resolveur_courrier_signe(
                 .iter()
                 .any(|valeur| matches!(valeur, Enregistrement::TlsaNonSigne(_)));
             let signe: u16 = if authentique && !non_signe { 0x0020 } else { 0 };
-            let drapeaux: u16 = if trouves.is_empty() {
+            let en_panne = trouves
+                .iter()
+                .any(|valeur| matches!(valeur, Enregistrement::TlsaEnPanne));
+            // `SERVFAIL` (rcode 2), sans réponse.
+            let trouves: Vec<&Enregistrement> = if en_panne { Vec::new() } else { trouves };
+            let drapeaux: u16 = if en_panne {
+                0x8182
+            } else if trouves.is_empty() {
                 0x8183 | signe
             } else {
                 0x8180 | signe
@@ -567,6 +582,8 @@ pub async fn resolveur_courrier_signe(
                     Enregistrement::Tlsa(rdata) | Enregistrement::TlsaNonSigne(rdata) => {
                         (52_u16, rdata.clone())
                     }
+                    // Écartée plus haut : une panne ne rend aucune réponse.
+                    Enregistrement::TlsaEnPanne => continue,
                 };
                 reponse.extend_from_slice(&[0xC0, 0x0C]);
                 reponse.extend_from_slice(&kind.to_be_bytes());
