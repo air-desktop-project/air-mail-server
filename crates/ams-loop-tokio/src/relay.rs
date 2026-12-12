@@ -111,6 +111,41 @@ pub struct Relayhost {
 /// exige une authentification qu'on n'a pas.
 pub const SMTP_PORT: u16 = 25;
 
+/// Le nombre de CANDIDATS d'une tournée, tous `MX` confondus.
+///
+/// L'équivalent de `smtp_mx_address_limit` de Postfix, et sa valeur par défaut.
+/// Un candidat est une adresse essayée, **ou** un serveur écarté sans qu'aucune
+/// adresse ait été essayée — panne `TLSA`, hors politique MTA-STS, aucune
+/// adresse. Postfix ne compte que les adresses ; compter aussi les serveurs
+/// écartés borne de même les questions DNS (`TLSA`, `A`, `AAAA`) qu'un `MX` de
+/// cent noms ferait poser.
+///
+/// Au-delà, rien n'est tenté — ni question, ni connexion — et la remise est
+/// ajournée sur l'issue la plus parlante rencontrée.
+///
+/// **Dans le code, et non dans la configuration**, comme les autres bornes de
+/// ce dépôt (`SIGNATURES_MAX` de DKIM) : c'est une défense, pas une préférence.
+const CANDIDATS_MAX: usize = 5;
+
+/// Le nombre de sessions qui ont joint un pair et se sont conclues par
+/// `NoEncryption` avant que la tournée ne s'arrête.
+///
+/// Ce n'est pas seulement le chiffrement EXIGÉ qui manque : **en opportuniste
+/// aussi**, un pair qui annonce `STARTTLS` puis le refuse ou rate la poignée de
+/// main rend `NoEncryption`, et cette session compte.
+///
+/// L'équivalent de `smtp_mx_session_limit` de Postfix, et sa valeur par défaut.
+/// **Le décompte diffère** : Postfix ne compte pas une session dont la poignée
+/// de main TLS échoue ; ici, c'est précisément elle qu'on compte. Une session
+/// qui aboutit — remise, refus SMTP — arrête de toute façon la tournée, si bien
+/// que le décompte de Postfix ne bornerait rien. Ce qui coûte est la poignée de
+/// main ratée, et c'est elle qui se borne.
+///
+/// Conséquence assumée : un premier `MX` à deux adresses qui refusent toutes
+/// deux le chiffrement épuise la borne, et la remise est ajournée sans essayer
+/// le suivant.
+const SESSIONS_MAX: usize = 2;
+
 /// Ce qu'une remise a donné.
 /// Ce qu'un pair a dit en refusant.
 ///
@@ -387,7 +422,10 @@ impl Relay {
     /// On essaie les `MX` par préférence croissante, et pour chacun toutes ses
     /// adresses. **Un refus arrête la tournée** : un `5yz` du premier serveur
     /// n'est pas une invitation à demander au suivant s'il est plus complaisant.
-    /// Seul ce qui n'a pas abouti — machine injoignable — fait passer au suivant.
+    /// Seul ce qui n'a pas abouti — machine injoignable, panne `TLSA`, serveur
+    /// hors politique MTA-STS, chiffrement ou authentification refusés — fait
+    /// passer au suivant (voir `passe_au_suivant`), dans la limite de
+    /// `CANDIDATS_MAX` candidats et de `SESSIONS_MAX` sessions par tournée.
     pub async fn send(&self, domaine: &str, message: &Outgoing<'_>) -> RelayOutcome {
         // **UN RELAIS DE SORTIE COURT-CIRCUITE TOUT CE QUI SUIT.**
         //
@@ -427,11 +465,23 @@ impl Relay {
         // politique vaut pour tous ses serveurs.
         let politique = self.politique_pour(domaine).await;
 
+        // **L'ISSUE RENDUE SI AUCUN SERVEUR N'ABOUTIT** : la plus parlante de
+        // celles qu'on a rencontrées (voir `plus_parlante`), et non la
+        // dernière — un dernier serveur injoignable ne doit pas effacer le
+        // refus de chiffrer d'un premier.
         let mut issue = RelayOutcome::Unreachable;
+        // **DEUX BORNES PAR TOURNÉE** : `CANDIDATS_MAX` et `SESSIONS_MAX`.
+        let mut candidats: usize = 0;
+        let mut sessions: usize = 0;
         for hote in &serveurs {
+            if candidats >= CANDIDATS_MAX {
+                break;
+            }
             // **LE `TLSA` SE CHERCHE PAR SERVEUR, PAS PAR DOMAINE** (§3.1 de
             // RFC 7672) : c'est le nom du `MX` qui publie, et deux serveurs d'un
-            // même domaine peuvent porter deux certificats.
+            // même domaine peuvent porter deux certificats. **CHAQUE SERVEUR
+            // GARDE DONC SA PROPRE DÉCISION**, DANE ou MTA-STS : passer au
+            // suivant ne transporte rien de ce qu'on a appris du précédent.
             let (dane, chiffrement) = match self.dane_pour(hote, mx_authentique).await {
                 // **UNE PANNE DE RÉSOLUTION `TLSA` FERME CE SERVEUR** (§2.1.2
                 // de RFC 7672) : on ne sait pas ce que le domaine a publié, et
@@ -440,7 +490,9 @@ impl Relay {
                 // injoignable : on passe au suivant, et sans suivant la remise
                 // est ajournée.
                 Dane::Panne => {
-                    issue = RelayOutcome::Unreachable;
+                    candidats = candidats.saturating_add(1);
+                    self.consigner_panne_tlsa(domaine, hote);
+                    issue = plus_parlante(issue, RelayOutcome::Unreachable);
                     continue;
                 }
                 Dane::Opportuniste => (None, false),
@@ -457,8 +509,18 @@ impl Relay {
             if sts == Consigne::Interdit {
                 // **CE SERVEUR N'EST PAS DANS LA POLITIQUE.** On n'y remet pas,
                 // et l'on essaie le suivant : le domaine a peut-être publié une
-                // liste dont celui-ci a été retiré.
-                issue = RelayOutcome::PolicyMismatch;
+                // liste dont celui-ci a été retiré. On le consigne ICI, pour LUI
+                // seul : un autre serveur écarté pour une autre raison ne
+                // portera pas ce résultat.
+                candidats = candidats.saturating_add(1);
+                self.consigner(
+                    domaine,
+                    hote,
+                    false,
+                    politique.as_deref(),
+                    &RelayOutcome::PolicyMismatch,
+                );
+                issue = plus_parlante(issue, RelayOutcome::PolicyMismatch);
                 continue;
             }
             // MTA-STS en `enforce` vérifie le certificat, ce qui contient le
@@ -468,8 +530,17 @@ impl Relay {
                 (_, true) => Exigence::Chiffrement,
                 (_, false) => Exigence::Aucune,
             };
-            for adresse in self.resolveur.addresses(hote.as_bytes()).await {
-                issue = self
+            let adresses = self.resolveur.addresses(hote.as_bytes()).await;
+            if adresses.is_empty() {
+                candidats = candidats.saturating_add(1);
+                continue;
+            }
+            for adresse in adresses {
+                if candidats >= CANDIDATS_MAX {
+                    return issue;
+                }
+                candidats = candidats.saturating_add(1);
+                let essai = self
                     .send_to_avec(
                         hote,
                         SocketAddr::new(adresse, self.port),
@@ -481,20 +552,41 @@ impl Relay {
                 // **ON CONSIGNE CHAQUE ESSAI, RÉUSSI COMME MANQUÉ.** §4.2 exige
                 // les DEUX comptes : un rapport qui ne dirait que les échecs ne
                 // permettrait pas de savoir s'ils sont l'exception ou la règle.
-                self.consigner(domaine, hote, dane.is_some(), politique.as_deref(), &issue);
-                if issue != RelayOutcome::Unreachable {
+                self.consigner(domaine, hote, dane.is_some(), politique.as_deref(), &essai);
+                if !passe_au_suivant(&essai) {
+                    return essai;
+                }
+                if essai == RelayOutcome::NoEncryption {
+                    sessions = sessions.saturating_add(1);
+                }
+                issue = plus_parlante(issue, essai);
+                if sessions >= SESSIONS_MAX {
                     return issue;
                 }
             }
         }
-        // Un serveur qu'aucune politique n'autorise n'a jamais été essayé : on
-        // le consigne ici, puisque la boucle ci-dessus ne l'a pas vu.
-        if issue == RelayOutcome::PolicyMismatch {
-            for hote in &serveurs {
-                self.consigner(domaine, hote, false, politique.as_deref(), &issue);
-            }
-        }
         issue
+    }
+
+    /// Consigne une panne de la question `TLSA` d'un serveur, pour le rapport
+    /// TLS (RFC 8460).
+    ///
+    /// **`dnssec-invalid`** (§4.3.2.1 : « no valid records were returned from
+    /// the recursive resolver »), sous le genre `tlsa` : c'est une défaillance
+    /// propre à DANE, et la politique — les `TLSA` — n'a pas pu être lue, d'où
+    /// des lignes vides.
+    fn consigner_panne_tlsa(&self, domaine: &str, hote: &str) {
+        let Some(rapports) = self.rapports.as_ref() else {
+            return;
+        };
+        rapports.observer(&crate::tlsreports::TlsObservation {
+            domain: String::from(domaine),
+            mx_host: String::from(hote),
+            policy_type: ams_tlsrpt::PolicyType::Tlsa,
+            policy_strings: Vec::new(),
+            mx_hosts: Vec::new(),
+            failure: Some(ams_tlsrpt::ResultType::DnssecInvalid),
+        });
     }
 
     /// Consigne ce qu'un essai a appris, pour le rapport TLS (RFC 8460).
@@ -835,9 +927,10 @@ impl Relay {
             // serait alors le levier d'un déclassement.
             //
             // **ET EN DANE, C'EST AUSSI LE REFUS D'AUTHENTIFICATION** : le pair
-            // n'a satisfait aucun `TLSA`. La remise est ajournée, le message
-            // reste en file, et il repartira quand le domaine aura réparé. C'est
-            // ce que §2.2 de RFC 7672 demande, et il n'y a rien pour l'affaiblir.
+            // n'a satisfait aucun `TLSA`. `send` essaie alors le serveur
+            // suivant du domaine, sous SA propre décision ; sans suivant, la
+            // remise est ajournée et le message reste en file. C'est ce que
+            // §2.2 de RFC 7672 demande, et il n'y a rien pour l'affaiblir.
             return RelayOutcome::NoEncryption;
         };
 
@@ -988,6 +1081,69 @@ fn cause_de(issue: &RelayOutcome, dane: bool) -> Option<ams_tlsrpt::ResultType> 
         | RelayOutcome::Protocol
         | RelayOutcome::RelayAuth
         | RelayOutcome::Unsendable => None,
+    }
+}
+
+/// Cette issue fait-elle essayer le serveur suivant du domaine ?
+///
+/// # INJOIGNABLE, OU PAS DE CHIFFREMENT : OUI
+///
+/// - §2.2 de RFC 7672, pour un jeu `TLSA` qui authentifie comme pour un jeu
+///   inutilisable : « Failure to establish an authenticated [an encrypted]
+///   TLS connection MUST result in falling back to the next SMTP server or
+///   delayed delivery. »
+/// - §5.1 de RFC 8461 (MTA-STS) : « If a candidate fails validation, continue
+///   to the next candidate (if there is one). »
+///
+/// `NoEncryption` couvre le pair qui n'annonce pas `STARTTLS` alors qu'on
+/// l'exige, la commande `STARTTLS` refusée, la poignée de main ratée, et
+/// l'échec d'authentification DANE ou MTA-STS. **Y compris en opportuniste** :
+/// un pair qui annonce `STARTTLS` puis le refuse ou rate la poignée de main
+/// rend aussi `NoEncryption` — on ne se rabat jamais sur le clair avec lui —,
+/// et l'on passe donc au suivant. **Le serveur suivant n'hérite de rien** : il est
+/// joint sous SA propre décision DANE ou MTA-STS, et `require_tls` ne se
+/// relâche jamais d'un serveur à l'autre.
+///
+/// # UN REFUS SMTP, NON
+///
+/// Un `4yz` ou un `5yz` est la réponse du domaine, pas une panne de transport :
+/// demander au serveur suivant s'il est plus complaisant n'est pas une
+/// politique. Un message qu'on ne sait pas émettre ne s'émettra pas mieux
+/// ailleurs, et un pair qui ne parle pas SMTP arrête la tournée comme avant.
+fn passe_au_suivant(issue: &RelayOutcome) -> bool {
+    matches!(
+        issue,
+        RelayOutcome::Unreachable | RelayOutcome::NoEncryption
+    )
+}
+
+/// Des deux issues d'échec, celle qui en dit le plus à l'expéditeur.
+///
+/// Un refus de chiffrer (`4.7.4`) dit plus qu'un serveur écarté par la
+/// politique MTA-STS, qui dit plus qu'un serveur injoignable (`4.4.1`). À
+/// rang égal, la première rencontrée reste.
+fn plus_parlante(jusqu_ici: RelayOutcome, nouvelle: RelayOutcome) -> RelayOutcome {
+    if rang(&nouvelle) > rang(&jusqu_ici) {
+        nouvelle
+    } else {
+        jusqu_ici
+    }
+}
+
+/// Le rang d'une issue d'échec pour [`plus_parlante`]. Seules les trois
+/// premières y parviennent ; les autres arrêtent la tournée avant.
+fn rang(issue: &RelayOutcome) -> u8 {
+    match issue {
+        RelayOutcome::NoEncryption => 2,
+        RelayOutcome::PolicyMismatch => 1,
+        RelayOutcome::Unreachable
+        | RelayOutcome::Delivered { .. }
+        | RelayOutcome::Rejected(_)
+        | RelayOutcome::Deferred(_)
+        | RelayOutcome::NullMx
+        | RelayOutcome::RelayAuth
+        | RelayOutcome::Protocol
+        | RelayOutcome::Unsendable => 0,
     }
 }
 

@@ -609,3 +609,121 @@ fn nom_dns(nom: &str) -> Vec<u8> {
     octets.push(0);
     octets
 }
+
+// ── Des serveurs de courrier d'épreuve, pour la remise sortante ─────────────
+
+/// Une remise qui garde ce qu'elle reçoit.
+#[derive(Clone, Default)]
+pub struct Cahier(pub Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Cahier {
+    /// Ce serveur n'a-t-il rien reçu ?
+    pub fn vide(&self) -> bool {
+        self.0.lock().expect("verrou").is_empty()
+    }
+}
+
+impl Delivery for Cahier {
+    fn add_recipient(&mut self, _address: &[u8]) -> Result<(), DeliveryFailure> {
+        Ok(())
+    }
+    fn append(&mut self, chunk: &[u8]) -> Result<(), DeliveryFailure> {
+        self.0.lock().expect("verrou").extend_from_slice(chunk);
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), DeliveryFailure> {
+        Ok(())
+    }
+    fn abort(&mut self) {
+        self.0.lock().expect("verrou").clear();
+    }
+}
+
+/// Sert SMTP sur un écouteur déjà ouvert, et rend ce qu'il a reçu.
+///
+/// `chiffrement` à `None` : le serveur n'annonce pas `STARTTLS`.
+pub fn servir(
+    ecouteur: tokio::net::TcpListener,
+    chiffrement: Option<Arc<ServerConfig>>,
+) -> (std::net::SocketAddr, Cahier) {
+    let adresse = ecouteur.local_addr().expect("adresse");
+    let cahier = Cahier::default();
+    let sien = cahier.clone();
+    tokio::spawn(async move {
+        while let Ok((mut flux, _)) = ecouteur.accept().await {
+            let garde = ams_loop_tokio::SharedGuard::new(4, ams_guard::Thresholds::DEFAULT);
+            let mut remise = sien.clone();
+            let service = ams_loop_tokio::Service {
+                config: Config::new(b"mx.eux.test", 100, 10_485_760, Limits::DEFAULT)
+                    .expect("configurable")
+                    .with_capabilities(Capabilities {
+                        starttls: chiffrement.is_some(),
+                        auth: false,
+                        dsn: false,
+                    }),
+                guard: &garde,
+                timeouts: ams_loop_tokio::Timeouts::default(),
+                tls: chiffrement.as_ref().map(Arc::clone),
+                spf: None,
+                dkim: None,
+                dmarc: None,
+                reports: None,
+            };
+            let _ = ams_loop_tokio::serve_connection(
+                &mut flux,
+                &service,
+                NotreDomaine,
+                &mut remise,
+                PAIR,
+            )
+            .await;
+        }
+    });
+    (adresse, cahier)
+}
+
+/// Ouvre un écouteur par adresse de la boucle locale, TOUS AU MÊME PORT.
+///
+/// Le remetteur n'a qu'un port (`Relay::with_port`) : ce sont les adresses que
+/// le DNS d'épreuve rend qui distinguent les serveurs. Rend `None` là où une
+/// adresse ne s'ouvre pas — la boucle locale de macOS n'a que `127.0.0.1` par
+/// défaut — et l'épreuve se saute en le disant. **Sauf sous Linux**, où elle
+/// échoue : c'est ce qui fait qu'un « ok » de la CI prouve qu'elle a tourné.
+pub async fn ecouteurs(adresses: &[[u8; 4]]) -> Option<(u16, Vec<tokio::net::TcpListener>)> {
+    let (premiere, autres) = adresses.split_first()?;
+    'essai: for _ in 0..8 {
+        let tete = tokio::net::TcpListener::bind((std::net::Ipv4Addr::from(*premiere), 0))
+            .await
+            .ok()?;
+        let port = tete.local_addr().ok()?.port();
+        let mut ouverts = vec![tete];
+        for adresse in autres {
+            match tokio::net::TcpListener::bind((std::net::Ipv4Addr::from(*adresse), port)).await {
+                Ok(ecouteur) => ouverts.push(ecouteur),
+                // Le port est pris ailleurs : on en essaie un autre.
+                Err(erreur) if erreur.kind() == std::io::ErrorKind::AddrInUse => continue 'essai,
+                Err(erreur) => {
+                    // Sous Linux, toute `127/8` est la boucle locale : une
+                    // adresse qui ne s'ouvre pas y est une faute du montage, et
+                    // l'épreuve ÉCHOUE plutôt que de se sauter. Sinon, un « ok »
+                    // en CI ne prouverait pas qu'elle a tourné.
+                    #[cfg(target_os = "linux")]
+                    panic!(
+                        "`{}` ne s'ouvre pas ({erreur}) : sous Linux, elle le doit",
+                        std::net::Ipv4Addr::from(*adresse)
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        eprintln!(
+                            "SAUTÉ : `{}` ne s'ouvre pas ({erreur}).",
+                            std::net::Ipv4Addr::from(*adresse)
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+        return Some((port, ouverts));
+    }
+    panic!("aucun port libre sur toutes les adresses demandées, en huit essais");
+}

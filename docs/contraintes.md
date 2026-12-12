@@ -3235,13 +3235,23 @@ Et les deux ne se vérifient pas pareil :
   **on n'écrit pas de validation X.509 ici**, un second vérificateur de chaîne
   dans ce dépôt finirait par diverger de celui qui sert partout ailleurs.
 
-**UN JEU ENTIÈREMENT INUTILISABLE N'EST PAS UN ÉCHEC** (§2.2) : on fait comme
-s'il n'y en avait aucun, et le courrier passe en opportuniste. C'est la bonne
-façon d'échouer — un domaine qui publie un algorithme de demain ne doit pas voir
-son courrier s'arrêter aujourd'hui. **Un jeu qui porte au moins un enregistrement
-utilisable, lui, ENGAGE** : la remise est authentifiée, ou elle n'a pas lieu.
+**UN JEU ENTIÈREMENT INUTILISABLE EXIGE LE CHIFFREMENT, SANS AUTHENTIFIER**
+(§2.2 de RFC 7672, §4.1 de RFC 6698 ; corrigé le 2026-12-12 — ce paragraphe
+disait jusque-là « opportuniste », ce qui laissait un tiers retirer `STARTTLS`).
+Un domaine qui publie un algorithme de demain ne voit pas son courrier
+s'arrêter : il part chiffré. Mais il ne part pas en clair. Un enregistrement
+dont les données sont malformées compte comme inutilisable, pas comme absent.
+**Un jeu qui porte au moins un enregistrement utilisable, lui, ENGAGE** : la
+remise est authentifiée, ou elle n'a pas lieu par ce serveur.
 
-**L'ÉCHEC AJOURNE, ET RIEN NE L'AFFAIBLIT.** Pas de mode « observe », contrairement
+**UNE PANNE DE LA QUESTION `TLSA` N'EST PAS UNE ABSENCE** (§2.1.2) : le serveur
+est traité comme injoignable, et la panne figure au rapport TLSRPT
+(`dnssec-invalid`).
+
+**L'ÉCHEC FAIT PASSER AU `MX` SUIVANT, PUIS AJOURNE, ET RIEN NE L'AFFAIBLIT.**
+Un serveur qui n'a pas chiffré ou pas authentifié comme il le devait cède au
+suivant (§2.2 de RFC 7672, §5.1 de RFC 8461) ; quand aucun n'a abouti, la remise
+est ajournée. Pas de mode « observe », contrairement
 à SPF et à DMARC. La différence n'est pas un oubli : ces deux-là décident du
 courrier de QUELQU'UN D'AUTRE, et un faux positif y refuse un message légitime
 qu'on ne reverra pas. DANE décide de NOTRE émission, le message reste dans notre
@@ -3254,6 +3264,31 @@ choisi, dont le `TLSA` serait le sien. Et **l'absence de `MX` n'active pas DANE*
 §2.2 demande que cette absence soit elle-même prouvée, ce que ce résolveur ne rend
 pas — le bit `AD` d'une réponse vide ne dit pas de quoi il parle. On retombe alors
 sur l'opportuniste, plutôt que de prétendre ce qu'on n'a pas.
+
+**DEUX BORNES PAR TOURNÉE**, comme Postfix et à ses valeurs par défaut, dans le
+code (`relay.rs`) et non dans la configuration — une défense, pas une
+préférence :
+
+- **cinq candidats** (`smtp_mx_address_limit`) : une adresse essayée, ou un
+  serveur écarté sans qu'aucune le soit (panne `TLSA`, hors politique, aucune
+  adresse). Un `MX` de cent noms ne fait donc poser ni cent questions, ni cent
+  connexions ;
+- **deux sessions conclues par `NoEncryption`** (`smtp_mx_session_limit`) :
+  chiffrement exigé et absent, ou authentification manquée — **et aussi, en
+  opportuniste**, un pair qui annonce `STARTTLS` puis le refuse ou rate la
+  poignée de main. Le décompte DIFFÈRE de celui de Postfix, qui ne compte pas
+  une poignée de main ratée : ici c'est elle qu'on compte, parce que c'est elle
+  qui coûte et que toute session aboutie arrête déjà la tournée.
+
+Au-delà, rien n'est tenté, et la remise est ajournée.
+
+**UN SERVEUR HORS POLITIQUE COMPTE UN CANDIDAT, ET C'EST UN CHOIX ASSUMÉ.** Il
+ne coûte pourtant aucune question DNS ni aucune connexion. Qui peut réécrire le
+DNS non signé — y glisser des `MX` hors de la politique MTA-STS — peut donc
+épuiser la borne et obtenir que la remise soit ajournée. Ce n'est pas un
+déclassement : rien ne part en clair ni vers un serveur non autorisé, et le même
+attaquant obtient le même report en faisant échouer la résolution (`SERVFAIL`).
+Postfix compte de même. Le code n'en fait pas d'exception.
 
 **LA PROTECTION SE COMPTE.** `RelayOutcome::Delivered` porte `authenticated`, et
 l'arrêt du serveur dit combien de remises ont été authentifiées. Chiffré sans
