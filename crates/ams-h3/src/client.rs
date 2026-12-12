@@ -23,7 +23,7 @@
 //! **Il ne sait pas** : les promesses de poussée (§4.6), les trames étendues
 //! (§9), l'interrogation d'un `GOAWAY` reçu pour rejouer ailleurs. Les deux
 //! premières se refusent proprement ; la troisième est une politique de reprise,
-//! et elle vit chez l'appelant — `asl_client::Reprise` en est une.
+//! et elle vit chez l'appelant — `air_locator_client::Reprise` en est une.
 //!
 //! # UNE RÉPONSE NE PORTE QUE SON CODE ET SON CORPS
 //!

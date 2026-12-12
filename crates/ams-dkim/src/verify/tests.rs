@@ -289,6 +289,37 @@ fn une_cle_rsa_de_512_bits_est_refusee() {
 }
 
 #[test]
+fn une_cle_rsa_que_l_asn1_admet_mais_que_rsa_refuse_est_illisible() {
+    // La taille se mesure AVANT que `rsa` construise la clé : une structure
+    // juste, de la bonne taille, doit encore passer la lecture de `rsa`.
+    let juste = decode(RSA_PUB);
+
+    // Un exposant PAIR (0x010000 au lieu de 0x010001) : l'ASN.1 est intact, le
+    // module fait 2 048 bits, et `rsa` refuse.
+    let mut exposant_pair = juste.clone();
+    let dernier = exposant_pair.len() - 1;
+    exposant_pair[dernier] = 0x00;
+
+    // Un `SubjectPublicKeyInfo` d'un autre algorithme (`1.2.840.113549.1.1.11`,
+    // sha256WithRSAEncryption) : ce qu'il enveloppe n'est pas une clé RSA, même
+    // si ça en a la forme.
+    let oid_rsa: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+    let ou = juste
+        .windows(oid_rsa.len())
+        .position(|fenetre| fenetre == oid_rsa)
+        .expect("l'OID rsaEncryption est dans la clé");
+    let mut autre_algorithme = juste.clone();
+    autre_algorithme[ou + oid_rsa.len() - 1] = 0x0B;
+
+    for mauvaise in [exposant_pair, autre_algorithme] {
+        assert_eq!(
+            verifier_la_signature(Algorithm::RsaSha256, &mauvaise, &CONDENSAT_FIXE, &[0; 256]),
+            Err(Error::MalformedKey)
+        );
+    }
+}
+
+#[test]
 fn une_cle_illisible_est_refusee() {
     for mauvaise in [&b""[..], b"pas du DER", &[0x30, 0x82, 0xFF, 0xFF]] {
         assert_eq!(

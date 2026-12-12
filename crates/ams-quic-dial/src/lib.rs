@@ -29,7 +29,7 @@
 //! Elle ne fait **aucune reprise** : pas de nouvelle tentative, pas de recul,
 //! pas de bascule vers un second pair. Ce n'est pas un oubli — c'est une
 //! politique, elle dépend de ce qu'on joint, et elle vit chez l'appelant
-//! (`asl_client::Reprise` en est une).
+//! (`air_locator_client::Reprise` en est une).
 //!
 //! Elle ne **diffuse pas** un corps de requête : [`ams_h3::Http3Client`] écrit
 //! la requête entière et termine le flux. Le corps d'une annonce fait quelques

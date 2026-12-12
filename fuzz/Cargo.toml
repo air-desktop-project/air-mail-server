@@ -37,9 +37,6 @@ path = "../crates/ams-mime"
 [dependencies.ams-queue]
 path = "../crates/ams-queue"
 
-[dependencies.ams-dane]
-path = "../crates/ams-dane"
-
 [dependencies.ams-mtasts]
 path = "../crates/ams-mtasts"
 
@@ -60,14 +57,15 @@ path = "../crates/ams-proto-quic"
 
 # `ams-asl` ET LA CRATE D'IDENTIFIANTS QU'ELLE EXPOSE. La cible compose une
 # fiche licite pour éprouver l'aller-retour, et elle a besoin de fabriquer un
-# `m-…` et un `u-…` pour cela — c'est `asl-id` qui le sait faire, et la cible
-# la nomme plutôt que de recopier son alphabet.
+# `m-…` et un `u-…` pour cela — c'est `air-locator-id` (l'ancien `asl-id`,
+# repris par Air) qui le sait faire, et la cible la nomme plutôt que de recopier
+# son alphabet. MÊME RÉVISION que le `Cargo.toml` racine.
 [dependencies.ams-asl]
 path = "../crates/ams-asl"
 
-[dependencies.asl-id]
-git = "https://github.com/air-desktop-project/air-service-locator-server.git"
-rev = "f984ae8"
+[dependencies.air-locator-id]
+git = "ssh://git@github.com/air-desktop-project/air.git"
+rev = "03ec378c49db2039028fa1aea6cbd72ae5dd7eb0"
 
 [dependencies.ams-h3]
 path = "../crates/ams-h3"
@@ -128,19 +126,6 @@ path = "../crates/ams-sasl"
 
 [dependencies.ams-spf]
 path = "../crates/ams-spf"
-
-[dependencies.ams-tls]
-path = "../crates/ams-tls"
-
-# La cible TLS appelle `start` et `start_and_complete`, qui sont des méthodes de
-# TRAIT : il faut donc nommer `rustls` pour importer `SupportedKxGroup`. On ne
-# nomme en revanche PAS `rustls-rustcrypto` — la source d'aléa se prend sur
-# `ams_tls::provider()`, ce qui évite de recopier ici le SHA épinglé du
-# fournisseur amont, c'est-à-dire un second endroit où il pourrait dériver.
-[dependencies.rustls]
-version = "0.23"
-default-features = false
-features = ["std"]
 
 [profile.release]
 debug = 1
@@ -204,13 +189,6 @@ bench = false
 [[bin]]
 name = "fuzz_ams_http_response"
 path = "fuzz_targets/fuzz_ams_http_response.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_ams_dane"
-path = "fuzz_targets/fuzz_ams_dane.rs"
 test = false
 doc = false
 bench = false
@@ -323,20 +301,6 @@ bench = false
 [[bin]]
 name = "fuzz_ams_config"
 path = "fuzz_targets/fuzz_ams_config.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_ams_tls_kx"
-path = "fuzz_targets/fuzz_ams_tls_kx.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_ams_tls_quic"
-path = "fuzz_targets/fuzz_ams_tls_quic.rs"
 test = false
 doc = false
 bench = false

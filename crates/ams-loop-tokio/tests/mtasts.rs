@@ -189,12 +189,14 @@ fn autorite_pour(cas: &str, noms: &[&str]) -> Option<Autorite> {
 
     let chaine = rustls::pki_types::CertificateDer::from(std::fs::read(&cert_der).ok()?);
     let privee = rustls::pki_types::PrivateKeyDer::try_from(std::fs::read(&cle_der).ok()?).ok()?;
-    let serveur = rustls::ServerConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .ok()?
-        .with_no_client_auth()
-        .with_single_cert(std::vec![chaine], privee)
-        .ok()?;
+    let serveur = rustls::ServerConfig::builder_with_provider(Arc::new(air_tls::provider(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .ok()?
+    .with_no_client_auth()
+    .with_single_cert(std::vec![chaine], privee)
+    .ok()?;
 
     Some(Autorite {
         ca_der: std::fs::read(&ca_der).ok()?,
@@ -210,11 +212,13 @@ fn client_qui_croit(ca_der: &[u8]) -> Arc<rustls::ClientConfig> {
         .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
         .expect("autorité acceptée");
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("TLS 1.3")
-            .with_root_certificates(magasin)
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(air_tls::provider(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+        )))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(magasin)
+        .with_no_client_auth(),
     )
 }
 
@@ -560,7 +564,10 @@ async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
     .await;
     let remetteur = Relay::new(
         Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
-        Arc::new(ams_tls::relay_config()),
+        Arc::new(air_tls::relay_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+        )),
         String::from("mail.nous.test"),
         false,
         Duration::from_secs(5),
@@ -693,7 +700,10 @@ async fn cinq_serveurs_ecartes_sans_essai_epuisent_la_borne() {
         .await;
         let remetteur = Relay::new(
             Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
-            Arc::new(ams_tls::relay_config()),
+            Arc::new(air_tls::relay_config(
+                &ams_tls_systeme::CRYPTOGRAPHIE,
+                ams_tls_systeme::horloge(),
+            )),
             String::from("mail.nous.test"),
             false,
             Duration::from_secs(5),

@@ -191,8 +191,12 @@ pub(crate) struct Demande<'a> {
 /// La configuration TLS : vérifiante, TLS 1.3, post-quantique en tête, et
 /// `h2` par ALPN.
 fn config_h2(ancres: Arc<rustls::RootCertStore>) -> rustls::ClientConfig {
-    let mut config = ams_tls::webpki_config(ancres);
-    config.alpn_protocols = ams_tls::alpn();
+    let mut config = air_tls::webpki_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        ancres,
+    );
+    config.alpn_protocols = air_tls::alpn();
     config
 }
 

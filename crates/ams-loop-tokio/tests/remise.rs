@@ -96,7 +96,10 @@ fn remetteur(exige_tls: bool) -> Relay {
             Duration::from_secs(1),
         )
         .expect("résolveur"),
-        Arc::new(ams_tls::relay_config()),
+        Arc::new(air_tls::relay_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+        )),
         std::string::String::from("mail.nous.test"),
         exige_tls,
         Duration::from_secs(5),
@@ -425,7 +428,10 @@ use commun::{Enregistrement, resolveur_courrier};
 fn remetteur_resolvant(dns: std::net::SocketAddr, port: u16) -> Relay {
     Relay::new(
         Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
-        Arc::new(ams_tls::relay_config()),
+        Arc::new(air_tls::relay_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+        )),
         std::string::String::from("mail.nous.test"),
         false,
         Duration::from_secs(5),

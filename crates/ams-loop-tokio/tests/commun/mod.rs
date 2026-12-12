@@ -247,16 +247,19 @@ fn materiel_avec(nom: &str, tolere_tls12: bool) -> Option<Materiel> {
     )
     .expect("clé PKCS#8");
 
-    // NOTRE fournisseur, celui de `ams-tls` : TLS 1.3 seul, groupe hybride en
+    // NOTRE fournisseur, celui de `air-tls` : TLS 1.3 seul, groupe hybride en
     // tête. La boucle n'en construit aucun — elle reçoit celui-ci tout fait.
     // Les écoutes de courrier, elles, prennent le fournisseur qui tolère 1.2.
     let (fournisseur, versions): (_, &[&rustls::SupportedProtocolVersion]) = if tolere_tls12 {
         (
-            ams_tls::provider_tls12(),
+            air_tls::provider_tls12(&ams_tls_systeme::CRYPTOGRAPHIE),
             &[&rustls::version::TLS13, &rustls::version::TLS12],
         )
     } else {
-        (ams_tls::provider(), &[&rustls::version::TLS13])
+        (
+            air_tls::provider(&ams_tls_systeme::CRYPTOGRAPHIE),
+            &[&rustls::version::TLS13],
+        )
     };
     let tls = ServerConfig::builder_with_provider(Arc::new(fournisseur))
         .with_protocol_versions(versions)

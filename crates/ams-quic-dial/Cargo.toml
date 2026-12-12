@@ -42,7 +42,8 @@ ams-guard = { workspace = true }
 ams-loop-tokio = { workspace = true }
 ams-quic-client = { workspace = true }
 ams-session = { workspace = true }
-ams-tls = { workspace = true }
+air-tls = { workspace = true }
+ams-tls-systeme = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]

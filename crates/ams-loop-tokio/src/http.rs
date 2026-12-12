@@ -85,13 +85,13 @@ const CHAMPS_MAX: usize = ams_session::http::FIELDS_MAX + 1 + ams_session::http:
 
 /// Assemble la configuration TLS d'une écoute HTTP/2.
 ///
-/// C'est [`ams_tls::server_config`], plus la seule liste ALPN qu'`ams-tls`
+/// C'est [`air_tls::server_config`], plus la seule liste ALPN qu'`air-tls`
 /// sanctionne.
 ///
-/// # POURQUOI L'ASSEMBLAGE VIT ICI ET NON DANS `ams-tls`
+/// # POURQUOI L'ASSEMBLAGE VIT ICI ET NON DANS `air-tls`
 ///
 /// Poser cette liste demande une configuration, donc un certificat — que
-/// `ams-tls` ne peut pas fabriquer sans matériel, et qu'on ne versionne pas. Le
+/// `air-tls` ne peut pas fabriquer sans matériel, et qu'on ne versionne pas. Le
 /// seuil de couverture ne lançant que les essais des crates du périmètre, une
 /// ligne d'assemblage posée là-bas ne serait couverte que par un essai qui n'y
 /// compte pas.
@@ -101,14 +101,19 @@ const CHAMPS_MAX: usize = ams_session::http::FIELDS_MAX + 1 + ams_session::http:
 ///
 /// # Errors
 ///
-/// Les mêmes que [`ams_tls::server_config`] : chaîne illisible ou vide, clé
+/// Les mêmes que [`air_tls::server_config`] : chaîne illisible ou vide, clé
 /// illisible, ou clé qui ne correspond pas au certificat de tête.
 pub fn http_server_config(
     chain_pem: &[u8],
     key_pem: &[u8],
-) -> Result<ServerConfig, ams_tls::MaterialError> {
-    let mut config = ams_tls::server_config(chain_pem, key_pem)?;
-    config.alpn_protocols = ams_tls::alpn();
+) -> Result<ServerConfig, air_tls::MaterialError> {
+    let mut config = air_tls::server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        chain_pem,
+        key_pem,
+    )?;
+    config.alpn_protocols = air_tls::alpn();
     Ok(config)
 }
 

@@ -45,6 +45,29 @@
 # `webpki = { package = "rustls-webpki", … }` se déclare sous un nom et se
 # verrouille sous l'autre. Chercher `webpki` dans le verrou ne rendrait rien, et
 # la barrière conclurait « une seule copie » sans en avoir compté aucune.
+#
+# # LES DOUBLONS HÉRITÉS D'AIR (0.2.72), ET CE QUE CETTE BARRIÈRE EN DIT
+#
+# Depuis 0.2.72, ce serveur tire `air-tls`, `air-dane` et les `air-locator-*` du
+# dépôt d'Air. Le graphe d'Air porte lui-même deux générations des primitives de
+# RustCrypto — `sha2` 0.10 ET 0.11, `aes-gcm` 0.10 quand nous déclarons 0.11… —,
+# et nous ne pouvons pas les aligner d'ici : c'est le manifeste d'Air qui les
+# épingle. Un tel doublon n'est donc PAS une déclaration à nous qui aurait
+# divergé, et c'est dans Air qu'il se corrige (ADR-206 d'Air, D10).
+#
+# Il n'est pas tu pour autant. `scripts/doublons-air.py` établit, dans le
+# verrou, que TOUTES les versions sauf une n'entrent que par un paquet du dépôt
+# d'Air ; s'il en trouve deux que nos crates tirent elles-mêmes, c'est un échec
+# comme avant. Un doublon hérité est ÉCRIT à chaque passage, avec ses versions :
+# il reste deux implémentations dans le binaire, et la ligne le dit.
+#
+# # UNE SEULE RÉVISION D'AIR, DANS LES DEUX VERROUS
+#
+# Deux révisions du dépôt d'Air donneraient deux `air-locator-id`, donc deux
+# `Identifiant` que le compilateur tient pour deux types — ou, entre `Cargo.lock`
+# et `fuzz/Cargo.lock`, une campagne de fuzz qui éprouve une autre révision que
+# celle qu'on sert. La dernière section compte les révisions d'Air nommées dans
+# les deux verrous, et en exige une seule.
 
 set -euo pipefail
 
@@ -82,6 +105,7 @@ echo "périmètre : $combien dépendances déclarées en direct (hors crates int
 
 # ── Le compte, verrou par verrou ────────────────────────────────────────────
 violations=0
+herites=0
 
 for verrou in Cargo.lock fuzz/Cargo.lock; do
     [ -f "$verrou" ] || {
@@ -102,24 +126,54 @@ for verrou in Cargo.lock fuzz/Cargo.lock; do
         )
         nombre=$(printf '%s' "$versions" | grep -c . || true)
 
-        if [ "$nombre" -gt 1 ]; then
+        if [ "$nombre" -gt 1 ] && python3 scripts/doublons-air.py "$verrou" "$crate" > /dev/null; then
+            herites=$((herites + 1))
+            echo "HÉRITÉ D'AIR : \`$crate\` est $nombre fois dans \`$verrou\` ($(printf '%s' "$versions" | paste -sd' ')) —"
+            echo "    une seule version est tirée par nos crates ; les autres n'entrent que"
+            echo "    par le dépôt d'Air, et c'est là qu'elles s'alignent."
+        elif [ "$nombre" -gt 1 ]; then
             echo
             echo "ÉCHEC : \`$crate\` est $nombre fois dans \`$verrou\` :"
             printf '%s\n' "$versions" | sed 's/^/    /'
             echo "    Notre déclaration a divergé de celle d'une dépendance qui la tire"
             echo "    aussi. Alignez la version dans \`Cargo.toml\`, puis :"
             echo "        cargo update -p $crate      # ici ET dans fuzz/"
+            python3 scripts/doublons-air.py "$verrou" "$crate" || true
             violations=$((violations + 1))
         fi
     done <<< "$declarees"
 done
 
+# ── Une seule révision du dépôt d'Air ───────────────────────────────────────
+revisions=$(
+    grep -h '^source = "git+ssh://git@github.com/air-desktop-project/air.git' Cargo.lock fuzz/Cargo.lock |
+        sed 's/.*#//; s/"$//' | sort -u
+)
+nombre_revisions=$(printf '%s' "$revisions" | grep -c . || true)
+if [ "$nombre_revisions" -gt 1 ]; then
+    echo
+    echo "ÉCHEC : le dépôt d'Air est résolu à $nombre_revisions révisions dans les deux verrous :"
+    printf '%s\n' "$revisions" | sed 's/^/    /'
+    echo "    Nommez la même \`rev\` partout : \`Cargo.toml\` racine et \`fuzz/Cargo.toml\`."
+    violations=$((violations + 1))
+fi
+echo
+echo "révision d'Air : ${revisions:-aucune}"
+
 echo
 
+if [ "$herites" -gt 0 ]; then
+    echo "NOTE : $herites doublon(s) hérité(s) d'Air, écrit(s) ci-dessus — deux"
+    echo "implémentations dans le binaire, que seul le manifeste d'Air peut réunir."
+fi
 if [ "$violations" -gt 0 ]; then
     echo "ÉCHEC : $violations doublon(s). Une crate en double, c'est une version"
     echo "qu'on croit avoir montée et qui tourne encore."
     exit 1
 fi
 
-echo "OK : chacune de nos déclarations n'a qu'une version, dans les deux verrous."
+if [ "$herites" -gt 0 ]; then
+    echo "OK : aucune de nos déclarations n'a divergé ; les doublons restants viennent d'Air."
+else
+    echo "OK : chacune de nos déclarations n'a qu'une version, dans les deux verrous."
+fi

@@ -279,9 +279,12 @@ fn une_fiche_lisible_par_d_autres_empeche_de_demarrer() {
         &fiche,
         format!(
             "machine = {}\ngraine = {}\n",
-            asl_id::Identifiant::depuis_entropie(asl_id::Genre::Machine, [0x71; 16])
-                .texte()
-                .as_str(),
+            air_locator_id::Identifiant::depuis_entropie(
+                air_locator_id::Genre::Machine,
+                [0x71; 16]
+            )
+            .texte()
+            .as_str(),
             "3c".repeat(32)
         ),
     )
@@ -318,7 +321,8 @@ fn avec_une_fiche_juste_il_annonce_et_dit_quoi() {
     let atelier = atelier("annonce");
     let etat = atelier.0.join("asl");
     std::fs::create_dir_all(&etat).expect("le répertoire d'état");
-    let machine = asl_id::Identifiant::depuis_entropie(asl_id::Genre::Machine, [0x71; 16]);
+    let machine =
+        air_locator_id::Identifiant::depuis_entropie(air_locator_id::Genre::Machine, [0x71; 16]);
     let fiche = etat.join("identite");
     std::fs::write(
         &fiche,
@@ -332,7 +336,8 @@ fn avec_une_fiche_juste_il_annonce_et_dit_quoi() {
     std::fs::set_permissions(&fiche, std::fs::Permissions::from_mode(0o600))
         .expect("le mode se pose");
 
-    let annuaire = asl_id::Identifiant::depuis_entropie(asl_id::Genre::Annuaire, [0x0a; 16]);
+    let annuaire =
+        air_locator_id::Identifiant::depuis_entropie(air_locator_id::Genre::Annuaire, [0x0a; 16]);
     let config = configuration(
         &atelier,
         port_libre(),

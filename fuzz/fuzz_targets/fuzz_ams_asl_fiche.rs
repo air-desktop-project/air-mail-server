@@ -60,9 +60,9 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
+use air_locator_id::{Genre, Identifiant};
 use ams_asl::fiche::{GRAINE_OCTETS, ecrire_une_fiche, lire_une_fiche};
 use ams_asl::{FICHE_OCTETS_MAX, Faute};
-use asl_id::{Genre, Identifiant};
 
 /// Ce qu'on soumet.
 #[derive(Arbitrary, Debug)]

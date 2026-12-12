@@ -18,6 +18,18 @@ suivant, jamais une place dans l'ordre thématique : c'est ce qui garantit qu'un
 `C4` cité dans un commentaire de code ou un message de commit désignera toujours
 la même chose.
 
+> **0.2.72 (2026-12-12) — TLS et DANE ne vivent plus dans ce dépôt.** `ams-tls` et
+> `ams-dane` ont été reprises par le projet Air (ADR-206 d'Air, PR d'Air #1404 et
+> #1410) sous les noms `air-tls` et `air-dane`, et ce serveur les consomme du dépôt
+> d'Air à une révision épinglée. Là où ce registre nomme `ams-tls` ou `ams-dane`
+> **comme outil** d'une contrainte (C4, C6, C14, DANE), lire `air-tls` et `air-dane`
+> : leurs essais, leur couverture et leurs cibles de fuzz (`fuzz_air_tls_*`,
+> `fuzz_air_dane_*`) tournent **dans la CI d'Air, et plus dans celle-ci** — le
+> 100 % de C2 et le smoke-fuzz de C3 mesurés ici ne les comptent plus. Ce qui
+> reste éprouvé ici, c'est leur emploi : les bancs de `ams-loop-tokio`
+> (`tests/dane.rs`, `tests/mtasts.rs`, `tests/starttls.rs`…) les traversent. Les
+> mentions historiques sont laissées telles qu'elles ont été écrites.
+
 ---
 
 ## C1 — Aucune entrée-sortie dans les protocoles, **ni dans le serveur**
@@ -244,7 +256,7 @@ exécution réelles :
   `ams-tls` **préfixe** cette liste avec `X25519MLKEM768` ([C14](#c14--échange-de-clés-post-quantique-obligatoire)),
   qui devient donc le groupe préféré sans qu'aucun des trois autres disparaisse.
 
-**Outillé par** : `ams-tls::provider()` et ses tests. Trois assertions y tiennent
+**Outillé par** : `air-tls::provider()` et ses tests, dans le dépôt d'Air depuis 0.2.72 (voir l'encadré en tête). Trois assertions y tiennent
 C4 et C6 par la mesure, pas par l'intention : les suites offertes sont exactement
 trois, **toutes de version TLS 1.3**, et le groupe hybride est en tête de liste.
 Un jour où un défaut de `rustls-rustcrypto` ferait rentrer `tls12`, ces tests
@@ -3949,10 +3961,10 @@ Ses limites, écrites plutôt que tues :
   ce sont des vecteurs pour *le combinateur*, qu'aucune source normative ne
   publie encore.
 
-**Outillé par** : `ams-tls` (couverte à 100 % au titre de C2, gate automatique),
+**Outillé par** : `air-tls`, dans le dépôt d'Air depuis 0.2.72 (couverte par la CI d'Air, et non plus par le C2 d'ici),
 ses tests unitaires — dont le refus d'un point X25519 d'ordre faible **des deux
 côtés** (RFC 8446 §4.2.8.2) et la propagation d'une panne de la source d'aléa —
-la cible de fuzzing `fuzz_ams_tls_kx`, et le test d'interopérabilité ci-dessus,
+la cible de fuzzing `fuzz_air_tls_kx` (dans Air ; `fuzz_ams_tls_kx` ici jusqu'à 0.2.71), et le test d'interopérabilité ci-dessus,
 **manuel**.
 
 Depuis le 2026-08-28, `ams-loop-tokio` conduit `STARTTLS` (RFC 3207) et

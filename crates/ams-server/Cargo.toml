@@ -16,13 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 # S'ANNONCER AUPRÈS D'UN ANNUAIRE `air-service-locator` : `ams-asl` compose les
-# annonces et lit la fiche d'identité, `asl-proto` nomme le protocole d'un
-# point, `asl-id` les identifiants, `asl-racines` les racines embarquées. La
+# annonces et lit la fiche d'identité, `air-locator-protocol` nomme le protocole d'un
+# point, `air-locator-id` les identifiants, `air-locator-roots` les racines embarquées. La
 # connexion et la reprise sont dans `ams-loop-tokio`, déjà là.
 ams-asl = { workspace = true }
-asl-id = { workspace = true }
-asl-proto = { workspace = true }
-asl-racines = { workspace = true }
+air-locator-id = { workspace = true }
+air-locator-protocol = { workspace = true }
+air-locator-roots = { workspace = true }
 # L'API REST : ses types de ressource, ses portées, ses documents d'erreur.
 ams-api = { workspace = true }
 ams-attest = { workspace = true }
@@ -44,10 +44,11 @@ ams-queue = { workspace = true }
 ams-store = { workspace = true }
 ams-auth = { workspace = true }
 ams-sasl = { workspace = true }
-ams-tls = { workspace = true }
+air-tls = { workspace = true }
+ams-tls-systeme = { workspace = true }
 # Web Push (0.2.33) : chiffrer un réveil, signer le jeton VAPID.
 ams-push = { workspace = true }
-# `rustls` n'est nommée que pour le TYPE `ServerConfig`, que `ams-tls` construit
+# `rustls` n'est nommée que pour le TYPE `ServerConfig`, que `air-tls` construit
 # et que la boucle consomme. Ce binaire n'en appelle aucune fonction.
 rustls = { workspace = true }
 # `rt-multi-thread` : le binaire CHOISIT son ordonnanceur, et il lui en faut un

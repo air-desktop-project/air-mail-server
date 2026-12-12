@@ -285,7 +285,7 @@ fn monter_l_api(
     // elle porte l'ALPN `h2`, et rien d'autre. La partager telle quelle ferait
     // annoncer `h2` sur le port SMTP, où il ne veut rien dire.
     let mut http_tls = (**tls).clone();
-    http_tls.alpn_protocols = ams_tls::alpn();
+    http_tls.alpn_protocols = air_tls::alpn();
 
     eprintln!(
         "air-mail-server : API REST sur {adresse} — HTTP/2 sur TLS, ALPN `h2` seul. \
@@ -466,11 +466,11 @@ fn monter_l_api_h3(
     // **ELLE SE BÂTIT DEPUIS LES CERTIFICATS, ET NE SE CLONE PAS.**
     //
     // Cloner celle d'HTTP/2 pour n'en changer que l'ALPN paraît suffisant, et ne
-    // l'est pas : `ams_tls::server_config` monte le fournisseur ORDINAIRE, et
+    // l'est pas : `air_tls::server_config` monte le fournisseur ORDINAIRE, et
     // §5 de RFC 9001 demande un fournisseur qui sache dériver des clés de paquet.
     // Une configuration QUIC bâtie sur le fournisseur ordinaire **se construit,
     // démarre, et refuse toute poignée de main** — le port écoute, annonce `h3`,
-    // et ne sert rien. `ams-tls` le dit dans sa propre documentation ; je l'ai
+    // et ne sert rien. `air-tls` le dit dans sa propre documentation ; je l'ai
     // écrit quand même, et c'est l'essai contre le binaire qui l'a montré.
     let chaine = std::fs::read(&options.tls.certificate_chain_path).map_err(|erreur| {
         format!(
@@ -480,10 +480,15 @@ fn monter_l_api_h3(
     })?;
     let cle = std::fs::read(&options.tls.private_key_path)
         .map_err(|erreur| format!("clé privée `{}` : {erreur}", options.tls.private_key_path))?;
-    let mut h3_tls = ams_tls::quic_server_config(&chaine, &cle)
-        .map_err(|erreur| format!("matériel TLS pour HTTP/3 : {erreur}"))?;
+    let mut h3_tls = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &chaine,
+        &cle,
+    )
+    .map_err(|erreur| format!("matériel TLS pour HTTP/3 : {erreur}"))?;
     // §3.1 de RFC 9114 : l'ALPN `h3` est la condition de la connexion.
-    h3_tls.alpn_protocols = ams_tls::alpn_h3();
+    h3_tls.alpn_protocols = air_tls::alpn_h3();
 
     eprintln!(
         "air-mail-server : API REST sur {adresse}/udp — HTTP/3 sur QUIC, ALPN `h3` seul. \
@@ -733,7 +738,7 @@ fn transport_https(
     }
     let pem = std::fs::read(&options.mtasts.anchors)
         .map_err(|erreur| format!("`{}` : {erreur}", options.mtasts.anchors))?;
-    let racines = ams_tls::anchors(&pem)
+    let racines = air_tls::anchors(&pem)
         .map_err(|erreur| format!("`{}` : {erreur}", options.mtasts.anchors))?;
     eprintln!(
         "air-mail-server : {pour} — en TLS 1.3 vérifié contre `{}`, vers des adresses \
@@ -905,7 +910,11 @@ fn charger_tls(tls: &Tls) -> Result<Option<MaterielTls>, String> {
     // clients de courrier que leurs utilisateurs ne choisissent pas — Apple
     // Mail ne parle que TLS 1.2, mesuré le 2026-09-22 sur `mail.narro.ch`.
     // L'API (`http.rs`), QUIC et le relais gardent TLS 1.3 seul.
-    let config = ams_tls::server_config_resolving_tls12(Arc::clone(&vivant) as Arc<_>);
+    let config = air_tls::server_config_resolving_tls12(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        Arc::clone(&vivant) as Arc<_>,
+    );
     Ok(Some((Arc::new(config), vivant)))
 }
 
@@ -927,7 +936,8 @@ fn lire_le_materiel(tls: &Tls) -> Result<rustls::sign::CertifiedKey, String> {
     let cle = std::fs::read(&tls.private_key_path)
         .map_err(|erreur| format!("clé privée `{}` : {erreur}", tls.private_key_path))?;
     refuser_fichier_lisible_par_tous(&tls.private_key_path, "clé privée")?;
-    ams_tls::certified_key(&chaine, &cle).map_err(|erreur| format!("matériel TLS : {erreur}"))
+    air_tls::certified_key(&ams_tls_systeme::CRYPTOGRAPHIE, &chaine, &cle)
+        .map_err(|erreur| format!("matériel TLS : {erreur}"))
 }
 
 /// À quelle fréquence on regarde si le certificat a changé.
@@ -1243,6 +1253,13 @@ async fn servir(fichier: &Path) -> Result<(), String> {
              qui suit naît lisible par son seul propriétaire"
         );
     }
+
+    // **L'ALÉA DE TLS S'OUVRE AU DÉMARRAGE**, pas à la première poignée de
+    // main : `air-tls` le reçoit de `ams-tls-systeme`, et un serveur sans aléa
+    // doit le dire maintenant plutôt qu'échouer chaque connexion chiffrée.
+    ams_tls_systeme::ALEA
+        .amorcer()
+        .map_err(|erreur| format!("aléa de TLS : {erreur}"))?;
 
     let octets =
         std::fs::read(fichier).map_err(|erreur| format!("`{}` : {erreur}", fichier.display()))?;
@@ -1637,7 +1654,7 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         };
         let pem = std::fs::read(&options.mtasts.anchors)
             .map_err(|erreur| format!("`{}` : {erreur}", options.mtasts.anchors))?;
-        let racines = ams_tls::anchors(&pem)
+        let racines = air_tls::anchors(&pem)
             .map_err(|erreur| format!("`{}` : {erreur}", options.mtasts.anchors))?;
         let combien = racines.len();
         let dossier = PathBuf::from(&options.mtasts.cache);
@@ -1658,7 +1675,11 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         );
         Some(std::sync::Arc::new(ams_loop_tokio::Sts::new(
             checker.resolver().clone(),
-            std::sync::Arc::new(ams_tls::webpki_config(std::sync::Arc::new(racines))),
+            std::sync::Arc::new(air_tls::webpki_config(
+                &ams_tls_systeme::CRYPTOGRAPHIE,
+                ams_tls_systeme::horloge(),
+                std::sync::Arc::new(racines),
+            )),
             dossier,
             Duration::from_secs(u64::from(options.timeouts.command_seconds)),
         )))
@@ -1986,7 +2007,10 @@ async fn servir(fichier: &Path) -> Result<(), String> {
                 .as_ref()
                 .expect("la file exige un résolveur, et le démarrage l'a déjà refusé sans lui")
                 .clone(),
-            std::sync::Arc::new(ams_tls::relay_config()),
+            std::sync::Arc::new(air_tls::relay_config(
+                &ams_tls_systeme::CRYPTOGRAPHIE,
+                ams_tls_systeme::horloge(),
+            )),
             options.domain.clone(),
             false,
             Duration::from_secs(u64::from(options.timeouts.command_seconds)),
@@ -3283,8 +3307,8 @@ fn annoncer_aux_annuaires(
         .map(|service| ams_asl::Declaration {
             nom: service.name.as_str(),
             protocole: match service.protocol {
-                ams_config::AslProtocol::Tcp => asl_proto::Protocole::Tcp,
-                ams_config::AslProtocol::Udp => asl_proto::Protocole::Udp,
+                ams_config::AslProtocol::Tcp => air_locator_protocol::Protocole::Tcp,
+                ams_config::AslProtocol::Udp => air_locator_protocol::Protocole::Udp,
             },
             port: service.port,
         })
@@ -3293,7 +3317,7 @@ fn annoncer_aux_annuaires(
         .map_err(|quoi| format!("annonce ASL : {quoi}"))?;
 
     let mut annonces = Vec::new();
-    let mut place = vec![0_u8; asl_proto::cadrage::MESSAGE_MAX];
+    let mut place = vec![0_u8; air_locator_protocol::cadrage::MESSAGE_MAX];
     for declaration in &declarations {
         // **AUCUNE ADRESSE LOCALE ANNONCÉE**, et c'est honnête : ce serveur ne
         // sait pas lesquelles de ses adresses sont joignables du dehors, et les
@@ -3350,7 +3374,7 @@ fn annoncer_aux_annuaires(
 fn annuaires_asl(declares: &[String]) -> Result<Vec<ams_loop_tokio::AnnuaireAsl>, String> {
     let mut annuaires = Vec::new();
     if declares.is_empty() {
-        for racine in &asl_racines::RACINES {
+        for racine in &air_locator_roots::RACINES {
             let Some(identite) = racine.identite() else {
                 continue;
             };
@@ -3379,10 +3403,11 @@ fn annuaires_asl(declares: &[String]) -> Result<Vec<ams_loop_tokio::AnnuaireAsl>
         let adresse = hote.parse().map_err(|_| {
             format!("annonce ASL : `{hote}` n'est pas une adresse — ASL ne résout aucun nom")
         })?;
-        let identite = asl_id::Identifiant::analyser_genre(asl_id::Genre::Annuaire, identite)
-            .map_err(|_| {
-                format!("annonce ASL : `{identite}` n'est pas l'identifiant d'un annuaire")
-            })?;
+        let identite =
+            air_locator_id::Identifiant::analyser_genre(air_locator_id::Genre::Annuaire, identite)
+                .map_err(|_| {
+                    format!("annonce ASL : `{identite}` n'est pas l'identifiant d'un annuaire")
+                })?;
         annuaires.push(ams_loop_tokio::AnnuaireAsl { adresse, identite });
     }
     Ok(annuaires)

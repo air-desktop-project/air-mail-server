@@ -26,6 +26,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use air_dane::Resolution;
 use ams_dns::{Kind, Message, QUERY_MAX, Status, encode_query};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -158,15 +159,27 @@ impl Resolver {
         Txt::Trouves(trouves)
     }
 
-    /// Les `TLSA` d'un nom, et si la réponse était AUTHENTIFIÉE.
+    /// Les `TLSA` d'un nom, rangés selon ce que le résolveur a jugé : la
+    /// [`Resolution`] qu'`air_dane::Policy::from_resolution` attend.
     ///
-    /// # LE BIT `AD` DÉCIDE DE TOUT
+    /// # `Resolution::Secure` EST UNE AFFIRMATION, ET ELLE EST FAITE ICI
     ///
-    /// Un `TLSA` lu dans une réponse non authentifiée ne vaut rien : un tiers
-    /// qui détourne la résolution le retire, et l'on retomberait sur le
-    /// chiffrement opportuniste en croyant être protégé. C'est le bit `AD` d'un
-    /// résolveur valideur qui le dit — voir `ams_dns::Message::authentic_data`,
-    /// qui dit aussi ce que ce bit vaut et ce qu'il ne vaut pas.
+    /// `air-dane` ne valide aucune signature DNSSEC : l'authenticité d'un jeu
+    /// `TLSA` est affirmée par l'appelant, à ce seul endroit — `Secure` —, et
+    /// c'est cette fonction qui l'affirme. Elle ne le fait que sur le bit `AD`
+    /// d'un résolveur valideur **joint par un canal déclaré** : venu d'un autre
+    /// canal, le bit est effacé avant d'arriver ici (voir `depouiller`). Une
+    /// réponse sans `AD` n'est donc JAMAIS rangée sous `Secure` — elle est
+    /// `Insecure`, et DANE ne s'engage pas. Voir `ams_dns::Message::authentic_data`,
+    /// qui dit ce que ce bit vaut et ce qu'il ne vaut pas.
+    ///
+    /// | Ce que le résolveur a rendu | [`Resolution`] |
+    /// |---|---|
+    /// | `NOERROR`, au moins un `TLSA`, bit `AD` | `Secure` (les `RDATA` bruts, malformés compris) |
+    /// | `NOERROR`, aucun `TLSA`, bit `AD` | `SecureDenial` |
+    /// | `NOERROR` sans bit `AD` | `Insecure` |
+    /// | `NXDOMAIN` | `Insecure` (voir plus bas) |
+    /// | `SERVFAIL`, délai, réponse malformée | `Failure` |
     ///
     /// # UNE PANNE N'EST PAS UNE ABSENCE
     ///
@@ -174,30 +187,33 @@ impl Resolver {
     /// réponse malformée ou trop grande — interdit de remettre à ce serveur.
     /// La rendre comme un jeu vide ferait d'une panne qu'un tiers sur le chemin
     /// peut provoquer un passage au chiffrement opportuniste — et donc, si ce
-    /// même tiers retire `STARTTLS`, une remise en clair.
+    /// même tiers retire `STARTTLS`, une remise en clair. Elle est `Failure`,
+    /// que `Policy::from_resolution` rend en `Unreachable`.
     ///
-    /// **Une réponse « bogus »** — signée mais invalide — ne se voit pas ici :
-    /// la question ne pose pas `CD`, et un résolveur valideur rend alors
-    /// `SERVFAIL` (§5.5 de RFC 4035), qui est une panne. Ce que ce résolveur ne
-    /// peut PAS distinguer est écrit sur [`Tlsa`].
-    pub(crate) async fn tlsa(&self, nom: &[u8]) -> Tlsa {
+    /// # CE QUE CETTE FONCTION NE PEUT PAS DISTINGUER
+    ///
+    /// - **« bogus » et une panne quelconque** : la question ne pose pas `CD`,
+    ///   et un résolveur valideur rend une réponse « bogus » en `SERVFAIL`
+    ///   (§5.5 de RFC 4035). Les deux sont `Failure` — jamais `Bogus`, que
+    ///   rien ici ne sait reconnaître —, et §2.1.2 de RFC 7672 les traite de
+    ///   la même façon : la distinction ne changerait rien à la remise.
+    /// - **« insecure » et « secure » vus par un résolveur qui ne valide pas**,
+    ///   ou joint par un canal non déclaré : tout arrive sans `AD`, donc comme
+    ///   `Insecure`. C'est la limite assumée de la configuration, pas une panne.
+    /// - **Une absence prouvée par `NXDOMAIN`** : `interroger` ne rend pas le
+    ///   message d'un `NXDOMAIN`, et son bit `AD` n'est donc pas lu. Elle est
+    ///   `Insecure` ; `SecureDenial` mènerait à la même politique
+    ///   (opportuniste, §2.2), et ne s'affirme pas sur ce qu'on n'a pas lu.
+    pub(crate) async fn tlsa(&self, nom: &[u8]) -> Resolution {
         let octets = match self.interroger(nom, Kind::Tlsa).await {
             Issue::Reponse(octets) => octets,
-            Issue::Absent => return Tlsa::Absent,
-            Issue::Panne => return Tlsa::Panne,
+            Issue::Absent => return Resolution::Insecure,
+            Issue::Panne => return Resolution::Failure,
         };
         let Ok(message) = Message::parse(&octets) else {
-            return Tlsa::Panne;
+            return Resolution::Failure;
         };
-        let rdata = message
-            .answers()
-            .filter(|enregistrement| enregistrement.kind() == Kind::Tlsa.code())
-            .map(|enregistrement| enregistrement.rdata().to_vec())
-            .collect();
-        Tlsa::Reponse {
-            rdata,
-            authentique: message.authentic_data(),
-        }
+        resolution_tlsa(&message)
     }
 
     /// Les serveurs de courrier d'un domaine, du plus préféré au moins
@@ -440,40 +456,6 @@ pub(crate) enum Txt {
     Panne,
 }
 
-/// Ce qu'une question `TLSA` a rendu.
-///
-/// # CE QUE CE TYPE NE PEUT PAS DISTINGUER
-///
-/// Il ne voit que ce que le résolveur dit : un code de réponse et un bit `AD`.
-///
-/// - **« bogus » et une panne quelconque** : un résolveur valideur rend l'un
-///   comme l'autre en `SERVFAIL`. Les deux sont une [`Tlsa::Panne`], et §2.1.2
-///   de RFC 7672 les traite de la même façon — la distinction ne changerait
-///   rien à la remise.
-/// - **« insecure » et « secure » vus par un résolveur qui ne valide pas**, ou
-///   joint par un lien non déclaré (le bit est alors effacé) : tout arrive sans
-///   `AD`, donc comme « insecure ». DANE ne s'engage jamais dans ce cas, et la
-///   remise est opportuniste — c'est la limite assumée de la configuration,
-///   pas une panne.
-/// - **Une absence prouvée et une absence non signée** : `NXDOMAIN` ou une
-///   réponse sans `TLSA` mènent tous deux à l'opportuniste (§2.2), et le bit
-///   `AD` n'y est pas lu.
-pub(crate) enum Tlsa {
-    /// Une réponse `NOERROR` : les `RDATA` bruts — éventuellement aucun, ce qui
-    /// est une absence —, et si le résolveur dit l'avoir validée.
-    Reponse {
-        /// Les `RDATA` tels qu'ils sont arrivés, **non décodés** : un `RDATA`
-        /// malformé est un enregistrement inutilisable, pas une absence.
-        rdata: Vec<Vec<u8>>,
-        /// Le bit `AD`, dépouillé s'il venait d'un canal non déclaré.
-        authentique: bool,
-    },
-    /// Le nom n'existe pas.
-    Absent,
-    /// On n'a pas su demander, ou pas su lire, ou le résolveur a échoué.
-    Panne,
-}
-
 /// Ce qu'une question `MX` a rendu.
 pub(crate) enum Mx {
     /// Des serveurs, du plus préféré au moins.
@@ -504,6 +486,27 @@ pub(crate) enum Issue {
     Absent,
     /// On n'a pas su demander, ou on n'a pas su lire.
     Panne,
+}
+
+/// La [`Resolution`] d'une réponse `TLSA` `NOERROR` : voir `Resolver::tlsa`.
+///
+/// **`Secure` n'est rendu que sur le bit `AD`** — déjà effacé s'il venait d'un
+/// canal non déclaré. Sans lui, la réponse est `Insecure`, quels que soient
+/// les enregistrements qu'elle porte.
+fn resolution_tlsa(message: &Message<'_>) -> Resolution {
+    if !message.authentic_data() {
+        return Resolution::Insecure;
+    }
+    let rdata: Vec<Vec<u8>> = message
+        .answers()
+        .filter(|enregistrement| enregistrement.kind() == Kind::Tlsa.code())
+        .map(|enregistrement| enregistrement.rdata().to_vec())
+        .collect();
+    if rdata.is_empty() {
+        Resolution::SecureDenial
+    } else {
+        Resolution::Secure(rdata)
+    }
 }
 
 fn issue_du_message(octets: Vec<u8>) -> Issue {
@@ -706,24 +709,78 @@ mod confiance {
             return;
         }
 
-        // Non déclaré : le bit tombe, et DANE ne s'engagera pas.
+        // Non déclaré : le bit tombe, la réponse est « insecure », et DANE ne
+        // s'engagera pas.
         let strict = Resolver::new(std::vec![adresse], Duration::from_secs(2)).expect("résolveur");
-        let Tlsa::Reponse { authentique, .. } = strict.tlsa(b"_25._tcp.exemple.test").await else {
-            panic!("le menteur répond NOERROR : ce n'est ni une absence ni une panne");
-        };
-        assert!(
-            !authentique,
+        assert_eq!(
+            strict.tlsa(b"_25._tcp.exemple.test").await,
+            Resolution::Insecure,
             "le bit `AD` d'un résolveur distant non déclaré a été cru"
         );
 
-        // Déclaré : l'exploitant l'engage, et le bit est cru.
+        // Déclaré : l'exploitant l'engage, et le bit est cru. Le menteur ne
+        // rend aucun `TLSA` : c'est une absence PROUVÉE.
         let declare = Resolver::new(std::vec![adresse], Duration::from_secs(2))
             .expect("résolveur")
             .avec_lien_de_confiance(true);
-        let Tlsa::Reponse { authentique, .. } = declare.tlsa(b"_25._tcp.exemple.test").await else {
-            panic!("le menteur répond NOERROR : ce n'est ni une absence ni une panne");
-        };
-        assert!(authentique, "une déclaration explicite n'a pas suffi");
+        assert_eq!(
+            declare.tlsa(b"_25._tcp.exemple.test").await,
+            Resolution::SecureDenial,
+            "une déclaration explicite n'a pas suffi"
+        );
+    }
+
+    /// Une réponse `TLSA` `NOERROR` : drapeaux, puis la question et autant de
+    /// `TLSA` que donnés (le nom compressé vers la question).
+    fn reponse_tlsa(drapeaux: u16, rdata: &[&[u8]]) -> Vec<u8> {
+        let mut octets = std::vec![0x12, 0x34];
+        octets.extend_from_slice(&drapeaux.to_be_bytes());
+        octets.extend_from_slice(&1_u16.to_be_bytes());
+        octets.extend_from_slice(&u16::try_from(rdata.len()).expect("court").to_be_bytes());
+        octets.extend_from_slice(&[0, 0, 0, 0]);
+        octets.extend_from_slice(b"\x03_25\x04_tcp\x02mx\x04test\x00");
+        octets.extend_from_slice(&[0, 52, 0, 1]);
+        for donnees in rdata {
+            octets.extend_from_slice(&[0xC0, 0x0C, 0, 52, 0, 1, 0, 0, 0, 60]);
+            octets.extend_from_slice(&u16::try_from(donnees.len()).expect("court").to_be_bytes());
+            octets.extend_from_slice(donnees);
+        }
+        octets
+    }
+
+    /// **`Secure` NE S'AFFIRME QUE SUR LE BIT `AD`** : la même réponse, avec
+    /// et sans lui. Un malformé entre tel quel — c'est `air-dane` qui le juge
+    /// inutilisable, et un jeu qui n'aurait que lui exige le chiffrement.
+    #[test]
+    fn secure_ne_s_affirme_que_sur_le_bit_ad() {
+        let juste: &[u8] = &[3, 1, 1, 0xAB, 0xCD];
+        let malforme: &[u8] = &[3];
+        let avec = reponse_tlsa(0x81a0, &[juste, malforme]);
+        let sans = reponse_tlsa(0x8180, &[juste, malforme]);
+        assert_eq!(
+            resolution_tlsa(&Message::parse(&avec).expect("lisible")),
+            Resolution::Secure(std::vec![juste.to_vec(), malforme.to_vec()])
+        );
+        assert_eq!(
+            resolution_tlsa(&Message::parse(&sans).expect("lisible")),
+            Resolution::Insecure
+        );
+    }
+
+    /// **UNE RÉPONSE SIGNÉE SANS `TLSA` EST UNE ABSENCE PROUVÉE**, jamais un
+    /// `Secure` vide — qu'`air-dane` refuserait (`EmptySecureAnswer`).
+    #[test]
+    fn une_reponse_signee_vide_est_une_absence_prouvee() {
+        let vide = reponse_tlsa(0x81a0, &[]);
+        assert_eq!(
+            resolution_tlsa(&Message::parse(&vide).expect("lisible")),
+            Resolution::SecureDenial
+        );
+        let vide_non_signee = reponse_tlsa(0x8180, &[]);
+        assert_eq!(
+            resolution_tlsa(&Message::parse(&vide_non_signee).expect("lisible")),
+            Resolution::Insecure
+        );
     }
 
     /// **UNE RÉPONSE TROP COURTE NE PANIQUE PAS.** Elle n'a pas de bit à

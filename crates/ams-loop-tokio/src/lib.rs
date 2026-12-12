@@ -43,7 +43,7 @@
 //! Elle conduit la poignée de main, puis rejoue son pilote au-dessus du flux
 //! chiffré. Elle ne décide ni de l'annoncer (c'est la configuration), ni de la
 //! réponse (c'est la session), ni du fournisseur cryptographique — celui-ci vient
-//! de `ams-tls`, et l'appelant l'apporte tout fait. **Ce qu'un pair envoie
+//! de `air-tls`, et l'appelant l'apporte tout fait. **Ce qu'un pair envoie
 //! derrière son `STARTTLS` n'est jamais exécuté** : voir [`serve_connection`].
 //!
 //! # `AUTH` : la boucle lit une ligne de plus, et c'est tout

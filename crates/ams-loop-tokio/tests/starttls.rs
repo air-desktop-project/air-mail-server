@@ -20,7 +20,7 @@
 //!
 //! # Celui-là, lui, TOURNE en intégration continue
 //!
-//! Contrairement au test d'interopérabilité de `ams-tls`, il n'exige aucun
+//! Contrairement au test d'interopérabilité de `air-tls`, il n'exige aucun
 //! groupe post-quantique : un OpenSSL 3.0 négocie `X25519` et la conversation se
 //! déroule pareil. Il se saute tout de même si `openssl` manque — bruyamment,
 //! parce qu'un test sauté ne prouve rien.
@@ -209,7 +209,7 @@ async fn openssl_monte_en_chiffrement_et_le_ehlo_suivant_change() {
             .args(["s_client", "-connect"])
             .arg(format!("127.0.0.1:{}", adresse.port()))
             // PAS de `-brief` ici, contrairement au test d'interopérabilité de
-            // `ams-tls` : `-brief` referme la connexion dès la poignée de main
+            // `air-tls` : `-brief` referme la connexion dès la poignée de main
             // terminée, et il n'y aurait alors aucun dialogue chiffré à
             // observer — c'est-à-dire rien de ce que ce test cherche.
             //

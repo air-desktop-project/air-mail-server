@@ -150,6 +150,21 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # ── LE DÉPÔT D'AIR, PRIVÉ, SE LIT PAR UNE CLÉ DE LECTURE SEULE ─────────
+      #
+      # Depuis 0.2.72, ce serveur tire `air-tls`, `air-dane` et les
+      # `air-locator-*` du dépôt d'Air, qui est privé. Aucune action tierce :
+      # `scripts/ci-cle-air.sh` charge le secret dans un `ssh-agent` par un
+      # tube, pose en dur la clé d'hôte que GitHub publie, et règle
+      # `CARGO_NET_GIT_FETCH_WITH_CLI` pour la suite du job. Une PR venue d'un
+      # fork n'a pas le secret : l'étape ÉCHOUE alors en le disant, plutôt que
+      # de laisser `cargo` tomber sur un « Permission denied » muet.
+      - name: Clé de lecture du dépôt d'Air
+        env:
+          AIR_DEPOT_CLE_LECTURE: ${{ secrets.AIR_DEPOT_CLE_LECTURE }}
+          PR_DEPUIS_UN_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: ./scripts/ci-cle-air.sh
+
       # Aucune action tierce d'installation de toolchain : `rust-toolchain.toml`
       # épingle la version ET ses composants, et `rustup` l'honore tout seul à la
       # première invocation de `cargo`. On le fait ici, explicitement, pour que
@@ -321,6 +336,21 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # ── LE DÉPÔT D'AIR, PRIVÉ, SE LIT PAR UNE CLÉ DE LECTURE SEULE ─────────
+      #
+      # Depuis 0.2.72, ce serveur tire `air-tls`, `air-dane` et les
+      # `air-locator-*` du dépôt d'Air, qui est privé. Aucune action tierce :
+      # `scripts/ci-cle-air.sh` charge le secret dans un `ssh-agent` par un
+      # tube, pose en dur la clé d'hôte que GitHub publie, et règle
+      # `CARGO_NET_GIT_FETCH_WITH_CLI` pour la suite du job. Une PR venue d'un
+      # fork n'a pas le secret : l'étape ÉCHOUE alors en le disant, plutôt que
+      # de laisser `cargo` tomber sur un « Permission denied » muet.
+      - name: Clé de lecture du dépôt d'Air
+        env:
+          AIR_DEPOT_CLE_LECTURE: ${{ secrets.AIR_DEPOT_CLE_LECTURE }}
+          PR_DEPUIS_UN_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: ./scripts/ci-cle-air.sh
+
       - name: Toolchain épinglée
         run: rustup show active-toolchain
 
@@ -359,6 +389,21 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v5
+
+      # ── LE DÉPÔT D'AIR, PRIVÉ, SE LIT PAR UNE CLÉ DE LECTURE SEULE ─────────
+      #
+      # Depuis 0.2.72, ce serveur tire `air-tls`, `air-dane` et les
+      # `air-locator-*` du dépôt d'Air, qui est privé. Aucune action tierce :
+      # `scripts/ci-cle-air.sh` charge le secret dans un `ssh-agent` par un
+      # tube, pose en dur la clé d'hôte que GitHub publie, et règle
+      # `CARGO_NET_GIT_FETCH_WITH_CLI` pour la suite du job. Une PR venue d'un
+      # fork n'a pas le secret : l'étape ÉCHOUE alors en le disant, plutôt que
+      # de laisser `cargo` tomber sur un « Permission denied » muet.
+      - name: Clé de lecture du dépôt d'Air
+        env:
+          AIR_DEPOT_CLE_LECTURE: ${{ secrets.AIR_DEPOT_CLE_LECTURE }}
+          PR_DEPUIS_UN_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: ./scripts/ci-cle-air.sh
 
       # LE FORMATAGE DE `fuzz/` N'EST PLUS VÉRIFIÉ ICI, et ce n'est pas un oubli :
       # `scripts/check-format.sh` couvre les DEUX portées, et le job de

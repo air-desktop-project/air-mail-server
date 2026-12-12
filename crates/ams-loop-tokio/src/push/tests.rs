@@ -248,11 +248,17 @@ async fn un_get_ramene_un_corps_de_plusieurs_fenetres() {
         eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer de certificat.");
         return;
     };
-    let ancres = Arc::new(ams_tls::anchors(&cert).expect("une ancre"));
+    let ancres = Arc::new(air_tls::anchors(&cert).expect("une ancre"));
     let client = Arc::new(config_h2(ancres));
     for (corps_max, attendu) in [(256 * 1024, true), (100_000, false)] {
-        let mut serveur = ams_tls::server_config(&cert, &cle).expect("matériel");
-        serveur.alpn_protocols = ams_tls::alpn();
+        let mut serveur = air_tls::server_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+            &cert,
+            &cle,
+        )
+        .expect("matériel");
+        serveur.alpn_protocols = air_tls::alpn();
         let ecoute = tokio::net::TcpListener::bind("[::1]:0")
             .await
             .expect("liée");
@@ -303,8 +309,14 @@ async fn un_reveil_part_et_sa_reponse_revient() {
         eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer de certificat.");
         return;
     };
-    let mut serveur = ams_tls::server_config(&cert, &cle).expect("matériel");
-    serveur.alpn_protocols = ams_tls::alpn();
+    let mut serveur = air_tls::server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("matériel");
+    serveur.alpn_protocols = air_tls::alpn();
     // SUR `[::1]`, ET NON SUR `127.0.0.1` : les tests de ce binaire tournent
     // ensemble, et un port de `127.0.0.1` tout juste libéré par l'un est celui
     // qu'un autre croit fermé. La boucle IPv6 est un autre espace de ports.
@@ -319,7 +331,7 @@ async fn un_reveil_part_et_sa_reponse_revient() {
         "re\u{e7}u".as_bytes(),
     ));
 
-    let ancres = Arc::new(ams_tls::anchors(&cert).expect("une ancre"));
+    let ancres = Arc::new(air_tls::anchors(&cert).expect("une ancre"));
     let client = Arc::new(config_h2(ancres));
     let reponse = echanger(
         &client,
@@ -353,8 +365,14 @@ async fn un_reveil_part_et_sa_reponse_revient() {
         .await
         .expect("liée");
     let adresse = ecoute.local_addr().expect("adresse");
-    let mut serveur = ams_tls::server_config(&cert, &cle).expect("matériel");
-    serveur.alpn_protocols = ams_tls::alpn();
+    let mut serveur = air_tls::server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("matériel");
+    serveur.alpn_protocols = air_tls::alpn();
     let accepte = tokio::spawn(async move {
         let (tcp, _) = ecoute.accept().await.expect("une connexion");
         let _ = tokio_rustls::TlsAcceptor::from(Arc::new(serveur))
@@ -384,7 +402,15 @@ async fn un_reveil_part_et_sa_reponse_revient() {
         .await
         .expect("liée");
     let adresse = ecoute.local_addr().expect("adresse");
-    let serveur = Arc::new(ams_tls::server_config(&cert, &cle).expect("matériel"));
+    let serveur = Arc::new(
+        air_tls::server_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+            &cert,
+            &cle,
+        )
+        .expect("matériel"),
+    );
     let accepte = tokio::spawn(async move {
         let (tcp, _) = ecoute.accept().await.expect("une connexion");
         let _ = tokio_rustls::TlsAcceptor::from(serveur).accept(tcp).await;

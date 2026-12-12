@@ -39,15 +39,15 @@
 //!
 //! # LA CLÉ EST DÉRIVÉE, JAMAIS STOCKÉE
 //!
-//! La fiche porte trente-deux octets d'entropie, et `asl-client` en dérive la
+//! La fiche porte trente-deux octets d'entropie, et `air-locator-client` en dérive la
 //! paire Ed25519. Y ranger aussi la clé dérivée ferait deux copies du même
 //! secret, dont une que rien ne vérifie — et le jour où elles divergeraient,
 //! c'est la mauvaise qu'on signerait avec.
 
 use core::fmt::Write as _;
 
-use asl_client::Identite;
-use asl_id::{Genre, Identifiant};
+use air_locator_client::Identite;
+use air_locator_id::{Genre, Identifiant};
 
 use crate::{Ecrivain, Faute};
 
@@ -70,7 +70,7 @@ pub const FICHE_OCTETS_MAX: usize = 512;
 
 /// Ce qu'une fiche dit, une fois lue.
 ///
-/// **NI `Clone` NI `Copy`, ET CE N'EST PAS NOTRE CHOIX** : `asl_client::Identite`
+/// **NI `Clone` NI `Copy`, ET CE N'EST PAS NOTRE CHOIX** : `air_locator_client::Identite`
 /// ne l'est pas non plus, délibérément. Une clé privée qui se copie se copie
 /// une fois de trop, et la copie de trop est celle qu'on oublie de détruire.
 #[derive(Debug)]

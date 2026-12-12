@@ -321,18 +321,20 @@ fn client_tls(annonce: &[&[u8]]) -> Arc<rustls::ClientConfig> {
         }
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            ams_tls::provider()
+            air_tls::provider(&ams_tls_systeme::CRYPTOGRAPHIE)
                 .signature_verification_algorithms
                 .supported_schemes()
         }
     }
 
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(ToutAccepter))
-        .with_no_client_auth();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(air_tls::provider(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(ToutAccepter))
+    .with_no_client_auth();
     config.alpn_protocols = annonce.iter().map(|dit| dit.to_vec()).collect();
     Arc::new(config)
 }

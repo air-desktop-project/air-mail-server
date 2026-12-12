@@ -92,7 +92,6 @@ fuzz_ams_mime_bounce mime-bounce
 fuzz_ams_authres authres
 fuzz_ams_mime_received mime-received
 fuzz_ams_queue queue
-fuzz_ams_dane dane
 fuzz_ams_mtasts mtasts
 fuzz_ams_tlsrpt tlsrpt
 fuzz_ams_http_response http-response
@@ -144,8 +143,6 @@ fuzz_ams_quic_sent quic-sent
 fuzz_ams_guard guard
 fuzz_ams_index_name index
 fuzz_ams_config config
-fuzz_ams_tls_kx tls
-fuzz_ams_tls_quic tls-quic
 fuzz_ams_sasl sasl
 fuzz_ams_spf spf
 fuzz_ams_asl_fiche asl-fiche

@@ -13,13 +13,13 @@ repository.workspace = true
 # Les raisons, et le piège des deux révisions, sont en tête du manifeste du
 # workspace.
 #
-# `asl-client` porte la politique — identité, reprise, tournée — et ne fait
+# `air-locator-client` porte la politique — identité, reprise, tournée — et ne fait
 # aucune entrée-sortie : c'est pour cela qu'elle entre à l'étage 2 sans rien
 # y violer. `asl-client-tokio`, qui attend, n'entre nulle part.
-asl-client = { workspace = true }
-asl-id = { workspace = true }
-asl-proto = { workspace = true }
-asl-racines = { workspace = true }
+air-locator-client = { workspace = true }
+air-locator-id = { workspace = true }
+air-locator-protocol = { workspace = true }
+air-locator-roots = { workspace = true }
 
 [lints]
 workspace = true

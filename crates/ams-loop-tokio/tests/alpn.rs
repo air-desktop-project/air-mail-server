@@ -4,7 +4,7 @@
 
 //! Ce que la configuration TLS d'HTTP/2 annonce, sur du vrai matériel.
 //!
-//! # POURQUOI CET ESSAI VIT ICI, ET NON DANS `ams-tls`
+//! # POURQUOI CET ESSAI VIT ICI, ET NON DANS `air-tls`
 //!
 //! Assembler une configuration demande un certificat, et un certificat dans un
 //! dépôt reste un certificat dans un dépôt — même de test. Les essais
@@ -68,7 +68,13 @@ fn la_configuration_http_annonce_h2_et_l_autre_rien() {
         "la configuration HTTP doit annoncer `h2`, et rien d'autre"
     );
 
-    let ordinaire = ams_tls::server_config(&cert, &cle).expect("configuration assemblée");
+    let ordinaire = air_tls::server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("configuration assemblée");
     assert!(
         ordinaire.alpn_protocols.is_empty(),
         "une écoute qui ne sert pas HTTP n'annonce aucun protocole applicatif"

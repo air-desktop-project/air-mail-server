@@ -100,8 +100,14 @@ fn materiel(repertoire: &std::path::Path) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
 
 /// La configuration serveur, capable de QUIC et n'annonçant que `h3`.
 fn config_serveur(cert: &[u8], cle: &[u8]) -> Arc<rustls::ServerConfig> {
-    let mut config = ams_tls::quic_server_config(cert, cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        cert,
+        cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     Arc::new(config)
 }
 
@@ -113,11 +119,13 @@ fn config_client(autorite: &[u8], alpn: Vec<Vec<u8>>) -> Arc<ClientConfig> {
             .add(der.expect("certificat lisible"))
             .expect("racine ajoutable");
     }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ams_tls::provider_quic()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(racines)
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(air_tls::provider_quic(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(racines)
+    .with_no_client_auth();
     config.alpn_protocols = alpn;
     Arc::new(config)
 }
@@ -447,6 +455,10 @@ impl Client {
                 if pris == 0 {
                     break;
                 }
+                #[expect(
+                    deprecated,
+                    reason = "client d'essai : la production (`ams-quic-tls`) passe par `read_hs_in_space`"
+                )]
                 self.tls
                     .read_hs(vers.get(..pris).expect("pris"))
                     .expect("le client accepte ce que le serveur dit");
@@ -537,7 +549,7 @@ fn une_poignee_de_main_va_jusqu_au_bout() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let mut horloge = 1_000_000_u64;
 
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     assert_eq!(arrivee.kind(), Some(PacketKind::Long(LongKind::Initial)));
@@ -620,7 +632,7 @@ fn la_garde_d_amplification_tient() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
 
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let recu = premier_datagramme.len();
     let arrivee = premier(&premier_datagramme);
@@ -682,7 +694,7 @@ fn du_bruit_ne_condamne_pas() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let mut horloge = 1_000_000_u64;
 
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -726,7 +738,7 @@ fn une_fermeture_se_dit() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let mut horloge = 1_000_000_u64;
 
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -809,7 +821,7 @@ fn le_delai_d_inactivite_eteint() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
 
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -849,7 +861,7 @@ fn un_zero_rtt_ne_se_sert_pas() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
 
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -887,7 +899,7 @@ fn etabli(nom: &str) -> (Atelier, Connection, Client, u64) {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let mut horloge = 1_000_000_u64;
     let mut client = Client::new(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         &ses_parametres_avec_flux(),
     );
     let mut premier_datagramme = client.parler();
@@ -1128,7 +1140,7 @@ fn le_budget_epuise_fait_taire() {
     let atelier = atelier("budget-epuise");
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -1194,7 +1206,7 @@ fn une_fermeture_sans_clefs_part_en_initial() {
     let atelier = atelier("fermeture-initial");
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -1288,7 +1300,7 @@ fn la_poignee_de_main_survit_a_un_datagramme_perdu() {
     let atelier = atelier("perte");
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let mut horloge = 1_000_000_u64;
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -1498,12 +1510,18 @@ fn un_fournisseur_sans_quic_ne_donne_pas_de_connexion() {
     let atelier = atelier("accueil-sans-quic");
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
 
-    let mut config = ams_tls::server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let issue = Connection::accept(
         Arc::new(config),
         &arrivee,
@@ -1549,7 +1567,7 @@ fn des_parametres_illisibles_condamnent() {
     let mut horloge = 1_000_000_u64;
     // §18 veut des triplets ; ces octets-là n'en font pas un.
     let mut client = Client::new(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         b"\xff\xff\xff",
     );
     let mut premier_datagramme = client.parler();
@@ -1695,7 +1713,15 @@ fn une_poignee_sans_alpn_n_est_pas_servie() {
     // `no_application_protocol` — c'est ce qu'éprouve
     // `un_client_sans_h3_n_est_pas_servi`. La ceinture de `check_alpn` ne sert
     // que dans ce cas-ci, où l'amont n'a plus rien à dire.
-    let config = Arc::new(ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne"));
+    let config = Arc::new(
+        air_tls::quic_server_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+            &cert,
+            &cle,
+        )
+        .expect("la paire est bonne"),
+    );
     let mut client = Client::new(config_client(&autorite, Vec::new()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
@@ -1810,7 +1836,7 @@ fn un_crypto_qui_ne_tient_pas_attend_son_tour() {
     let atelier = atelier("crypto-etroit");
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let mut horloge = 1_000_000_u64;
-    let mut client = Client::new(config_client(&autorite, ams_tls::alpn_h3()), SES_PARAMETRES);
+    let mut client = Client::new(config_client(&autorite, air_tls::alpn_h3()), SES_PARAMETRES);
     let mut premier_datagramme = client.parler();
     let arrivee = premier(&premier_datagramme);
     let mut serveur = Connection::accept(
@@ -1935,7 +1961,7 @@ fn avant_la_poignee_de_main_il_n_y_a_pas_de_flux() {
     let atelier = atelier("sans-flux");
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let mut client = Client::new(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         &ses_parametres_avec_flux(),
     );
     let premier_datagramme = client.parler();
@@ -2180,7 +2206,7 @@ fn une_trame_hors_de_son_niveau_ferme_la_connexion() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
     let mut client = Client::new(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         &ses_parametres_avec_flux(),
     );
     let premier_datagramme = client.parler();
@@ -2571,7 +2597,7 @@ fn accepte(nom: &str) -> (Atelier, Connection, u64) {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
     let mut client = Client::new(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         &ses_parametres_avec_flux(),
     );
     let premier_datagramme = client.parler();
@@ -2799,7 +2825,7 @@ fn avant_le_finished(nom: &str) -> (Atelier, Connection, Client, u64) {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
     let mut client = Client::new(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         &ses_parametres_avec_flux(),
     );
     let mut bonjour = client.parler();
@@ -2920,7 +2946,7 @@ fn un_paquet_sans_clefs_pour_son_espace_se_jette() {
     let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
     let horloge = 1_000_000_u64;
     let mut client = Client::new(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         &ses_parametres_avec_flux(),
     );
     let bonjour = client.parler();
@@ -3100,7 +3126,7 @@ fn face_a_face(atelier: &std::path::Path) -> (Connection, Connection, u64) {
     let mut horloge = 1_000_000_u64;
 
     let mut client = Connection::connect(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         rustls::pki_types::ServerName::try_from("localhost").expect("un nom"),
         identifiant(&CLIENT),
         identifiant(&ORIGINE),
@@ -3230,11 +3256,13 @@ fn un_handshake_done_hors_du_un_rtt_n_est_pas_permis() {
 fn un_client_sur_un_fournisseur_ordinaire_se_refuse_a_la_connexion() {
     // La faute remonte de `Poignee::client` jusqu'ici : une connexion qu'on ne
     // saurait pas chiffrer ne doit pas exister à moitié.
-    let config = ClientConfig::builder_with_provider(Arc::new(ams_tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(air_tls::provider(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+    )))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(RootCertStore::empty())
+    .with_no_client_auth();
 
     let issue = Connection::connect(
         Arc::new(config),
@@ -3264,7 +3292,7 @@ fn un_original_destination_connection_id_qui_ne_correspond_pas_ferme_la_connexio
     let mut horloge = 1_000_000_u64;
 
     let mut client = Connection::connect(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         rustls::pki_types::ServerName::try_from("localhost").expect("un nom"),
         identifiant(&CLIENT),
         identifiant(&ORIGINE),
@@ -3605,7 +3633,7 @@ fn les_deux_bouts_s_accordent_sur_le_plus_court_des_delais() {
     let court = 30_000_000_u64;
 
     let mut client = Connection::connect(
-        config_client(&autorite, ams_tls::alpn_h3()),
+        config_client(&autorite, air_tls::alpn_h3()),
         rustls::pki_types::ServerName::try_from("localhost").expect("un nom"),
         identifiant(&CLIENT),
         identifiant(&ORIGINE),

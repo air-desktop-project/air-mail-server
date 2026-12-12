@@ -6,8 +6,8 @@
 //!
 //! # Ce que ces épreuves ferment
 //!
-//! `ams-dane` — l'analyse d'un `TLSA`, le choix d'un ensemble, l'extraction du
-//! `SubjectPublicKeyInfo` — est couvert à 100 %, et `ams-tls` éprouve le
+//! `air-dane` — l'analyse d'un `TLSA`, le choix d'un ensemble, l'extraction du
+//! `SubjectPublicKeyInfo` — est couvert à 100 %, et `air-tls` éprouve le
 //! vérificateur qui s'en sert. Ce qui DÉCIDE d'engager DANE ne l'était par rien :
 //! `Relay::dane_pour` interroge le `_25._tcp.<hôte>`, exige que la réponse ET le
 //! `MX` soient authentiques, et n'engage que si l'ensemble le permet.
@@ -163,7 +163,7 @@ fn journal(
     dns: std::net::SocketAddr,
 ) -> (Arc<ams_loop_tokio::TlsReports>, std::path::PathBuf) {
     let dossier = std::env::temp_dir().join(std::format!(
-        "ams-dane-rapports-{nom}-{}-{:?}",
+        "air-dane-rapports-{nom}-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -215,7 +215,10 @@ async fn genre_rapporte(
 fn remetteur(dns: std::net::SocketAddr, port: u16) -> Relay {
     Relay::new(
         Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
-        Arc::new(ams_tls::relay_config()),
+        Arc::new(air_tls::relay_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+        )),
         std::string::String::from("mail.nous.test"),
         // **`exige_tls` RESTE FAUX**, et c'est le point : ce qui rend le
         // chiffrement obligatoire dans ces épreuves est le `TLSA`, pas un
@@ -732,6 +735,119 @@ async fn une_panne_tlsa_sur_mx1_cede_a_mx2_sous_son_dane() {
         "un serveur porte un résultat qui n'est pas le sien : {rapporte:.600}"
     );
     let _ = std::fs::remove_dir_all(&dossier);
+}
+
+/// Un jeu de `nombre` enregistrements `TLSA` publiés pour `nom` : le `juste`,
+/// puis des `3 1 1` qui ne désignent rien, chacun distinct.
+fn jeu_de(
+    nom: &str,
+    juste: &[u8],
+    nombre: u8,
+) -> std::vec::Vec<(std::string::String, Enregistrement)> {
+    let mut jeu = std::vec![(
+        std::string::String::from(nom),
+        Enregistrement::Tlsa(juste.to_vec())
+    )];
+    for rang in 1..nombre {
+        let mut rdata = std::vec![3_u8, 1, 1];
+        rdata.extend_from_slice(&[rang; 32]);
+        jeu.push((std::string::String::from(nom), Enregistrement::Tlsa(rdata)));
+    }
+    jeu
+}
+
+/// **AU-DELÀ DE 32 `TLSA`, LE SERVEUR EST INJOIGNABLE — ET L'ON PASSE AU
+/// SUIVANT.**
+///
+/// `air-dane` borne un jeu à `MAX_TLSA_RECORDS` (32) enregistrements, et le
+/// refuse au-delà sans le tronquer (`Unreachable::TooManyRecords`) : garder les
+/// trente-deux premiers ferait dépendre le verdict de l'ordre du DNS. `mx1` en
+/// publie trente-trois — dont celui qui le désignerait — : il n'est pas joint,
+/// et le rapport dit `tlsa-invalid`, non `dnssec-invalid` — la question a
+/// abouti, c'est le jeu qui est refusé. `mx2`, sous son propre `TLSA`, reçoit.
+#[tokio::test]
+async fn au_dela_de_32_tlsa_le_serveur_est_injoignable() {
+    let Some(atelier) = materiel("dane-trop-de-tlsa") else {
+        return;
+    };
+    let Some(tlsa) = tlsa_du_certificat(&atelier) else {
+        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
+        return;
+    };
+    let Some((port, recu1, recu2)) = deux_serveurs(
+        Some(Arc::clone(&atelier.tls)),
+        Some(Arc::clone(&atelier.tls)),
+    )
+    .await
+    else {
+        return;
+    };
+    let mut table = zone_deux_mx(None, Some(Enregistrement::Tlsa(tlsa.clone())));
+    table.extend(jeu_de("_25._tcp.mx1.eux.test", &tlsa, 33));
+    let dns = resolveur_courrier_signe(table, true).await;
+    let (rapports, dossier) = journal("trop-de-tlsa", dns);
+    let remetteur = remetteur(dns, port).with_tls_reports(Arc::clone(&rapports));
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                authenticated: true,
+                ..
+            }
+        ),
+        "{issue:?}"
+    );
+    assert!(rien_recu(&recu1), "`mx1` a été joint malgré ses 33 `TLSA`");
+    assert!(!rien_recu(&recu2), "`mx2` n'a rien reçu");
+
+    let rapporte = genre_rapporte(&rapports, &dossier).await;
+    assert!(
+        rapporte.contains("tlsa-invalid"),
+        "le jeu refusé de `mx1` n'est pas rapporté : {rapporte:.600}"
+    );
+    assert!(
+        !rapporte.contains("dnssec-invalid"),
+        "un jeu lu et refusé n'est pas une panne de résolution : {rapporte:.600}"
+    );
+    let _ = std::fs::remove_dir_all(&dossier);
+}
+
+/// **ET 32, C'EST ENCORE UN JEU** : la borne est inclusive, et le seul
+/// enregistrement qui désigne le pair l'authentifie.
+#[tokio::test]
+async fn trente_deux_tlsa_restent_un_jeu() {
+    let Some(atelier) = materiel("dane-32-tlsa") else {
+        return;
+    };
+    let Some(tlsa) = tlsa_du_certificat(&atelier) else {
+        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
+        return;
+    };
+    let (adresse, recu) = serveur(Arc::clone(&atelier.tls)).await;
+    let mut table = zone(None);
+    table.extend(jeu_de("_25._tcp.mx.eux.test", &tlsa, 32));
+    let dns = resolveur_courrier_signe(table, true).await;
+    let remetteur = remetteur(dns, adresse.port());
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                encrypted: true,
+                authenticated: true,
+                ..
+            }
+        ),
+        "{issue:?}"
+    );
+    assert!(!recu.0.lock().expect("verrou").is_empty());
 }
 
 /// **TOUS EN ÉCHEC : AJOURNEMENT, ET L'ISSUE LA PLUS PARLANTE.**

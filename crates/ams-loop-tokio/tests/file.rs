@@ -72,7 +72,10 @@ fn remetteur() -> Relay {
             Duration::from_millis(50),
         )
         .expect("résolveur"),
-        Arc::new(ams_tls::relay_config()),
+        Arc::new(air_tls::relay_config(
+            &ams_tls_systeme::CRYPTOGRAPHIE,
+            ams_tls_systeme::horloge(),
+        )),
         String::from("mail.nous.test"),
         false,
         Duration::from_millis(200),

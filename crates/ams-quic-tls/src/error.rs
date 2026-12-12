@@ -22,7 +22,7 @@ pub enum Reason {
     /// Le fournisseur n'a aucune suite capable de chiffrer un paquet QUIC.
     ///
     /// **C'EST NOTRE FAUTE, PAS CELLE DU PAIR** : il faut monter la poignée de
-    /// main sur `ams_tls::provider_quic()`. Le fournisseur ordinaire ne sait pas
+    /// main sur `air_tls::provider_quic`. Le fournisseur ordinaire ne sait pas
     /// le faire, et `rustls` refuse alors de construire la connexion.
     NoQuicSuite,
     /// TLS a refusé ce qu'il a lu, et son alerte dit quoi.

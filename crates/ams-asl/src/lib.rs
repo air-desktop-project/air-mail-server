@@ -22,7 +22,7 @@
 //! # CE QUI N'EST PAS RÉÉCRIT ICI, ET POURQUOI
 //!
 //! Ni le protocole, ni les identifiants, ni la politique de reprise :
-//! `asl-proto`, `asl-id` et `asl-client` les portent, éprouvés chez eux. Une
+//! `air-locator-protocol`, `air-locator-id` et `air-locator-client` les portent, éprouvés chez eux. Une
 //! seconde lecture du même protocole finirait par diverger, et c'est celle
 //! qu'on ne relit plus qui ferait autorité.
 //!

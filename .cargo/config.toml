@@ -1,0 +1,6 @@
+# Le dépôt d'Air, dont ce serveur tire `air-tls`, `air-dane` et les
+# `air-locator-*` (voir le `Cargo.toml` racine), est PRIVÉ, et se lit par SSH.
+# Le client git embarqué de cargo ne sait pas toujours parler à un agent SSH ;
+# le `git` du système, si. La CI pose aussi `CARGO_NET_GIT_FETCH_WITH_CLI`.
+[net]
+git-fetch-with-cli = true

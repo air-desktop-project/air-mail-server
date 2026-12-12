@@ -2389,8 +2389,8 @@ fn declarations(options: &Options) -> std::vec::Vec<ams_asl::Declaration<'_>> {
         .map(|service| ams_asl::Declaration {
             nom: service.name.as_str(),
             protocole: match service.protocol {
-                ams_config::AslProtocol::Tcp => asl_proto::Protocole::Tcp,
-                ams_config::AslProtocol::Udp => asl_proto::Protocole::Udp,
+                ams_config::AslProtocol::Tcp => air_locator_protocol::Protocole::Tcp,
+                ams_config::AslProtocol::Udp => air_locator_protocol::Protocole::Udp,
             },
             port: service.port,
         })

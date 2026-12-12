@@ -30,9 +30,10 @@ use std::time::{Duration, Instant};
 use ams_loop_tokio::{AnnuaireAsl, AttacheAsl};
 
 /// Une identité de machine d'essai.
-fn identite() -> asl_client::Identite {
-    let machine = asl_id::Identifiant::depuis_entropie(asl_id::Genre::Machine, [0x71; 16]);
-    asl_client::Identite::nouvelle(machine, [0x3c; 32]).expect("une machine")
+fn identite() -> air_locator_client::Identite {
+    let machine =
+        air_locator_id::Identifiant::depuis_entropie(air_locator_id::Genre::Machine, [0x71; 16]);
+    air_locator_client::Identite::nouvelle(machine, [0x3c; 32]).expect("une machine")
 }
 
 /// Un annuaire où personne n'écoute.
@@ -44,7 +45,10 @@ fn personne() -> AnnuaireAsl {
     let adresse: SocketAddr = "127.0.0.1:1".parse().expect("une adresse");
     AnnuaireAsl {
         adresse,
-        identite: asl_id::Identifiant::depuis_entropie(asl_id::Genre::Annuaire, [0x0a; 16]),
+        identite: air_locator_id::Identifiant::depuis_entropie(
+            air_locator_id::Genre::Annuaire,
+            [0x0a; 16],
+        ),
     }
 }
 

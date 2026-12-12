@@ -15,9 +15,9 @@ repository.workspace = true
 # crate refuse donc à la ligne de commande ce que l'annuaire refuserait au
 # premier message — devant l'administrateur, et non dans un journal.
 ams-asl = { workspace = true }
-# `asl-proto` POUR UN SEUL TYPE : le protocole d'un point, que `ams-asl` attend
+# `air-locator-protocol` POUR UN SEUL TYPE : le protocole d'un point, que `ams-asl` attend
 # dans ses déclarations. Rien de neuf dans le graphe — `ams-asl` le tire déjà.
-asl-proto = { workspace = true }
+air-locator-protocol = { workspace = true }
 ams-config = { workspace = true }
 ams-guard = { workspace = true }
 ams-proto-imap = { workspace = true }

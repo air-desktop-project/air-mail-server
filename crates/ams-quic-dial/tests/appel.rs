@@ -31,7 +31,7 @@ const INACTIVITE: u64 = 30_000_000;
 /// L'étiquette d'export de ces essais.
 ///
 /// **ELLE N'A DE SENS QUE POUR EUX.** Une vraie liaison de canal appartient au
-/// protocole qui l'emploie — c'est `asl_cle::ETIQUETTE_LIAISON` pour
+/// protocole qui l'emploie — c'est `air_locator_key::ETIQUETTE_LIAISON` pour
 /// `air-service-locator` —, et cette crate-ci n'en connaît aucune.
 const ETIQUETTE: &[u8] = b"ams-quic-dial/essai";
 
@@ -152,8 +152,14 @@ async fn lever(cas: &str) -> Option<(Banc, ams_quic_client::Atelier)> {
     let atelier = atelier(cas);
     let (autorite, cert, cle) = materiel(atelier.chemin())?;
 
-    let mut config = ams_tls::quic_server_config(&cert, &cle).expect("la paire est bonne");
-    config.alpn_protocols = ams_tls::alpn_h3();
+    let mut config = air_tls::quic_server_config(
+        &ams_tls_systeme::CRYPTOGRAPHIE,
+        ams_tls_systeme::horloge(),
+        &cert,
+        &cle,
+    )
+    .expect("la paire est bonne");
+    config.alpn_protocols = air_tls::alpn_h3();
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("une socket");
     let adresse = socket.local_addr().expect("une adresse");
 
@@ -433,12 +439,13 @@ async fn un_alpn_que_l_ecoute_n_offre_pas_fait_echouer_la_poignee() {
                 .add(der.expect("certificat lisible"))
                 .expect("racine");
         }
-        let mut config =
-            rustls::ClientConfig::builder_with_provider(Arc::new(ams_tls::provider_quic()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .expect("TLS 1.3")
-                .with_root_certificates(racines)
-                .with_no_client_auth();
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            air_tls::provider_quic(&ams_tls_systeme::CRYPTOGRAPHIE),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(racines)
+        .with_no_client_auth();
         config.alpn_protocols = vec![b"ce-protocole-n-existe-pas".to_vec()];
         Arc::new(config)
     };
