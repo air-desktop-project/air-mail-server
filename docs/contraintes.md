@@ -3273,12 +3273,22 @@ préférence :
   serveur écarté sans qu'aucune le soit (panne `TLSA`, hors politique, aucune
   adresse). Un `MX` de cent noms ne fait donc poser ni cent questions, ni cent
   connexions ;
-- **deux sessions sans le chiffrement exigé** (`smtp_mx_session_limit`). Le
-  décompte DIFFÈRE de celui de Postfix, qui ne compte pas une poignée de main
-  ratée : ici c'est elle qu'on compte, parce que c'est elle qui coûte et que
-  toute session aboutie arrête déjà la tournée.
+- **deux sessions conclues par `NoEncryption`** (`smtp_mx_session_limit`) :
+  chiffrement exigé et absent, ou authentification manquée — **et aussi, en
+  opportuniste**, un pair qui annonce `STARTTLS` puis le refuse ou rate la
+  poignée de main. Le décompte DIFFÈRE de celui de Postfix, qui ne compte pas
+  une poignée de main ratée : ici c'est elle qu'on compte, parce que c'est elle
+  qui coûte et que toute session aboutie arrête déjà la tournée.
 
 Au-delà, rien n'est tenté, et la remise est ajournée.
+
+**UN SERVEUR HORS POLITIQUE COMPTE UN CANDIDAT, ET C'EST UN CHOIX ASSUMÉ.** Il
+ne coûte pourtant aucune question DNS ni aucune connexion. Qui peut réécrire le
+DNS non signé — y glisser des `MX` hors de la politique MTA-STS — peut donc
+épuiser la borne et obtenir que la remise soit ajournée. Ce n'est pas un
+déclassement : rien ne part en clair ni vers un serveur non autorisé, et le même
+attaquant obtient le même report en faisant échouer la résolution (`SERVFAIL`).
+Postfix compte de même. Le code n'en fait pas d'exception.
 
 **LA PROTECTION SE COMPTE.** `RelayOutcome::Delivered` porte `authenticated`, et
 l'arrêt du serveur dit combien de remises ont été authentifiées. Chiffré sans

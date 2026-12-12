@@ -127,8 +127,12 @@ pub const SMTP_PORT: u16 = 25;
 /// ce dépôt (`SIGNATURES_MAX` de DKIM) : c'est une défense, pas une préférence.
 const CANDIDATS_MAX: usize = 5;
 
-/// Le nombre de sessions qui ont joint un pair SANS aboutir au chiffrement exigé
-/// (`NoEncryption`) avant que la tournée ne s'arrête.
+/// Le nombre de sessions qui ont joint un pair et se sont conclues par
+/// `NoEncryption` avant que la tournée ne s'arrête.
+///
+/// Ce n'est pas seulement le chiffrement EXIGÉ qui manque : **en opportuniste
+/// aussi**, un pair qui annonce `STARTTLS` puis le refuse ou rate la poignée de
+/// main rend `NoEncryption`, et cette session compte.
 ///
 /// L'équivalent de `smtp_mx_session_limit` de Postfix, et sa valeur par défaut.
 /// **Le décompte diffère** : Postfix ne compte pas une session dont la poignée

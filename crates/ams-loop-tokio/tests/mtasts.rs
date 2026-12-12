@@ -591,3 +591,135 @@ async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
     assert!(recu1.vide(), "`mx1` a reçu malgré un certificat refusé");
     assert!(!recu2.vide(), "`mx2` n'a rien reçu");
 }
+
+/// **CINQ SERVEURS ÉCARTÉS SANS ESSAI ÉPUISENT LA BORNE** : le sixième, sain,
+/// n'est jamais joint.
+///
+/// Les trois façons d'écarter un serveur sans le joindre comptent chacune un
+/// candidat, et toutes sont présentes : aucune adresse (`mx1`, `mx4`), panne de
+/// la question `TLSA` (`mx2`, `mx5`), hors de la politique MTA-STS (`mx3`).
+/// Si l'une d'elles cessait de compter, `mx6` deviendrait le cinquième candidat
+/// et recevrait. Témoin : sans `mx5`, il reçoit.
+#[tokio::test]
+async fn cinq_serveurs_ecartes_sans_essai_epuisent_la_borne() {
+    for (avec_mx5, joint) in [(true, false), (false, true)] {
+        let Some(crue) = autorite_pour("borne", &["mta-sts.eux.test", "mx6.eux.test"]) else {
+            eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer d'autorité.");
+            return;
+        };
+        let politique = "version: STSv1\nmode: enforce\nmx: mx1.eux.test\nmx: mx2.eux.test\n\
+                         mx: mx4.eux.test\nmx: mx5.eux.test\nmx: mx6.eux.test\n\
+                         max_age: 86400\n";
+        let https = hote(Arc::clone(&crue.serveur), deux_cents(politique)).await;
+        let Some((port, ouverts)) = ecouteurs(&[[127, 0, 0, 7]]).await else {
+            return;
+        };
+        let Some(ecouteur) = ouverts.into_iter().next() else {
+            return;
+        };
+        let (_, recu6) = servir(ecouteur, Some(Arc::clone(&crue.serveur)));
+
+        let mut table = std::vec![
+            (
+                String::from("eux.test"),
+                Enregistrement::Mx(10, "mx1.eux.test")
+            ),
+            (
+                String::from("eux.test"),
+                Enregistrement::Mx(20, "mx2.eux.test")
+            ),
+            (
+                String::from("eux.test"),
+                Enregistrement::Mx(30, "mx3.eux.test")
+            ),
+            (
+                String::from("eux.test"),
+                Enregistrement::Mx(40, "mx4.eux.test")
+            ),
+            (
+                String::from("eux.test"),
+                Enregistrement::Mx(60, "mx6.eux.test")
+            ),
+            // `mx1` et `mx4` n'ont aucune adresse.
+            (
+                String::from("_25._tcp.mx2.eux.test"),
+                Enregistrement::TlsaEnPanne
+            ),
+            (
+                String::from("mx2.eux.test"),
+                Enregistrement::A([127, 0, 0, 3])
+            ),
+            // Hors politique : son adresse n'est jamais demandée.
+            (
+                String::from("mx3.eux.test"),
+                Enregistrement::A([127, 0, 0, 4])
+            ),
+            (
+                String::from("mx6.eux.test"),
+                Enregistrement::A([127, 0, 0, 7])
+            ),
+            (
+                String::from("_mta-sts.eux.test"),
+                Enregistrement::Txt("v=STSv1; id=1"),
+            ),
+            (
+                String::from("mta-sts.eux.test"),
+                Enregistrement::A([127, 0, 0, 1])
+            ),
+        ];
+        if avec_mx5 {
+            table.push((
+                String::from("eux.test"),
+                Enregistrement::Mx(50, "mx5.eux.test"),
+            ));
+            table.push((
+                String::from("_25._tcp.mx5.eux.test"),
+                Enregistrement::TlsaEnPanne,
+            ));
+            table.push((
+                String::from("mx5.eux.test"),
+                Enregistrement::A([127, 0, 0, 6]),
+            ));
+        }
+        // Le `MX` est authentique : sans cela, aucune question `TLSA` n'est
+        // posée, et la panne ne pourrait pas écarter `mx2` ni `mx5`.
+        let dns = resolveur_courrier_signe(table, true).await;
+        let sts = monter(
+            &crue.ca_der,
+            dns,
+            https.port(),
+            crue.repertoire.join("cache"),
+        )
+        .await;
+        let remetteur = Relay::new(
+            Resolver::new(std::vec![dns], Duration::from_secs(2)).expect("résolveur"),
+            Arc::new(ams_tls::relay_config()),
+            String::from("mail.nous.test"),
+            false,
+            Duration::from_secs(5),
+        )
+        .with_mtasts(Arc::new(sts))
+        .with_port(port);
+
+        let destinataires = std::vec![String::from("marie@example.com")];
+        let message = Outgoing {
+            sender: "nous@nous.test",
+            recipients: &destinataires,
+            body: b"From: nous@nous.test\r\nTo: marie@example.com\r\n\
+                    Subject: essai borne\r\n\r\nBonjour.\r\n",
+            dsn: None,
+        };
+        let issue = remetteur.send("eux.test", &message).await;
+
+        if joint {
+            assert!(
+                matches!(issue, RelayOutcome::Delivered { .. }),
+                "témoin sans `mx5` : {issue:?}"
+            );
+            assert!(!recu6.vide(), "témoin sans `mx5` : `mx6` n'a rien reçu");
+        } else {
+            assert_eq!(issue, RelayOutcome::PolicyMismatch, "{issue:?}");
+            assert!(recu6.vide(), "`mx6` a été joint au-delà de la borne");
+        }
+    }
+}

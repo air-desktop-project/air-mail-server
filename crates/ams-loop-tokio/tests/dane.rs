@@ -1040,3 +1040,49 @@ async fn deux_sessions_sans_chiffrement_arretent_la_tournee() {
     );
     assert!(rien_recu(&recu3), "`mx3` a été joint au-delà de la borne");
 }
+
+/// **UN SEUL `MX` À SIX ADRESSES : LA SIXIÈME N'EST JAMAIS TENTÉE.**
+///
+/// La borne de cinq candidats vaut aussi À L'INTÉRIEUR d'un serveur : c'est la
+/// garde de la boucle des adresses qui la tient, et non celle des serveurs. Au
+/// rang 5, le serveur qui écoute est joint et reçoit (témoin) ; au rang 6,
+/// jamais.
+#[tokio::test]
+async fn un_mx_a_six_adresses_ne_tente_pas_la_sixieme() {
+    for (rang, joint) in [(5_u8, true), (6_u8, false)] {
+        let ecoute = [127, 0, 0, rang.saturating_add(1)];
+        let Some((port, ouverts)) = ecouteurs(&[ecoute]).await else {
+            return;
+        };
+        let Some(ecouteur) = ouverts.into_iter().next() else {
+            return;
+        };
+        let (_, recu) = servir(ecouteur, None);
+        let mut table = std::vec![(
+            std::string::String::from("eux.test"),
+            Enregistrement::Mx(10, "mx1.eux.test"),
+        )];
+        for octet in 2_u8..=7 {
+            table.push((
+                std::string::String::from("mx1.eux.test"),
+                Enregistrement::A([127, 0, 0, octet]),
+            ));
+        }
+        let dns = resolveur_courrier_signe(table, true).await;
+        let remetteur = remetteur(dns, port);
+
+        let destinataires = std::vec![std::string::String::from("marie@example.com")];
+        let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+        if joint {
+            assert!(
+                matches!(issue, RelayOutcome::Delivered { .. }),
+                "rang {rang} : {issue:?}"
+            );
+            assert!(!rien_recu(&recu), "rang {rang} : rien reçu");
+        } else {
+            assert_eq!(issue, RelayOutcome::Unreachable, "rang {rang}");
+            assert!(rien_recu(&recu), "rang {rang} : sixième adresse tentée");
+        }
+    }
+}
