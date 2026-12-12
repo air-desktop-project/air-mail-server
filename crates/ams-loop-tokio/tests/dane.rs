@@ -31,38 +31,14 @@
 
 mod commun;
 
-use ams_guard::Thresholds;
-use ams_loop_tokio::{
-    Delivery, DeliveryFailure, Outgoing, Relay, RelayOutcome, Resolver, Service, SharedGuard,
-    Timeouts, serve_connection,
+use ams_loop_tokio::{Outgoing, Relay, RelayOutcome, Resolver};
+use commun::{
+    Cahier, Enregistrement, Materiel, ecouteurs, materiel, resolveur_courrier_signe, servir,
 };
-use ams_proto_smtp::Limits;
-use ams_session::{Capabilities, Config};
-use commun::{Enregistrement, Materiel, NotreDomaine, PAIR, materiel, resolveur_courrier_signe};
 use core::time::Duration;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::net::TcpListener;
-
-/// Une remise qui garde ce qu'elle reçoit.
-#[derive(Clone, Default)]
-struct Cahier(Arc<Mutex<std::vec::Vec<u8>>>);
-
-impl Delivery for Cahier {
-    fn add_recipient(&mut self, _address: &[u8]) -> Result<(), DeliveryFailure> {
-        Ok(())
-    }
-    fn append(&mut self, chunk: &[u8]) -> Result<(), DeliveryFailure> {
-        self.0.lock().expect("verrou").extend_from_slice(chunk);
-        Ok(())
-    }
-    fn finish(&mut self) -> Result<(), DeliveryFailure> {
-        Ok(())
-    }
-    fn abort(&mut self) {
-        self.0.lock().expect("verrou").clear();
-    }
-}
 
 const CORPS: &[u8] = b"From: nous@nous.test\r\n\
                        To: marie@example.com\r\n\
@@ -145,40 +121,6 @@ async fn serveur_avec(
 ) -> (std::net::SocketAddr, Cahier) {
     let ecouteur = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
     servir(ecouteur, chiffrement)
-}
-
-/// Sert sur un écouteur déjà ouvert, et rend ce qu'il a reçu.
-fn servir(
-    ecouteur: TcpListener,
-    chiffrement: Option<Arc<rustls::ServerConfig>>,
-) -> (std::net::SocketAddr, Cahier) {
-    let adresse = ecouteur.local_addr().expect("adresse");
-    let cahier = Cahier::default();
-    let sien = cahier.clone();
-    tokio::spawn(async move {
-        while let Ok((mut flux, _)) = ecouteur.accept().await {
-            let garde = SharedGuard::new(4, Thresholds::DEFAULT);
-            let mut remise = sien.clone();
-            let service = Service {
-                config: Config::new(b"mx.eux.test", 100, 10_485_760, Limits::DEFAULT)
-                    .expect("configurable")
-                    .with_capabilities(Capabilities {
-                        starttls: chiffrement.is_some(),
-                        auth: false,
-                        dsn: false,
-                    }),
-                guard: &garde,
-                timeouts: Timeouts::default(),
-                tls: chiffrement.as_ref().map(Arc::clone),
-                spf: None,
-                dkim: None,
-                dmarc: None,
-                reports: None,
-            };
-            let _ = serve_connection(&mut flux, &service, NotreDomaine, &mut remise, PAIR).await;
-        }
-    });
-    (adresse, cahier)
 }
 
 /// La zone d'épreuve : un `MX`, son adresse, et le `TLSA` demandé.
@@ -625,28 +567,6 @@ async fn un_jeu_inutilisable_non_authentifie_reste_opportuniste() {
 // `127.0.0.1` et `127.0.0.2`. Le remetteur n'a qu'un port (`with_port`), et ce
 // sont les adresses que le DNS d'épreuve rend qui les distinguent.
 
-/// Ouvre deux écouteurs au même port, sur `127.0.0.1` puis `127.0.0.2`.
-///
-/// Rend `None` là où `127.0.0.2` ne s'ouvre pas — la boucle locale de macOS
-/// n'a que `127.0.0.1` par défaut — et l'épreuve se saute en le disant.
-async fn deux_ecouteurs() -> Option<(TcpListener, TcpListener)> {
-    for _ in 0..8 {
-        let premier = TcpListener::bind("127.0.0.1:0").await.ok()?;
-        let port = premier.local_addr().ok()?.port();
-        match TcpListener::bind(("127.0.0.2", port)).await {
-            Ok(second) => return Some((premier, second)),
-            // Le port est pris sur `127.0.0.2` : on en essaie un autre.
-            Err(erreur) if erreur.kind() == std::io::ErrorKind::AddrInUse => {}
-            Err(erreur) => {
-                eprintln!("SAUTÉ : `127.0.0.2` ne s'ouvre pas ({erreur}).");
-                return None;
-            }
-        }
-    }
-    eprintln!("SAUTÉ : aucun port libre sur `127.0.0.1` et `127.0.0.2` à la fois.");
-    None
-}
-
 /// Un domaine à deux `MX` : `mx1` (préférence 10, `127.0.0.2`) puis `mx2`
 /// (préférence 20, `127.0.0.1`), chacun avec son `TLSA` s'il en a un.
 fn zone_deux_mx(
@@ -690,14 +610,15 @@ async fn deux_serveurs(
     chiffrement1: Option<Arc<rustls::ServerConfig>>,
     chiffrement2: Option<Arc<rustls::ServerConfig>>,
 ) -> Option<(u16, Cahier, Cahier)> {
-    let (sur_un, sur_deux) = deux_ecouteurs().await?;
-    let (adresse, recu2) = servir(sur_un, chiffrement2);
-    let (_, recu1) = servir(sur_deux, chiffrement1);
-    Some((adresse.port(), recu1, recu2))
+    let (port, ouverts) = ecouteurs(&[[127, 0, 0, 1], [127, 0, 0, 2]]).await?;
+    let mut ouverts = ouverts.into_iter();
+    let (_, recu2) = servir(ouverts.next()?, chiffrement2);
+    let (_, recu1) = servir(ouverts.next()?, chiffrement1);
+    Some((port, recu1, recu2))
 }
 
 fn rien_recu(cahier: &Cahier) -> bool {
-    cahier.0.lock().expect("verrou").is_empty()
+    cahier.vide()
 }
 
 /// **`mx1` REFUSE LE CHIFFREMENT, `mx2` REÇOIT** (§2.2 de RFC 7672 : « falling
@@ -907,9 +828,14 @@ async fn un_jeu_mixte_n_authentifie_pas_par_l_inutilisable() {
     assert!(rien_recu(&recu2), "`mx2` a reçu");
 }
 
-/// **UN MX OPPORTUNISTE SANS `STARTTLS` REÇOIT TOUJOURS EN CLAIR**, et la
-/// tournée s'arrête là : passer au suivant n'est dû qu'à un serveur qui DEVAIT
-/// chiffrer. Témoin de non-régression du chemin opportuniste.
+/// **UN MX OPPORTUNISTE QUI N'ANNONCE PAS `STARTTLS` REÇOIT EN CLAIR**, et la
+/// tournée s'arrête là : la remise a abouti. Témoin de non-régression du chemin
+/// opportuniste.
+///
+/// Ce n'est PAS dire que seul un serveur qui devait chiffrer fait passer au
+/// suivant : en opportuniste aussi, un pair qui ANNONCE `STARTTLS` puis le
+/// refuse ou rate la poignée de main rend `NoEncryption`, et l'on passe au
+/// suivant — voir `une_poignee_ratee_en_opportuniste_cede_au_suivant`.
 #[tokio::test]
 async fn un_mx_opportuniste_sans_starttls_recoit_et_arrete_la_tournee() {
     let Some((port, recu1, recu2)) = deux_serveurs(None, None).await else {
@@ -936,4 +862,181 @@ async fn un_mx_opportuniste_sans_starttls_recoit_et_arrete_la_tournee() {
         rien_recu(&recu2),
         "`mx2` a été joint alors que `mx1` avait reçu"
     );
+}
+
+/// Un faux `MX` qui annonce `STARTTLS`, l'accepte, puis n'envoie que des
+/// octets qui ne sont pas du TLS : la poignée de main échoue.
+fn serveur_qui_rate_la_poignee(ecouteur: TcpListener) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    tokio::spawn(async move {
+        while let Ok((flux, _)) = ecouteur.accept().await {
+            tokio::spawn(async move {
+                let (lecture, mut ecriture) = flux.into_split();
+                let mut lignes = BufReader::new(lecture).lines();
+                if ecriture
+                    .write_all(b"220 mx1.eux.test ESMTP\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Ok(Some(ligne)) = lignes.next_line().await {
+                    let commande = ligne.to_ascii_uppercase();
+                    let reponse: &[u8] = if commande.starts_with("EHLO") {
+                        b"250-mx1.eux.test\r\n250 STARTTLS\r\n"
+                    } else if commande.starts_with("STARTTLS") {
+                        b"220 2.0.0 allez-y\r\n"
+                    } else {
+                        b"502 5.5.1 non\r\n"
+                    };
+                    if ecriture.write_all(reponse).await.is_err() {
+                        return;
+                    }
+                    if commande.starts_with("STARTTLS") {
+                        // Pas un `ServerHello` : la poignée de main échoue.
+                        let _ = ecriture.write_all(b"ceci n'est pas du TLS\r\n").await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// **EN OPPORTUNISTE AUSSI, UNE POIGNÉE DE MAIN RATÉE FAIT PASSER AU SUIVANT.**
+///
+/// Aucun `TLSA`, aucune politique : `mx1` annonce `STARTTLS`, puis la poignée de
+/// main échoue. On ne se rabat pas sur le clair avec lui (`NoEncryption`), et
+/// `mx2` reçoit le message, chiffré.
+#[tokio::test]
+async fn une_poignee_ratee_en_opportuniste_cede_au_suivant() {
+    let Some(atelier) = materiel("opportuniste-poignee") else {
+        return;
+    };
+    let Some((port, ouverts)) = ecouteurs(&[[127, 0, 0, 1], [127, 0, 0, 2]]).await else {
+        return;
+    };
+    let mut ouverts = ouverts.into_iter();
+    let (Some(sur_un), Some(sur_deux)) = (ouverts.next(), ouverts.next()) else {
+        return;
+    };
+    let (_, recu2) = servir(sur_un, Some(Arc::clone(&atelier.tls)));
+    serveur_qui_rate_la_poignee(sur_deux);
+    let dns = resolveur_courrier_signe(zone_deux_mx(None, None), true).await;
+    let remetteur = remetteur(dns, port);
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                encrypted: true,
+                authenticated: false,
+                ..
+            }
+        ),
+        "attendu : remis à `mx2`, chiffré — {issue:?}"
+    );
+    assert!(!rien_recu(&recu2), "`mx2` n'a rien reçu");
+}
+
+/// Un domaine à `n` `MX`, `mxK` (préférence `10 K`) à l'adresse `127.0.0.(K+1)`.
+fn zone_n_mx(n: u8) -> std::vec::Vec<(std::string::String, Enregistrement)> {
+    let mut table = std::vec::Vec::new();
+    for rang in 1..=n {
+        // Les noms doivent vivre `'static` : il y en a peu, on les laisse fuir.
+        let nom: &'static str =
+            std::boxed::Box::leak(std::format!("mx{rang}.eux.test").into_boxed_str());
+        table.push((
+            std::string::String::from("eux.test"),
+            Enregistrement::Mx(u16::from(rang).saturating_mul(10), nom),
+        ));
+        table.push((
+            std::string::String::from(nom),
+            Enregistrement::A([127, 0, 0, rang.saturating_add(1)]),
+        ));
+    }
+    table
+}
+
+/// **AU-DELÀ DE CINQ CANDIDATS, RIEN N'EST TENTÉ, ET LA REMISE EST AJOURNÉE.**
+///
+/// Sept `MX` ; seul un serveur écoute, au rang donné. Les autres refusent la
+/// connexion (`Unreachable`). Au rang 5, il est joint et reçoit ; au rang 6, il
+/// ne l'est jamais : la borne (`smtp_mx_address_limit` de Postfix, 5) est
+/// atteinte avant lui.
+#[tokio::test]
+async fn au_dela_de_cinq_candidats_rien_n_est_tente() {
+    for (rang, joint) in [(5_u8, true), (6_u8, false)] {
+        let adresse = [127, 0, 0, rang.saturating_add(1)];
+        let Some((port, ouverts)) = ecouteurs(&[adresse]).await else {
+            return;
+        };
+        let Some(ecouteur) = ouverts.into_iter().next() else {
+            return;
+        };
+        let (_, recu) = servir(ecouteur, None);
+        let dns = resolveur_courrier_signe(zone_n_mx(7), true).await;
+        let remetteur = remetteur(dns, port);
+
+        let destinataires = std::vec![std::string::String::from("marie@example.com")];
+        let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+        if joint {
+            assert!(
+                matches!(issue, RelayOutcome::Delivered { .. }),
+                "rang {rang} : {issue:?}"
+            );
+            assert!(!rien_recu(&recu), "rang {rang} : rien reçu");
+        } else {
+            assert_eq!(issue, RelayOutcome::Unreachable, "rang {rang}");
+            assert!(rien_recu(&recu), "rang {rang} : joint au-delà de la borne");
+        }
+    }
+}
+
+/// **DEUX SESSIONS SANS CHIFFREMENT ARRÊTENT LA TOURNÉE.**
+///
+/// Trois `MX` : `mx1` et `mx2` exigent le chiffrement (jeu `TLSA` authentifié
+/// inutilisable) et n'annoncent pas `STARTTLS` ; `mx3` est sain. La borne
+/// (`smtp_mx_session_limit` de Postfix, 2) est atteinte après `mx2` : `mx3`
+/// n'est pas joint, et la remise est ajournée sur `NoEncryption`.
+#[tokio::test]
+async fn deux_sessions_sans_chiffrement_arretent_la_tournee() {
+    let Some(atelier) = materiel("dane-sessions") else {
+        return;
+    };
+    let Some((port, ouverts)) = ecouteurs(&[[127, 0, 0, 2], [127, 0, 0, 3], [127, 0, 0, 4]]).await
+    else {
+        return;
+    };
+    let mut ouverts = ouverts.into_iter();
+    let (Some(un), Some(deux), Some(trois)) = (ouverts.next(), ouverts.next(), ouverts.next())
+    else {
+        return;
+    };
+    let (_, recu1) = servir(un, None);
+    let (_, recu2) = servir(deux, None);
+    let (_, recu3) = servir(trois, Some(Arc::clone(&atelier.tls)));
+    let mut table = zone_n_mx(3);
+    for hote in ["_25._tcp.mx1.eux.test", "_25._tcp.mx2.eux.test"] {
+        table.push((
+            std::string::String::from(hote),
+            Enregistrement::Tlsa(tlsa_pkix()),
+        ));
+    }
+    let dns = resolveur_courrier_signe(table, true).await;
+    let remetteur = remetteur(dns, port);
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert_eq!(issue, RelayOutcome::NoEncryption, "{issue:?}");
+    assert!(
+        rien_recu(&recu1) && rien_recu(&recu2),
+        "un serveur a reçu en clair"
+    );
+    assert!(rien_recu(&recu3), "`mx3` a été joint au-delà de la borne");
 }

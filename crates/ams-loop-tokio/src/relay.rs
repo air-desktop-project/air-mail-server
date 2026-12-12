@@ -111,6 +111,37 @@ pub struct Relayhost {
 /// exige une authentification qu'on n'a pas.
 pub const SMTP_PORT: u16 = 25;
 
+/// Le nombre de CANDIDATS d'une tournée, tous `MX` confondus.
+///
+/// L'équivalent de `smtp_mx_address_limit` de Postfix, et sa valeur par défaut.
+/// Un candidat est une adresse essayée, **ou** un serveur écarté sans qu'aucune
+/// adresse ait été essayée — panne `TLSA`, hors politique MTA-STS, aucune
+/// adresse. Postfix ne compte que les adresses ; compter aussi les serveurs
+/// écartés borne de même les questions DNS (`TLSA`, `A`, `AAAA`) qu'un `MX` de
+/// cent noms ferait poser.
+///
+/// Au-delà, rien n'est tenté — ni question, ni connexion — et la remise est
+/// ajournée sur l'issue la plus parlante rencontrée.
+///
+/// **Dans le code, et non dans la configuration**, comme les autres bornes de
+/// ce dépôt (`SIGNATURES_MAX` de DKIM) : c'est une défense, pas une préférence.
+const CANDIDATS_MAX: usize = 5;
+
+/// Le nombre de sessions qui ont joint un pair SANS aboutir au chiffrement exigé
+/// (`NoEncryption`) avant que la tournée ne s'arrête.
+///
+/// L'équivalent de `smtp_mx_session_limit` de Postfix, et sa valeur par défaut.
+/// **Le décompte diffère** : Postfix ne compte pas une session dont la poignée
+/// de main TLS échoue ; ici, c'est précisément elle qu'on compte. Une session
+/// qui aboutit — remise, refus SMTP — arrête de toute façon la tournée, si bien
+/// que le décompte de Postfix ne bornerait rien. Ce qui coûte est la poignée de
+/// main ratée, et c'est elle qui se borne.
+///
+/// Conséquence assumée : un premier `MX` à deux adresses qui refusent toutes
+/// deux le chiffrement épuise la borne, et la remise est ajournée sans essayer
+/// le suivant.
+const SESSIONS_MAX: usize = 2;
+
 /// Ce qu'une remise a donné.
 /// Ce qu'un pair a dit en refusant.
 ///
@@ -389,7 +420,8 @@ impl Relay {
     /// n'est pas une invitation à demander au suivant s'il est plus complaisant.
     /// Seul ce qui n'a pas abouti — machine injoignable, panne `TLSA`, serveur
     /// hors politique MTA-STS, chiffrement ou authentification refusés — fait
-    /// passer au suivant (voir `passe_au_suivant`).
+    /// passer au suivant (voir `passe_au_suivant`), dans la limite de
+    /// `CANDIDATS_MAX` candidats et de `SESSIONS_MAX` sessions par tournée.
     pub async fn send(&self, domaine: &str, message: &Outgoing<'_>) -> RelayOutcome {
         // **UN RELAIS DE SORTIE COURT-CIRCUITE TOUT CE QUI SUIT.**
         //
@@ -434,7 +466,13 @@ impl Relay {
         // dernière — un dernier serveur injoignable ne doit pas effacer le
         // refus de chiffrer d'un premier.
         let mut issue = RelayOutcome::Unreachable;
+        // **DEUX BORNES PAR TOURNÉE** : `CANDIDATS_MAX` et `SESSIONS_MAX`.
+        let mut candidats: usize = 0;
+        let mut sessions: usize = 0;
         for hote in &serveurs {
+            if candidats >= CANDIDATS_MAX {
+                break;
+            }
             // **LE `TLSA` SE CHERCHE PAR SERVEUR, PAS PAR DOMAINE** (§3.1 de
             // RFC 7672) : c'est le nom du `MX` qui publie, et deux serveurs d'un
             // même domaine peuvent porter deux certificats. **CHAQUE SERVEUR
@@ -448,6 +486,7 @@ impl Relay {
                 // injoignable : on passe au suivant, et sans suivant la remise
                 // est ajournée.
                 Dane::Panne => {
+                    candidats = candidats.saturating_add(1);
                     self.consigner_panne_tlsa(domaine, hote);
                     issue = plus_parlante(issue, RelayOutcome::Unreachable);
                     continue;
@@ -469,6 +508,7 @@ impl Relay {
                 // liste dont celui-ci a été retiré. On le consigne ICI, pour LUI
                 // seul : un autre serveur écarté pour une autre raison ne
                 // portera pas ce résultat.
+                candidats = candidats.saturating_add(1);
                 self.consigner(
                     domaine,
                     hote,
@@ -486,7 +526,16 @@ impl Relay {
                 (_, true) => Exigence::Chiffrement,
                 (_, false) => Exigence::Aucune,
             };
-            for adresse in self.resolveur.addresses(hote.as_bytes()).await {
+            let adresses = self.resolveur.addresses(hote.as_bytes()).await;
+            if adresses.is_empty() {
+                candidats = candidats.saturating_add(1);
+                continue;
+            }
+            for adresse in adresses {
+                if candidats >= CANDIDATS_MAX {
+                    return issue;
+                }
+                candidats = candidats.saturating_add(1);
                 let essai = self
                     .send_to_avec(
                         hote,
@@ -503,7 +552,13 @@ impl Relay {
                 if !passe_au_suivant(&essai) {
                     return essai;
                 }
+                if essai == RelayOutcome::NoEncryption {
+                    sessions = sessions.saturating_add(1);
+                }
                 issue = plus_parlante(issue, essai);
+                if sessions >= SESSIONS_MAX {
+                    return issue;
+                }
             }
         }
         issue
@@ -1036,9 +1091,12 @@ fn cause_de(issue: &RelayOutcome, dane: bool) -> Option<ams_tlsrpt::ResultType> 
 /// - §5.1 de RFC 8461 (MTA-STS) : « If a candidate fails validation, continue
 ///   to the next candidate (if there is one). »
 ///
-/// `NoEncryption` couvre le pair qui n'annonce pas `STARTTLS`, la poignée de
-/// main refusée, et l'échec d'authentification DANE ou MTA-STS : les trois
-/// rendent la même issue. **Le serveur suivant n'hérite de rien** : il est
+/// `NoEncryption` couvre le pair qui n'annonce pas `STARTTLS` alors qu'on
+/// l'exige, la commande `STARTTLS` refusée, la poignée de main ratée, et
+/// l'échec d'authentification DANE ou MTA-STS. **Y compris en opportuniste** :
+/// un pair qui annonce `STARTTLS` puis le refuse ou rate la poignée de main
+/// rend aussi `NoEncryption` — on ne se rabat jamais sur le clair avec lui —,
+/// et l'on passe donc au suivant. **Le serveur suivant n'hérite de rien** : il est
 /// joint sous SA propre décision DANE ou MTA-STS, et `require_tls` ne se
 /// relâche jamais d'un serveur à l'autre.
 ///
