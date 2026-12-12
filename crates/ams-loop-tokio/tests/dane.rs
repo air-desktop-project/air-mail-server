@@ -144,6 +144,14 @@ async fn serveur_avec(
     chiffrement: Option<Arc<rustls::ServerConfig>>,
 ) -> (std::net::SocketAddr, Cahier) {
     let ecouteur = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
+    servir(ecouteur, chiffrement)
+}
+
+/// Sert sur un écouteur déjà ouvert, et rend ce qu'il a reçu.
+fn servir(
+    ecouteur: TcpListener,
+    chiffrement: Option<Arc<rustls::ServerConfig>>,
+) -> (std::net::SocketAddr, Cahier) {
     let adresse = ecouteur.local_addr().expect("adresse");
     let cahier = Cahier::default();
     let sien = cahier.clone();
@@ -609,4 +617,323 @@ async fn un_jeu_inutilisable_non_authentifie_reste_opportuniste() {
 
     assert!(matches!(issue, RelayOutcome::Delivered { .. }), "{issue:?}");
     assert!(!recu.0.lock().expect("verrou").is_empty());
+}
+
+// ── PLUSIEURS `MX` ─────────────────────────────────────────────────────────
+//
+// Deux serveurs sur le MÊME port, à deux adresses de la boucle locale :
+// `127.0.0.1` et `127.0.0.2`. Le remetteur n'a qu'un port (`with_port`), et ce
+// sont les adresses que le DNS d'épreuve rend qui les distinguent.
+
+/// Ouvre deux écouteurs au même port, sur `127.0.0.1` puis `127.0.0.2`.
+///
+/// Rend `None` là où `127.0.0.2` ne s'ouvre pas — la boucle locale de macOS
+/// n'a que `127.0.0.1` par défaut — et l'épreuve se saute en le disant.
+async fn deux_ecouteurs() -> Option<(TcpListener, TcpListener)> {
+    for _ in 0..8 {
+        let premier = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let port = premier.local_addr().ok()?.port();
+        match TcpListener::bind(("127.0.0.2", port)).await {
+            Ok(second) => return Some((premier, second)),
+            // Le port est pris sur `127.0.0.2` : on en essaie un autre.
+            Err(erreur) if erreur.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(erreur) => {
+                eprintln!("SAUTÉ : `127.0.0.2` ne s'ouvre pas ({erreur}).");
+                return None;
+            }
+        }
+    }
+    eprintln!("SAUTÉ : aucun port libre sur `127.0.0.1` et `127.0.0.2` à la fois.");
+    None
+}
+
+/// Un domaine à deux `MX` : `mx1` (préférence 10, `127.0.0.2`) puis `mx2`
+/// (préférence 20, `127.0.0.1`), chacun avec son `TLSA` s'il en a un.
+fn zone_deux_mx(
+    tlsa1: Option<Enregistrement>,
+    tlsa2: Option<Enregistrement>,
+) -> std::vec::Vec<(std::string::String, Enregistrement)> {
+    let mut table = std::vec![
+        (
+            std::string::String::from("eux.test"),
+            Enregistrement::Mx(10, "mx1.eux.test"),
+        ),
+        (
+            std::string::String::from("eux.test"),
+            Enregistrement::Mx(20, "mx2.eux.test"),
+        ),
+        (
+            std::string::String::from("mx1.eux.test"),
+            Enregistrement::A([127, 0, 0, 2]),
+        ),
+        (
+            std::string::String::from("mx2.eux.test"),
+            Enregistrement::A([127, 0, 0, 1]),
+        ),
+        (
+            std::string::String::from("_smtp._tls.eux.test"),
+            Enregistrement::Txt("v=TLSRPTv1; rua=mailto:tls@eux.test"),
+        ),
+    ];
+    if let Some(tlsa) = tlsa1 {
+        table.push((std::string::String::from("_25._tcp.mx1.eux.test"), tlsa));
+    }
+    if let Some(tlsa) = tlsa2 {
+        table.push((std::string::String::from("_25._tcp.mx2.eux.test"), tlsa));
+    }
+    table
+}
+
+/// Le montage à deux `MX` : `mx1` sert `chiffrement1`, `mx2` sert
+/// `chiffrement2`. Rend le port commun et ce que chacun a reçu.
+async fn deux_serveurs(
+    chiffrement1: Option<Arc<rustls::ServerConfig>>,
+    chiffrement2: Option<Arc<rustls::ServerConfig>>,
+) -> Option<(u16, Cahier, Cahier)> {
+    let (sur_un, sur_deux) = deux_ecouteurs().await?;
+    let (adresse, recu2) = servir(sur_un, chiffrement2);
+    let (_, recu1) = servir(sur_deux, chiffrement1);
+    Some((adresse.port(), recu1, recu2))
+}
+
+fn rien_recu(cahier: &Cahier) -> bool {
+    cahier.0.lock().expect("verrou").is_empty()
+}
+
+/// **`mx1` REFUSE LE CHIFFREMENT, `mx2` REÇOIT** (§2.2 de RFC 7672 : « falling
+/// back to the next SMTP server or delayed delivery »).
+///
+/// `mx1` publie un jeu authentifié mais inutilisable — le chiffrement y est
+/// donc obligatoire — et n'annonce pas `STARTTLS`. Il ne reçoit rien. `mx2`,
+/// sous SON `TLSA`, reçoit le message, authentifié.
+///
+/// **C'est l'épreuve qui échouait avant** : la tournée s'arrêtait sur le refus
+/// de `mx1`, et le message était ajourné alors qu'un serveur sain l'attendait.
+#[tokio::test]
+async fn un_mx_qui_refuse_le_chiffrement_cede_au_suivant() {
+    let Some(atelier) = materiel("dane-mx-suivant") else {
+        return;
+    };
+    let Some(tlsa) = tlsa_du_certificat(&atelier) else {
+        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
+        return;
+    };
+    let Some((port, recu1, recu2)) = deux_serveurs(None, Some(Arc::clone(&atelier.tls))).await
+    else {
+        return;
+    };
+    let dns = resolveur_courrier_signe(
+        zone_deux_mx(
+            Some(Enregistrement::Tlsa(tlsa_pkix())),
+            Some(Enregistrement::Tlsa(tlsa)),
+        ),
+        true,
+    )
+    .await;
+    let remetteur = remetteur(dns, port);
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                encrypted: true,
+                authenticated: true,
+                ..
+            }
+        ),
+        "attendu : remis à `mx2`, authentifié — {issue:?}"
+    );
+    assert!(rien_recu(&recu1), "`mx1` a reçu en clair");
+    assert!(!rien_recu(&recu2), "`mx2` n'a rien reçu");
+}
+
+/// **UNE PANNE `TLSA` SUR `mx1`, PUIS `mx2` SOUS SON PROPRE DANE.**
+///
+/// `mx1` est écarté sans être joint (§2.1.2) ; `mx2` est authentifié par son
+/// `TLSA`. Le rapport dit `dnssec-invalid` pour la panne, sous le genre `tlsa`
+/// — et ne prête à aucun serveur le résultat d'un autre.
+#[tokio::test]
+async fn une_panne_tlsa_sur_mx1_cede_a_mx2_sous_son_dane() {
+    let Some(atelier) = materiel("dane-panne-mx1") else {
+        return;
+    };
+    let Some(tlsa) = tlsa_du_certificat(&atelier) else {
+        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
+        return;
+    };
+    // `mx1` sait chiffrer : s'il recevait, ce serait la panne ignorée.
+    let Some((port, recu1, recu2)) = deux_serveurs(
+        Some(Arc::clone(&atelier.tls)),
+        Some(Arc::clone(&atelier.tls)),
+    )
+    .await
+    else {
+        return;
+    };
+    let dns = resolveur_courrier_signe(
+        zone_deux_mx(
+            Some(Enregistrement::TlsaEnPanne),
+            Some(Enregistrement::Tlsa(tlsa)),
+        ),
+        true,
+    )
+    .await;
+    let (rapports, dossier) = journal("panne-mx1", dns);
+    let remetteur = remetteur(dns, port).with_tls_reports(Arc::clone(&rapports));
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                authenticated: true,
+                ..
+            }
+        ),
+        "{issue:?}"
+    );
+    assert!(rien_recu(&recu1), "`mx1` a reçu malgré sa panne `TLSA`");
+    assert!(!rien_recu(&recu2), "`mx2` n'a rien reçu");
+
+    let rapporte = genre_rapporte(&rapports, &dossier).await;
+    assert!(
+        rapporte.contains("dnssec-invalid"),
+        "la panne de `mx1` n'est pas rapportée : {rapporte:.600}"
+    );
+    assert!(rapporte.contains("mx1.eux.test"), "{rapporte:.600}");
+    assert!(
+        !rapporte.contains("sts-policy-invalid"),
+        "un serveur porte un résultat qui n'est pas le sien : {rapporte:.600}"
+    );
+    let _ = std::fs::remove_dir_all(&dossier);
+}
+
+/// **TOUS EN ÉCHEC : AJOURNEMENT, ET L'ISSUE LA PLUS PARLANTE.**
+///
+/// `mx1` est en panne `TLSA` (injoignable), `mx2` n'a pas de certificat qui
+/// satisfasse son `TLSA` (chiffrement refusé). Personne ne reçoit, et l'issue
+/// est `NoEncryption` — que le dernier serveur soit le refus ou la panne : un
+/// injoignable n'efface pas un refus de chiffrer.
+#[tokio::test]
+async fn tous_en_echec_ajourne_sur_l_issue_la_plus_parlante() {
+    let Some(atelier) = materiel("dane-tous-echec") else {
+        return;
+    };
+    for (nom, tlsa1, tlsa2) in [
+        (
+            "panne-puis-refus",
+            Enregistrement::TlsaEnPanne,
+            Enregistrement::Tlsa(tlsa_qui_ne_correspond_a_rien()),
+        ),
+        (
+            "refus-puis-panne",
+            Enregistrement::Tlsa(tlsa_qui_ne_correspond_a_rien()),
+            Enregistrement::TlsaEnPanne,
+        ),
+    ] {
+        let Some((port, recu1, recu2)) = deux_serveurs(
+            Some(Arc::clone(&atelier.tls)),
+            Some(Arc::clone(&atelier.tls)),
+        )
+        .await
+        else {
+            return;
+        };
+        let dns = resolveur_courrier_signe(zone_deux_mx(Some(tlsa1), Some(tlsa2)), true).await;
+        let remetteur = remetteur(dns, port);
+
+        let destinataires = std::vec![std::string::String::from("marie@example.com")];
+        let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+        assert_eq!(issue, RelayOutcome::NoEncryption, "{nom}");
+        assert!(rien_recu(&recu1), "{nom} : `mx1` a reçu");
+        assert!(rien_recu(&recu2), "{nom} : `mx2` a reçu");
+    }
+}
+
+/// **UN JEU MIXTE N'AUTHENTIFIE QUE PAR SES UTILISABLES.**
+///
+/// Le jeu porte un `3 1 1` qui ne désigne rien, et un `1 1 1` (`PKIX-EE`,
+/// inutilisable pour SMTP) dont l'empreinte est EXACTEMENT celle du pair. Le
+/// jeu exige donc l'authentification, et le pair ne la satisfait pas :
+/// l'enregistrement inutilisable ne lui sert de rien. Deux `MX` tels : personne
+/// ne reçoit.
+#[tokio::test]
+async fn un_jeu_mixte_n_authentifie_pas_par_l_inutilisable() {
+    let Some(atelier) = materiel("dane-mixte") else {
+        return;
+    };
+    let Some(juste) = tlsa_du_certificat(&atelier) else {
+        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
+        return;
+    };
+    // Le même condensat, sous l'usage `PKIX-EE(1)`.
+    let mut pkix_du_pair = juste;
+    if let Some(usage) = pkix_du_pair.first_mut() {
+        *usage = 1;
+    }
+    let Some((port, recu1, recu2)) = deux_serveurs(
+        Some(Arc::clone(&atelier.tls)),
+        Some(Arc::clone(&atelier.tls)),
+    )
+    .await
+    else {
+        return;
+    };
+    let mut table = zone_deux_mx(None, None);
+    for hote in ["_25._tcp.mx1.eux.test", "_25._tcp.mx2.eux.test"] {
+        table.push((
+            std::string::String::from(hote),
+            Enregistrement::Tlsa(pkix_du_pair.clone()),
+        ));
+        table.push((
+            std::string::String::from(hote),
+            Enregistrement::Tlsa(tlsa_qui_ne_correspond_a_rien()),
+        ));
+    }
+    let dns = resolveur_courrier_signe(table, true).await;
+    let remetteur = remetteur(dns, port);
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert_eq!(issue, RelayOutcome::NoEncryption, "{issue:?}");
+    assert!(rien_recu(&recu1), "`mx1` a reçu");
+    assert!(rien_recu(&recu2), "`mx2` a reçu");
+}
+
+/// **UN MX OPPORTUNISTE SANS `STARTTLS` REÇOIT TOUJOURS EN CLAIR**, et la
+/// tournée s'arrête là : passer au suivant n'est dû qu'à un serveur qui DEVAIT
+/// chiffrer. Témoin de non-régression du chemin opportuniste.
+#[tokio::test]
+async fn un_mx_opportuniste_sans_starttls_recoit_et_arrete_la_tournee() {
+    let Some((port, recu1, recu2)) = deux_serveurs(None, None).await else {
+        return;
+    };
+    let dns = resolveur_courrier_signe(zone_deux_mx(None, None), true).await;
+    let remetteur = remetteur(dns, port);
+
+    let destinataires = std::vec![std::string::String::from("marie@example.com")];
+    let issue = remetteur.send("eux.test", &message(&destinataires)).await;
+
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                encrypted: false,
+                ..
+            }
+        ),
+        "{issue:?}"
+    );
+    assert!(!rien_recu(&recu1), "`mx1` n'a rien reçu");
+    assert!(
+        rien_recu(&recu2),
+        "`mx2` a été joint alors que `mx1` avait reçu"
+    );
 }
