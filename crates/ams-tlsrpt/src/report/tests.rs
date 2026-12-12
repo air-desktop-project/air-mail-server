@@ -92,6 +92,7 @@ fn chaque_type_porte_le_mot_de_la_rfc() {
         ),
         (ResultType::CertificateExpired, "certificate-expired"),
         (ResultType::CertificateNotTrusted, "certificate-not-trusted"),
+        (ResultType::DnssecInvalid, "dnssec-invalid"),
     ] {
         assert_eq!(resultat.name(), mot);
     }

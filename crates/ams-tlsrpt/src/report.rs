@@ -68,6 +68,10 @@ pub enum ResultType {
     CertificateExpired,
     /// Le certificat ne remonte à aucune autorité connue.
     CertificateNotTrusted,
+    /// La question `TLSA` n'a rendu aucun enregistrement valide : `SERVFAIL`,
+    /// délai, réponse illisible (§4.3.2.1, « no valid records were returned
+    /// from the recursive resolver »).
+    DnssecInvalid,
 }
 
 impl ResultType {
@@ -83,6 +87,7 @@ impl ResultType {
             Self::CertificateHostMismatch => "certificate-host-mismatch",
             Self::CertificateExpired => "certificate-expired",
             Self::CertificateNotTrusted => "certificate-not-trusted",
+            Self::DnssecInvalid => "dnssec-invalid",
         }
     }
 }
