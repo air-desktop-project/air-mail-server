@@ -491,9 +491,9 @@ impl Relay {
                 // le choix de nous faire parler en clair. Il est traité comme
                 // injoignable : on passe au suivant, et sans suivant la remise
                 // est ajournée.
-                Dane::Panne(raison) => {
+                Dane::Panne(echec) => {
                     candidats = candidats.saturating_add(1);
-                    self.consigner_panne_tlsa(domaine, hote, raison);
+                    self.consigner_panne_tlsa(domaine, hote, echec);
                     issue = plus_parlante(issue, RelayOutcome::Unreachable);
                     continue;
                 }
@@ -581,17 +581,9 @@ impl Relay {
     /// - **`tlsa-invalid`** (« a validation error in the TLSA record ») : le
     ///   jeu a été lu, et `air-dane` le refuse tel quel — au-delà de sa borne,
     ///   ou une réponse « secure » vide.
-    fn consigner_panne_tlsa(&self, domaine: &str, hote: &str, raison: Unreachable) {
+    fn consigner_panne_tlsa(&self, domaine: &str, hote: &str, echec: ams_tlsrpt::ResultType) {
         let Some(rapports) = self.rapports.as_ref() else {
             return;
-        };
-        let echec = match raison {
-            Unreachable::Bogus | Unreachable::ResolutionFailure => {
-                ams_tlsrpt::ResultType::DnssecInvalid
-            }
-            // `Unreachable` est `#[non_exhaustive]` : une raison qu'`air-dane`
-            // ajouterait un jour porte sur le jeu lu, pas sur la résolution.
-            _ => ams_tlsrpt::ResultType::TlsaInvalid,
         };
         rapports.observer(&crate::tlsreports::TlsObservation {
             domain: String::from(domaine),
@@ -738,8 +730,12 @@ impl Relay {
             // `Policy` est `#[non_exhaustive]`. Une politique qu'on ne connaît
             // pas ne s'applique pas à moitié : ce serveur est tenu pour
             // injoignable, jamais pour opportuniste.
-            Ok(_) => Dane::Panne(Unreachable::ResolutionFailure),
-            Err(raison) => Dane::Panne(raison),
+            //
+            // Au rapport, `tlsa-invalid` : la résolution a RÉUSSI — c'est le
+            // jeu lu qui n'a pas pu être appliqué. `dnssec-invalid` accuserait
+            // à tort le DNS du domaine.
+            Ok(_) => Dane::Panne(ams_tlsrpt::ResultType::TlsaInvalid),
+            Err(raison) => Dane::Panne(type_de_panne(raison)),
         }
     }
 
@@ -1181,8 +1177,24 @@ enum Dane {
     /// La configuration TLS qui EXIGE un `TLSA` satisfait.
     Authentification(Arc<rustls::ClientConfig>),
     /// La question `TLSA` a échoué, ou son jeu est refusé : on ne remet pas
-    /// à ce serveur. La raison va au rapport TLS.
-    Panne(Unreachable),
+    /// à ce serveur. Le type de résultat va au rapport TLS (RFC 8460).
+    Panne(ams_tlsrpt::ResultType),
+}
+
+/// Le type de résultat TLSRPT d'un refus d'`air-dane`.
+///
+/// Une RÉSOLUTION en échec (`Bogus`, panne) est `dnssec-invalid` ; un jeu
+/// obtenu mais refusé tel quel (trop d'enregistrements, réponse signée vide)
+/// est `tlsa-invalid`.
+fn type_de_panne(raison: Unreachable) -> ams_tlsrpt::ResultType {
+    match raison {
+        Unreachable::Bogus | Unreachable::ResolutionFailure => {
+            ams_tlsrpt::ResultType::DnssecInvalid
+        }
+        // `Unreachable` est `#[non_exhaustive]` : une raison qu'`air-dane`
+        // ajouterait un jour porte sur le jeu lu, pas sur la résolution.
+        _ => ams_tlsrpt::ResultType::TlsaInvalid,
+    }
 }
 
 /// Ce qu'une remise exige du chiffrement, DANE authentifiant mis à part.

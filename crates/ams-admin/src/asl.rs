@@ -175,6 +175,12 @@ async fn demander(
     ),
     String,
 > {
+    // L'aléa de TLS s'ouvre ICI, avant toute connexion : une source absente ou
+    // qui n'est pas `/dev/urandom` se dit en clair, au lieu d'une poignée de
+    // main qui échoue sans dire pourquoi.
+    ams_tls_systeme::ALEA
+        .amorcer()
+        .map_err(|erreur| format!("aléa de TLS : {erreur}"))?;
     let confiance = air_tls::asl_config(
         &ams_tls_systeme::CRYPTOGRAPHIE,
         ams_tls_systeme::horloge(),

@@ -57,8 +57,17 @@ fn message(destinataires: &[std::string::String]) -> Outgoing<'_> {
 
 /// Le `TLSA` `3 1 1` du certificat de `materiel`, calculé par `openssl`.
 ///
-/// Rend `None` si `openssl` refuse : l'épreuve se saute alors, en le disant.
+/// Si `openssl` refuse : sous Linux l'épreuve ÉCHOUE, ailleurs elle se saute
+/// en le disant ([`commun::prerequis`]).
 fn tlsa_du_certificat(materiel: &Materiel) -> Option<std::vec::Vec<u8>> {
+    commun::prerequis(
+        tlsa_du_certificat_ou_rien(materiel),
+        "`openssl` n'a pas su condenser le SPKI",
+    )
+}
+
+/// Le calcul lui-même, `None` à la première commande qui échoue.
+fn tlsa_du_certificat_ou_rien(materiel: &Materiel) -> Option<std::vec::Vec<u8>> {
     let cert = materiel.repertoire.join("cert.der");
     let extrait = Command::new("openssl")
         .args(["x509", "-inform", "DER", "-pubkey", "-noout"])
@@ -236,7 +245,6 @@ async fn un_tlsa_qui_correspond_remet_le_courrier() {
         return;
     };
     let Some(tlsa) = tlsa_du_certificat(&atelier) else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
         return;
     };
     let (adresse, recu) = serveur(Arc::clone(&atelier.tls)).await;
@@ -639,7 +647,6 @@ async fn un_mx_qui_refuse_le_chiffrement_cede_au_suivant() {
         return;
     };
     let Some(tlsa) = tlsa_du_certificat(&atelier) else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
         return;
     };
     let Some((port, recu1, recu2)) = deux_serveurs(None, Some(Arc::clone(&atelier.tls))).await
@@ -685,7 +692,6 @@ async fn une_panne_tlsa_sur_mx1_cede_a_mx2_sous_son_dane() {
         return;
     };
     let Some(tlsa) = tlsa_du_certificat(&atelier) else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
         return;
     };
     // `mx1` sait chiffrer : s'il recevait, ce serait la panne ignorée.
@@ -771,7 +777,6 @@ async fn au_dela_de_32_tlsa_le_serveur_est_injoignable() {
         return;
     };
     let Some(tlsa) = tlsa_du_certificat(&atelier) else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
         return;
     };
     let Some((port, recu1, recu2)) = deux_serveurs(
@@ -824,7 +829,6 @@ async fn trente_deux_tlsa_restent_un_jeu() {
         return;
     };
     let Some(tlsa) = tlsa_du_certificat(&atelier) else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
         return;
     };
     let (adresse, recu) = serveur(Arc::clone(&atelier.tls)).await;
@@ -906,7 +910,6 @@ async fn un_jeu_mixte_n_authentifie_pas_par_l_inutilisable() {
         return;
     };
     let Some(juste) = tlsa_du_certificat(&atelier) else {
-        eprintln!("SAUTÉ : `openssl` n'a pas su condenser le SPKI.");
         return;
     };
     // Le même condensat, sous l'usage `PKIX-EE(1)`.
