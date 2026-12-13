@@ -3732,3 +3732,386 @@ fn le_credit_d_un_flux_se_rouvre_a_mesure_qu_on_le_lit() {
         "§19.10 : le flux lu doit être rouvert d'une fenêtre devant la lecture"
     );
 }
+
+/// Le serveur tout juste né d'un premier datagramme client, sans réponse encore.
+fn juste_accepte(nom: &str) -> (Atelier, Connection, u64, u64) {
+    let atelier = atelier(nom);
+    let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
+    let horloge = 1_000_000_u64;
+    let mut client = Client::new(
+        config_client(&autorite, air_tls::alpn_h3()),
+        &ses_parametres_avec_flux(),
+    );
+    let mut premier_datagramme = client.parler();
+    let recus = u64::try_from(premier_datagramme.len()).expect("tient");
+    let arrivee = premier(&premier_datagramme);
+    let mut serveur = Connection::accept(
+        config_serveur(&cert, &cle),
+        &arrivee,
+        identifiant(&LOCAL),
+        identifiant(&CLIENT),
+        INACTIVITE_US,
+        horloge,
+    )
+    .expect("constructible");
+    serveur
+        .on_datagram(&mut premier_datagramme, horloge)
+        .expect("accepté");
+    (atelier, serveur, horloge, recus)
+}
+
+/// **UNE FERMETURE À CODE D'ALERTE TLS NE PANIQUE PAS FAUTE DE PLACE** (§10.2).
+///
+/// Le code d'une alerte (`0x0100` + alerte, §4.8 de RFC 9001) prend deux octets
+/// en entier de §16 : la trame `CONNECTION_CLOSE` en fait alors cinq au moins.
+/// La première version réservait quatre octets, puis écrivait sous un `expect`
+/// — qui paniquait quand il en restait exactement quatre. On essaie ici toutes
+/// les tailles de tampon, jusqu'à ce que la fermeture parte.
+#[test]
+fn une_fermeture_a_code_d_alerte_ne_panique_pas_faute_de_place() {
+    let (_atelier, mut serveur, _client, horloge) = etabli("fermeture-quatre");
+    let code = crate::Error::new(Reason::Tls(40)).close_code();
+    assert_eq!(code, 0x0128);
+    let mut cinq = [0_u8; 5];
+    assert!(
+        Frame::ConnectionClose {
+            code,
+            frame_type: Some(0),
+            reason: &[],
+        }
+        .write(cinq.get_mut(..4).expect("quatre"))
+        .is_err(),
+        "quatre octets ne suffisent pas"
+    );
+    serveur.close_with(code, horloge);
+
+    let mut tampon = std::vec![0_u8; 1_500];
+    let mut partie = false;
+    for taille in 1..=80_usize {
+        let ecrit = serveur
+            .poll_transmit(tampon.get_mut(..taille).expect("dans le tampon"), horloge)
+            .expect("une fermeture ne fait pas échouer l'émission");
+        if ecrit > 0 {
+            partie = true;
+            break;
+        }
+    }
+    assert!(partie, "la fermeture finit par partir");
+}
+
+/// **LE BOURRAGE NE FRANCHIT PAS LA BORNE D'AMPLIFICATION** (§8.1, §14.1).
+///
+/// Trouvé par le fuzz de l'import dans Air. Un client envoie son premier
+/// datagramme, puis se tait ; le serveur répond, puis sonde à chaque délai. La
+/// première version bourrait tout datagramme portant un `Initial` sollicitant
+/// jusqu'à 1200 octets **du tampon de l'appelant**, et non de la place que le
+/// budget autorisait : au deuxième sondage, le serveur avait émis plus de trois
+/// fois ce qu'il avait reçu, sur une adresse jamais validée.
+#[test]
+fn le_bourrage_ne_franchit_pas_la_borne_d_amplification() {
+    let (_atelier, mut serveur, mut horloge, recus) = juste_accepte("bourrage-borne");
+    let mut emis = 0_u64;
+    for _ in 0..8 {
+        let mut place = std::vec![0_u8; 1_500];
+        for _ in 0..8 {
+            let ecrit = serveur
+                .poll_transmit(&mut place, horloge)
+                .expect("le serveur avance");
+            if ecrit == 0 {
+                break;
+            }
+            emis = emis.saturating_add(u64::try_from(ecrit).expect("tient"));
+            assert!(
+                emis <= recus.saturating_mul(3),
+                "§8.1 : {emis} octets émis pour {recus} reçus"
+            );
+        }
+        let Some(quand) = serveur.deadline(horloge) else {
+            break;
+        };
+        horloge = quand.saturating_add(1);
+        let _ = serveur.on_timeout(horloge);
+    }
+    assert!(emis > 0, "le serveur a répondu");
+}
+
+/// **SOUS 1200 OCTETS DE PLACE, L'`INITIAL` NE SOLLICITE PAS** (§14.1).
+///
+/// Un tampon de 1199 octets : le `CRYPTO` de l'`Initial` — le `ServerHello` —
+/// ne part pas, puisqu'un datagramme qui le porterait devrait faire 1200
+/// octets. Il attend, intact, et part avec la place suivante, dans un
+/// datagramme qui atteint le plancher.
+#[test]
+fn sous_le_plancher_l_initial_ne_porte_que_des_acquittements() {
+    let (_atelier, mut serveur, horloge, _recus) = juste_accepte("plancher");
+    let initial = super::rang_de(Space::Initial);
+    let avant = serveur.sortie[initial].en_attente().1.len();
+    assert!(avant > 0, "le ServerHello attend");
+
+    let mut etroit = std::vec![0_u8; 1_199];
+    let _ = serveur
+        .poll_transmit(&mut etroit, horloge)
+        .expect("le serveur avance");
+    let (decalage, attente) = serveur.sortie[initial].en_attente();
+    assert_eq!(
+        (decalage, attente.len()),
+        (0, avant),
+        "§14.1 : le CRYPTO de l'Initial n'est pas parti sous 1200 octets"
+    );
+
+    let mut large = std::vec![0_u8; 1_500];
+    let ecrit = serveur
+        .poll_transmit(&mut large, horloge)
+        .expect("le serveur avance");
+    assert!(
+        ecrit >= 1_200,
+        "§14.1 : le datagramme qui porte l'Initial sollicitant fait {ecrit} octets"
+    );
+    assert!(
+        serveur.sortie[initial].en_attente().1.len() < avant,
+        "le ServerHello est parti"
+    );
+}
+
+/// **SOUS LE PLANCHER, LE BOURRAGE RESTE BORNÉ PAR `place`** (§8.1), même
+/// quand l'`Initial` n'y sollicite pas.
+///
+/// Le budget d'amplification ne laisse que 1000 octets ; l'`Initial` doit un
+/// acquittement (bridé, il ne porte que lui), et le `Handshake` porte un `PING`
+/// de sondage — son `CRYPTO` est tenu pour parti. Le datagramme est à bourrer
+/// (un `Initial` voyage avec quelque chose qui sollicite), et ce bourrage ne
+/// doit pas dépasser la place : c'est la borne seule qui l'empêche, la bride
+/// n'y peut rien.
+#[test]
+fn sous_le_plancher_le_bourrage_reste_borne_par_la_place() {
+    let (_atelier, mut serveur, horloge, recus) = juste_accepte("bourrage-place");
+    let budget = serveur.etat.send_budget();
+    serveur
+        .etat
+        .on_packet_sent(Space::Initial, budget - 1_000, true, horloge);
+    assert_eq!(serveur.etat.send_budget(), 1_000);
+    let poignee = super::rang_de(Space::Handshake);
+    serveur.sortie[poignee].emis =
+        u64::try_from(serveur.sortie[poignee].octets.len()).expect("tient");
+    serveur.sonder = true;
+
+    let mut tampon = std::vec![0_u8; 1_500];
+    let ecrit = serveur
+        .poll_transmit(&mut tampon, horloge)
+        .expect("le serveur avance");
+    assert!(ecrit > 0, "l'acquittement et le PING partent");
+    assert!(!serveur.sonder, "le PING du Handshake a fait le sondage");
+    let emis = budget - 1_000 + u64::try_from(ecrit).expect("tient");
+    assert!(
+        emis <= recus.saturating_mul(3),
+        "§8.1 : {emis} octets émis pour {recus} reçus (datagramme de {ecrit})"
+    );
+}
+
+/// **SOUS LA BRIDE, LE SONDAGE RESTE DÛ TANT QUE RIEN N'A SOLLICITÉ.**
+///
+/// Ni clés `Handshake` ni clés `1-RTT` ici — un `PING` à l'un de ces niveaux
+/// ferait le sondage, à bon droit : seul l'`Initial` peut parler, et sous 1200
+/// octets il ne porte que l'acquittement. Le datagramme part, mais il ne
+/// sollicite rien — le sondage n'est donc pas fait, et il le reste jusqu'à ce
+/// que la place permette un `Initial` sollicitant.
+#[test]
+fn sous_la_bride_le_sondage_reste_du() {
+    let (_atelier, mut serveur, horloge, _recus) = juste_accepte("sondage-du");
+    serveur.chiffrement[super::rang_de(Space::Handshake)] = None;
+    serveur.chiffrement[super::rang_de(Space::Application)] = None;
+    serveur.sonder = true;
+
+    let mut etroit = std::vec![0_u8; 1_100];
+    let ecrit = serveur
+        .poll_transmit(&mut etroit, horloge)
+        .expect("le serveur avance");
+    assert!(ecrit > 0, "l'acquittement part");
+    assert!(serveur.sonder, "rien n'a sollicité : le sondage reste dû");
+
+    let mut large = std::vec![0_u8; 1_500];
+    let ecrit = serveur
+        .poll_transmit(&mut large, horloge)
+        .expect("le serveur avance");
+    assert!(ecrit >= 1_200, "§14.1 : {ecrit} octets");
+    assert!(!serveur.sonder, "l'Initial sollicitant a fait le sondage");
+}
+
+/// Ce que le client a émis pendant la poignée de main : avec un tampon
+/// étroit (1199 octets), puis — quand l'étroit ne lui a rien fait dire — avec
+/// un tampon ordinaire.
+struct Emissions {
+    /// Ce qui est parti d'un tampon de 1199 octets.
+    etroites: std::vec::Vec<std::vec::Vec<u8>>,
+    /// Ce qui est parti d'un tampon de 1500 octets.
+    larges: std::vec::Vec<std::vec::Vec<u8>>,
+}
+
+/// Fait parler le client : d'abord dans 1199 octets si `etroit`, puis dans 1500.
+fn faire_parler(
+    client: &mut Connection,
+    serveur: &mut Connection,
+    horloge: u64,
+    etroit: bool,
+    emissions: &mut Emissions,
+) -> bool {
+    let mut a_dit = false;
+    for _ in 0..8 {
+        let mut datagramme = std::vec::Vec::new();
+        if etroit {
+            let mut sien = std::vec![0_u8; 1_199];
+            let ecrit = client
+                .poll_transmit(&mut sien, horloge)
+                .expect("le client émet");
+            if ecrit > 0 {
+                datagramme = sien[..ecrit].to_vec();
+                emissions.etroites.push(datagramme.clone());
+            }
+        }
+        if datagramme.is_empty() {
+            let mut sien = std::vec![0_u8; 1_500];
+            let ecrit = client
+                .poll_transmit(&mut sien, horloge)
+                .expect("le client émet");
+            if ecrit == 0 {
+                break;
+            }
+            datagramme = sien[..ecrit].to_vec();
+            emissions.larges.push(datagramme.clone());
+        }
+        a_dit = true;
+        let _ = serveur.on_datagram(&mut datagramme, horloge);
+    }
+    a_dit
+}
+
+/// Mène la poignée de main entre nos deux moitiés, **un datagramme du serveur
+/// à la fois**, le client répondant après chacun. Répondre datagramme par
+/// datagramme, c'est ce qui fait apparaître l'acquittement `Initial` isolé :
+/// le second datagramme du serveur porte un `Initial` que le client doit
+/// acquitter, sans rien d'autre à dire.
+fn ce_que_le_client_emet(nom: &str, etroit: bool) -> Emissions {
+    let atelier = atelier(nom);
+    let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
+    let mut horloge = 1_000_000_u64;
+    let mut client = Connection::connect(
+        config_client(&autorite, air_tls::alpn_h3()),
+        rustls::pki_types::ServerName::try_from("localhost").expect("un nom"),
+        identifiant(&CLIENT),
+        identifiant(&ORIGINE),
+        INACTIVITE_US,
+        horloge,
+    )
+    .expect("le client se monte");
+    let mut tampon = vec![0_u8; 1_500];
+    let ecrit = client
+        .poll_transmit(&mut tampon, horloge)
+        .expect("le client parle le premier");
+    let premier = tampon[..ecrit].to_vec();
+    let arrivee = ams_quic::Incoming::read(&premier, 0).expect("un premier paquet lisible");
+    let mut serveur = Connection::accept(
+        config_serveur(&cert, &cle),
+        &arrivee,
+        identifiant(&LOCAL),
+        arrivee.source(),
+        INACTIVITE_US,
+        horloge,
+    )
+    .expect("le serveur accepte");
+    serveur
+        .on_datagram(&mut premier.clone(), horloge)
+        .expect("le serveur lit le ClientHello");
+    let mut emissions = Emissions {
+        etroites: std::vec::Vec::new(),
+        larges: std::vec::Vec::new(),
+    };
+    for _ in 0..16 {
+        let mut a_dit = faire_parler(&mut client, &mut serveur, horloge, etroit, &mut emissions);
+        loop {
+            let ecrit = serveur
+                .poll_transmit(&mut tampon, horloge)
+                .expect("le serveur émet");
+            if ecrit == 0 {
+                break;
+            }
+            a_dit = true;
+            let mut datagramme = tampon[..ecrit].to_vec();
+            client
+                .on_datagram(&mut datagramme, horloge)
+                .expect("le client lit");
+            faire_parler(&mut client, &mut serveur, horloge, etroit, &mut emissions);
+        }
+        if !a_dit {
+            // Personne n'a rien à dire tout de suite : on va à la prochaine
+            // échéance de l'un ou de l'autre — un acquittement retardé
+            // (§13.2.1) part à la sienne.
+            let Some(quand) = [client.deadline(horloge), serveur.deadline(horloge)]
+                .into_iter()
+                .flatten()
+                .min()
+            else {
+                break;
+            };
+            horloge = quand.saturating_add(1);
+            let _ = client.on_timeout(horloge);
+            let _ = serveur.on_timeout(horloge);
+        }
+    }
+    emissions
+}
+
+/// Le premier paquet de ce datagramme est-il un `Initial` (§17.2) ?
+fn commence_par_un_initial(datagramme: &[u8]) -> bool {
+    datagramme
+        .first()
+        .is_some_and(|octet| octet & 0x80 != 0 && octet & 0x30 == 0)
+}
+
+/// **UN CLIENT N'ÉMET AUCUN `Initial` SOUS LE PLANCHER** (§14.1).
+///
+/// Le client essaie chaque fois d'abord dans 1199 octets : un `Initial`
+/// devrait être bourré à 1200, même pour acquitter, il n'en émet donc aucun
+/// là — et ses `Initial` partent du tampon ordinaire. Sans cette règle, il
+/// acquittait l'`Initial` du serveur dans un datagramme de 1199 octets.
+#[test]
+fn un_client_n_emet_aucun_initial_sous_le_plancher() {
+    let emissions = ce_que_le_client_emet("client-plancher", true);
+    for datagramme in &emissions.etroites {
+        assert!(
+            !commence_par_un_initial(datagramme),
+            "§14.1 : un Initial client de {} octets",
+            datagramme.len()
+        );
+    }
+    assert!(
+        emissions
+            .larges
+            .iter()
+            .any(|datagramme| commence_par_un_initial(datagramme)),
+        "le client a dû acquitter en Initial, depuis le tampon ordinaire"
+    );
+}
+
+/// **TOUT DATAGRAMME CLIENT QUI PORTE UN `Initial` FAIT 1200 OCTETS** (§14.1),
+/// y compris celui qui ne fait qu'acquitter — la première version en émettait
+/// un de 43 octets.
+#[test]
+fn un_client_bourre_meme_l_initial_qui_acquitte() {
+    let emissions = ce_que_le_client_emet("client-bourre", false);
+    let initiaux: std::vec::Vec<usize> = emissions
+        .larges
+        .iter()
+        .filter(|datagramme| commence_par_un_initial(datagramme))
+        .map(std::vec::Vec::len)
+        .collect();
+    assert!(
+        initiaux.len() >= 2,
+        "le client a acquitté deux fois en Initial : {initiaux:?}"
+    );
+    for longueur in initiaux {
+        assert!(
+            longueur >= 1_200,
+            "§14.1 : un Initial client de {longueur} octets"
+        );
+    }
+}
