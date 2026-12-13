@@ -1058,7 +1058,7 @@ impl Connection {
         // serveur retransmettait son `Initial`, et le client ne savait plus le
         // lire.
         if self.initiales_emission.is_some() && !self.etat.has_keys(Space::Initial) {
-            self.jeter_les_initiales(maintenant);
+            self.jeter_les_initiales();
         }
         ecrit
     }
@@ -1079,11 +1079,20 @@ impl Connection {
     /// Ce qui restait en vol ne sera jamais acquitté : le garder figerait le
     /// sondage de cet espace, et le compter en vol rétrécirait la fenêtre pour
     /// toujours.
-    fn jeter_les_initiales(&mut self, maintenant: u64) {
+    ///
+    /// **RETIRÉ DU VOL, ET NON ACQUITTÉ** (§6.4 et §A.11 de RFC 9002) : la
+    /// version précédente appelait `on_acked`, ce qui faisait croître la fenêtre
+    /// en démarrage lent d'octets que personne n'a reçus — un millier de plus
+    /// par `Initial` jeté depuis que le bourrage est rattaché à son paquet
+    /// (contre-revue de sécurité du 2026-12-13, m-a).
+    ///
+    /// **`recus[0]` N'EST PAS VIDÉ** : c'est un défaut connu, hors de cette
+    /// correction (m2 de la revue).
+    fn jeter_les_initiales(&mut self) {
         self.initiales_emission = None;
         self.initiales_reception = None;
         let rendus = self.emis[rang_de(Space::Initial)].discard();
-        self.congestion.on_acked(rendus, maintenant);
+        self.congestion.on_discarded(rendus);
         self.sortie[rang_de(Space::Initial)] = Sortie::default();
         self.enveloppes[rang_de(Space::Initial)].clear();
     }
@@ -1398,7 +1407,7 @@ impl Connection {
         // retransmettait, et le client ne pouvait plus le lire.
         if matches!(self.role, Role::Server) && ouvert.kind == PacketKind::Long(LongKind::Handshake)
         {
-            self.jeter_les_initiales(maintenant);
+            self.jeter_les_initiales();
         }
         self.etat.on_packet_processed(espace, maintenant);
         Ok(Some(ouvert.total))
@@ -1503,10 +1512,15 @@ impl Connection {
             // §19.20 : « A server MUST treat receipt of a HANDSHAKE_DONE frame
             // as a connection error of type PROTOCOL_VIOLATION. »
             //
-            // **ET POUR UN CLIENT, C'EST LA CONFIRMATION** (§4.1.2). Les clés
-            // `Handshake` partent avec elle (§4.9.2) : les garder laisserait une
-            // protection plus faible utilisable après qu'une plus forte est
-            // disponible.
+            // **ET POUR UN CLIENT, C'EST LA CONFIRMATION** (§4.1.2).
+            //
+            // **LES CLÉS `Handshake` NE SONT PAS JETÉES ICI, ET C'EST UN ÉCART
+            // CONNU** (contre-revue de sécurité du 2026-12-13, m-c). §4.9.2 de
+            // RFC 9001 demande de les jeter à la confirmation : « An endpoint
+            // MUST discard its Handshake keys when the TLS handshake is
+            // confirmed ». Ce commentaire affirmait qu'elles partaient ; le code
+            // ne les remet jamais à `None` — ni ici, ni côté serveur —, et
+            // l'espace `Handshake` garde ce qu'il avait en vol. Non corrigé.
             Frame::HandshakeDone => match self.role {
                 Role::Server => {
                     return Err(Error::new(Reason::Quic(ams_quic::Reason::FrameNotAllowed)));

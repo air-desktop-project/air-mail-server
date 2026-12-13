@@ -143,6 +143,24 @@ impl Congestion {
         self.en_vol = self.en_vol.saturating_add(octets);
     }
 
+    /// Des octets sortent du vol sans avoir été ni acquittés ni perdus : leur
+    /// espace de numérotation a été jeté (§6.4 et §A.11 de RFC 9002).
+    ///
+    /// # LA FENÊTRE NE BOUGE PAS
+    ///
+    /// §6.4 : « When Initial or Handshake keys are discarded, […] any packets
+    /// that are still in flight […] MUST be removed from the count of bytes in
+    /// flight », et §A.11 ne fait que les retirer. **UN ESPACE JETÉ NE DIT RIEN
+    /// DU CHEMIN** : personne n'a confirmé que ces octets sont arrivés, ni
+    /// qu'ils se sont perdus. Les compter comme acquittés — ce que faisait la
+    /// version précédente (revue de sécurité du 2026-12-13, m-a) — faisait
+    /// croître la fenêtre en démarrage lent d'octets que personne n'a reçus ;
+    /// depuis que le bourrage est rattaché à son paquet (M1), c'était un
+    /// millier d'octets de plus à chaque `Initial` jeté.
+    pub const fn on_discarded(&mut self, octets: u64) {
+        self.en_vol = self.en_vol.saturating_sub(octets);
+    }
+
     /// Un paquet est acquitté, à cet instant.
     ///
     /// # DEUX RÉGIMES, ET LEUR FRONTIÈRE EST LE SEUIL
