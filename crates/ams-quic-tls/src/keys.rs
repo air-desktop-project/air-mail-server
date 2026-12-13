@@ -57,6 +57,16 @@ impl Clefs {
         Self { paquet, entete }
     }
 
+    /// Combien de paquets qui ne s'authentifient pas on tolère sous ces clés
+    /// (§6.6 de RFC 9001).
+    ///
+    /// **C'EST LE FOURNISSEUR QUI LE DIT**, parce que la limite dépend de la
+    /// suite négociée.
+    #[must_use]
+    pub fn limite_d_integrite(&self) -> u64 {
+        self.paquet.integrity_limit()
+    }
+
     /// L'échantillon de §5.4.2, s'il tient.
     fn echantillon(
         &self,

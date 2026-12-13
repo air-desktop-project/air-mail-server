@@ -515,6 +515,24 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > `la_frontiere_du_premier_paquet_se_lit_en_clair` ; chacun échoue sans la
 > correction qu'il garde. Le PTO anti-interblocage du client (RFC 9002 § 6.2.2.1)
 > n'est **pas** armé : ce scénario se débloque sans lui.
+>
+> Une seconde revue de sécurité a fait ajouter, dans la même version, trois
+> corrections. **M1**, introduit par § 4.9.1 : la congestion comptait le
+> datagramme entier, alors que l'acquittement ne rend que ce que chaque paquet a
+> enregistré ; le bourrage et les paquets d'acquittement restaient en vol à
+> jamais (≈ 1100 octets par `[Initial ACK, Handshake]` bourré du client). Le
+> bourrage est désormais rattaché au dernier paquet qui sollicite
+> (`Sent::on_padded`), et la congestion prend l'écart des octets en vol des trois
+> espaces. **M2** (RFC 9001 § 6.6) : les échecs d'authentification sont comptés,
+> et au-delà de la limite d'intégrité de la suite la connexion ferme en
+> `AEAD_LIMIT_REACHED` sans plus rien lire ; sans cela, § 12.2 offrait une
+> falsification par paquet coalescé, sans borne. **m1** (RFC 9000 § 12.2,
+> SHOULD) : un paquet dont l'identifiant de destination diffère de celui du
+> premier arrête le parcours. Défendus par
+> `la_congestion_ne_compte_que_ce_que_l_acquittement_rendra`,
+> `le_bourrage_part_avec_le_paquet_qui_le_porte`, `la_limite_d_integrite_fait_fermer`
+> et `un_autre_identifiant_de_destination_arrete_le_parcours`, chacun avec sa
+> contre-épreuve.
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau
