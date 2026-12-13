@@ -4115,3 +4115,403 @@ fn un_client_bourre_meme_l_initial_qui_acquitte() {
         );
     }
 }
+
+// ── REVUE DE SÉCURITÉ DU 2026-12-13 : L'ATTENTE ACTIVE ──────────────────────
+//
+// Un acquittement dû qu'on ne peut pas émettre gardait une échéance passée :
+// `deadline` rendait `maintenant` à chaque appel, `poll_transmit` rendait zéro,
+// et l'appelant tournait à vide — 200 000 réveils comptés par le relecteur.
+
+/// La boucle d'un appelant : se réveiller à l'échéance, émettre jusqu'à zéro.
+///
+/// Rend combien de réveils IMMÉDIATS n'ont rien émis, sur `tours` au plus, et
+/// les datagrammes émis. L'horloge ne bouge pas : c'est précisément le cas où
+/// la boucle ne devrait plus se réveiller.
+fn reveils_a_vide(bout: &mut Connection, maintenant: u64, tours: u32) -> (u32, Vec<Vec<u8>>) {
+    let mut vides = 0_u32;
+    let mut emis = Vec::new();
+    let mut place = std::vec![0_u8; 1_500];
+    for _ in 0..tours {
+        match bout.deadline(maintenant) {
+            Some(quand) if quand <= maintenant => {}
+            _ => break,
+        }
+        let mut a_emis = false;
+        loop {
+            let ecrit = bout.poll_transmit(&mut place, maintenant).expect("émet");
+            if ecrit == 0 {
+                break;
+            }
+            a_emis = true;
+            emis.push(place.get(..ecrit).expect("écrit").to_vec());
+        }
+        if !a_emis {
+            vides = vides.saturating_add(1);
+        }
+    }
+    (vides, emis)
+}
+
+/// Livre au second tout ce que le premier a à dire, jusqu'à zéro.
+fn livrer(de: &mut Connection, vers: &mut Connection, maintenant: u64) {
+    let mut place = std::vec![0_u8; 1_500];
+    loop {
+        let ecrit = de.poll_transmit(&mut place, maintenant).expect("émet");
+        if ecrit == 0 {
+            return;
+        }
+        let mut datagramme = place.get(..ecrit).expect("écrit").to_vec();
+        vers.on_datagram(&mut datagramme, maintenant).expect("lu");
+    }
+}
+
+/// Le premier paquet d'un datagramme du serveur, seul, bourré à 1200 octets.
+fn seul_l_initial(datagramme: &[u8]) -> Vec<u8> {
+    let mut copie = datagramme.to_vec();
+    let clefs = Secret::initial(&ORIGINE, Role::Server)
+        .expect("dérivable")
+        .keys()
+        .expect("dérivables");
+    let total = open_packet(&mut copie, &clefs, None, CLIENT.len())
+        .expect("un Initial du serveur")
+        .total;
+    let mut seul = datagramme
+        .get(..total)
+        .expect("dans le datagramme")
+        .to_vec();
+    seul.resize(1_200, 0);
+    seul
+}
+
+/// Ferme la fenêtre de congestion : tout ce qu'elle permet est en vol.
+fn fenetre_pleine(bout: &mut Connection) {
+    let reste = bout.congestion.available();
+    bout.congestion.on_sent(reste);
+    assert_eq!(bout.congestion.available(), 0);
+}
+
+/// Un serveur qui a lu le `ClientHello`, et le client d'essai qui l'a envoyé.
+fn apres_le_client_hello(nom: &str) -> (Atelier, Connection, Client, u64) {
+    let atelier = atelier(nom);
+    let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
+    let horloge = 1_000_000_u64;
+    let mut client = Client::new(
+        config_client(&autorite, air_tls::alpn_h3()),
+        &ses_parametres_avec_flux(),
+    );
+    let mut premier_datagramme = client.parler();
+    let arrivee = premier(&premier_datagramme);
+    let mut serveur = Connection::accept(
+        config_serveur(&cert, &cle),
+        &arrivee,
+        identifiant(&LOCAL),
+        identifiant(&CLIENT),
+        INACTIVITE_US,
+        horloge,
+    )
+    .expect("constructible");
+    serveur
+        .on_datagram(&mut premier_datagramme, horloge)
+        .expect("accepté");
+    (atelier, serveur, client, horloge)
+}
+
+/// **LE CLIENT ACQUITTE UN `Initial` SOUS UNE FENÊTRE FERMÉE** (§7 de RFC 9002).
+///
+/// Le client doit un `ACK` `Initial` — le `ServerHello` sollicite —, et la
+/// fenêtre ne laisse plus rien. Avant la correction, aucun `Initial` ne partait
+/// (§14.1 bourre même celui qui ne fait qu'acquitter, et la place manquait), et
+/// la boucle tournait à vide jusqu'au sondage. L'acquittement part maintenant,
+/// bourré à 1200 octets, sans rien compter en vol ; le serveur le lit.
+#[test]
+fn sous_une_fenetre_fermee_le_client_acquitte_son_initial() {
+    let atelier = atelier("fenetre-client");
+    let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
+    let horloge = 1_000_000_u64;
+    let mut client = Connection::connect(
+        config_client(&autorite, air_tls::alpn_h3()),
+        rustls::pki_types::ServerName::try_from("localhost").expect("un nom"),
+        identifiant(&CLIENT),
+        identifiant(&ORIGINE),
+        INACTIVITE_US,
+        horloge,
+    )
+    .expect("le client se monte");
+    let mut place = std::vec![0_u8; 1_500];
+    let ecrit = client.poll_transmit(&mut place, horloge).expect("il parle");
+    let mut premier_datagramme = place.get(..ecrit).expect("écrit").to_vec();
+    let arrivee = ams_quic::Incoming::read(&premier_datagramme, 0).expect("lisible");
+    let mut serveur = Connection::accept(
+        config_serveur(&cert, &cle),
+        &arrivee,
+        identifiant(&LOCAL),
+        arrivee.source(),
+        INACTIVITE_US,
+        horloge,
+    )
+    .expect("le serveur accepte");
+    serveur
+        .on_datagram(&mut premier_datagramme, horloge)
+        .expect("lu");
+    // Le `ClientHello` ne tient pas toujours dans un datagramme : la suite
+    // arrive avant que le serveur ait de quoi répondre.
+    livrer(&mut client, &mut serveur, horloge);
+    // Le `ServerHello`, seul. Ce serveur-ci coalesce son `Initial` et son
+    // `Handshake`, et le client jette ses clés `Initial` au premier `Handshake`
+    // lu : il ne devrait alors rien. Un serveur qui ne coalesce pas — c'est son
+    // droit (§12.2) — laisse au contraire le client devoir un `ACK` `Initial`.
+    let mut seul = loop {
+        let ecrit = serveur.poll_transmit(&mut place, horloge).expect("émet");
+        assert!(ecrit > 0, "le serveur finit par dire son ServerHello");
+        if ecrit >= 1_200 {
+            break seul_l_initial(place.get(..ecrit).expect("écrit"));
+        }
+    };
+    client.on_datagram(&mut seul, horloge).expect("lu");
+    assert!(client.recus[0].owes_ack());
+
+    fenetre_pleine(&mut client);
+    let tard = horloge + super::ACQUITTEMENT_MAX_US + 1;
+    let (vides, emis) = reveils_a_vide(&mut client, tard, 1_000);
+    assert_eq!(vides, 0, "aucun réveil à vide");
+    assert!(
+        !client.recus[0].owes_ack(),
+        "l'acquittement Initial est parti"
+    );
+    assert_eq!(client.congestion.available(), 0, "rien n'est compté en vol");
+    let premier = emis.first().expect("un datagramme");
+    assert!(
+        premier.len() >= 1_200,
+        "§14.1 : un Initial du client est bourré"
+    );
+    assert!(commence_par_un_initial(premier));
+    let initial_acquitte = serveur.emis[0].largest_acked();
+    for datagramme in &emis {
+        serveur
+            .on_datagram(&mut datagramme.clone(), tard)
+            .expect("le serveur lit l'acquittement");
+    }
+    assert_ne!(
+        serveur.emis[0].largest_acked(),
+        initial_acquitte,
+        "le serveur a lu l'acquittement"
+    );
+}
+
+/// **SOUS UNE FENÊTRE FERMÉE, LE SERVEUR N'ÉMET QUE L'ACQUITTEMENT.**
+///
+/// Ce qui passe outre la fenêtre ne doit rien porter qu'elle borne : ni les
+/// octets d'un flux, ni le `HANDSHAKE_DONE`. Tout cela attend qu'elle se
+/// rouvre.
+#[test]
+fn sous_une_fenetre_fermee_le_serveur_n_emet_que_l_acquittement() {
+    let (_atelier, mut serveur, mut client, horloge) = etabli("fenetre-serveur");
+    let flux = serveur
+        .open_stream(Directional::Unidirectional)
+        .expect("un flux sortant");
+    serveur
+        .write(flux, b"ce que la fenetre borne")
+        .expect("écrit");
+    serveur.a_confirmer = true;
+    fenetre_pleine(&mut serveur);
+    let mut ping = un_paquet_du_client(&mut client, &[0x01]);
+    serveur.on_datagram(&mut ping, horloge).expect("lu");
+    assert!(serveur.recus[2].owes_ack());
+    let en_vol = serveur.emis[2].in_flight();
+
+    let tard = horloge + super::ACQUITTEMENT_MAX_US + 1;
+    let (vides, emis) = reveils_a_vide(&mut serveur, tard, 1_000);
+    assert_eq!(vides, 0, "aucun réveil à vide");
+    assert_eq!(emis.len(), 1, "un seul datagramme : l'acquittement");
+    assert!(!serveur.recus[2].owes_ack());
+    assert_eq!(
+        serveur.emis[2].in_flight(),
+        en_vol,
+        "rien qui sollicite n'est parti"
+    );
+    assert_eq!(serveur.congestion.available(), 0);
+    assert!(serveur.a_confirmer, "le HANDSHAKE_DONE attend");
+    client.ecouter(emis.first().expect("un datagramme"));
+    assert!(client.recu.is_empty(), "aucun octet du flux n'est parti");
+}
+
+/// **UNE FERMETURE PART SOUS UNE FENÊTRE FERMÉE** — elle ne sollicite pas, et
+/// §7 de RFC 9002 ne borne que ce qui compte en vol.
+#[test]
+fn sous_une_fenetre_fermee_la_fermeture_part() {
+    let (_atelier, mut serveur, _client, horloge) = etabli("fenetre-fermeture");
+    fenetre_pleine(&mut serveur);
+    serveur.close(TransportError::NoError, horloge);
+    let mut place = std::vec![0_u8; 1_500];
+    assert!(serveur.poll_transmit(&mut place, horloge).expect("émet") > 0);
+    assert!(!serveur.a_dire, "la fermeture est dite");
+}
+
+/// **SOUS LA BORNE D'AMPLIFICATION, UN ACQUITTEMENT QUI NE TIENT PAS NE
+/// RÉVEILLE PAS SANS FIN** (§8.1).
+///
+/// Le budget n'est pas nul — `amplification_limited` dit donc faux —, mais dix
+/// octets ne portent aucun paquet. §8.1 n'est pas franchie pour autant : on
+/// se tait, et c'est l'échéance qui doit le savoir. Le prochain datagramme du
+/// client rouvre le budget, et l'échéance revient.
+#[test]
+fn sous_la_borne_d_amplification_un_acquittement_tu_ne_reveille_pas() {
+    let (_atelier, mut serveur, mut client, horloge) = apres_le_client_hello("amplification-tu");
+    let mut place = std::vec![0_u8; 1_500];
+    while serveur.poll_transmit(&mut place, horloge).expect("émet") > 0 {}
+    let mut datagramme = Vec::new();
+    client.poser(&mut datagramme, Space::Initial, &[0x01]);
+    datagramme.resize(1_200, 0);
+    serveur.on_datagram(&mut datagramme, horloge).expect("lu");
+    assert!(serveur.recus[0].owes_ack());
+    let reste = serveur.etat.send_budget();
+    serveur
+        .etat
+        .on_packet_sent(Space::Initial, reste - 10, false, horloge);
+    assert!(!serveur.etat.amplification_limited());
+
+    let tard = horloge + super::ACQUITTEMENT_MAX_US + 1;
+    let (vides, emis) = reveils_a_vide(&mut serveur, tard, 1_000);
+    assert!(emis.is_empty(), "§8.1 : rien ne part");
+    assert_eq!(vides, 1, "un seul réveil à vide, celui qui le constate");
+    assert!(serveur.recus[0].owes_ack(), "toujours dû");
+
+    // Le client parle : le budget se rouvre, l'échéance revient, et
+    // l'acquittement part.
+    let mut datagramme = Vec::new();
+    client.poser(&mut datagramme, Space::Initial, &[0x01]);
+    datagramme.resize(1_200, 0);
+    serveur.on_datagram(&mut datagramme, tard).expect("lu");
+    let echeance = tard + super::ACQUITTEMENT_MAX_US;
+    assert_eq!(serveur.deadline(tard), Some(echeance), "l'échéance revient");
+    let (vides, emis) = reveils_a_vide(&mut serveur, echeance, 1_000);
+    assert_eq!(vides, 0);
+    assert!(!emis.is_empty());
+    assert!(!serveur.recus[0].owes_ack());
+}
+
+/// **EN `Draining`, L'ACQUITTEMENT DÛ NE RÉVEILLE PAS SANS FIN** (§10.2.2).
+///
+/// Le pair sollicite et ferme dans le même paquet : on lui doit un `ACK`, et
+/// l'on n'a plus le droit de rien émettre.
+#[test]
+fn en_draining_l_acquittement_du_ne_reveille_pas() {
+    let (_atelier, mut serveur, mut client, horloge) = etabli("draining-tu");
+    let mut trames = [0_u8; 32];
+    trames[0] = 0x01;
+    let close = Frame::ConnectionClose {
+        code: 0,
+        frame_type: Some(0),
+        reason: &[],
+    };
+    let ecrits = close
+        .write(trames.get_mut(1..).expect("place"))
+        .expect("écrivable");
+    let mut datagramme =
+        un_paquet_du_client(&mut client, trames.get(..ecrits + 1).expect("écrites"));
+    serveur.on_datagram(&mut datagramme, horloge).expect("lu");
+    assert_eq!(serveur.etat(), ams_quic::State::Draining);
+    assert!(serveur.recus[2].owes_ack());
+
+    let tard = horloge + super::ACQUITTEMENT_MAX_US + 1;
+    let (vides, emis) = reveils_a_vide(&mut serveur, tard, 1_000);
+    assert!(emis.is_empty(), "§10.2.2 : rien ne part");
+    assert!(vides <= 1, "{vides} réveils à vide");
+}
+
+/// **UN DATAGRAMME BOURRÉ S'OUVRE EN ENTIER CHEZ LE PAIR, ET NE PORTE PAS DE
+/// `1-RTT`** (§17.3).
+///
+/// L'état est forcé depuis le module : le serveur a ses clés `1-RTT`, il sonde,
+/// et son `Initial` sollicite — le datagramme est donc à bourrer. Chaque paquet
+/// s'ouvre avec les clés du pair, et ce qui suit le dernier n'est que du
+/// bourrage. Un `1-RTT` n'a pas de champ de longueur : posé avant le bourrage,
+/// il l'absorberait dans son chiffré, et le pair ne pourrait plus l'ouvrir.
+///
+/// C'est l'essai qui manquait à la garde reprise d'Air (`docs/contraintes.md`) :
+/// sans elle, il échoue.
+#[test]
+fn un_datagramme_bourre_s_ouvre_en_entier_chez_le_pair() {
+    let (_atelier, mut serveur, _client, horloge) = apres_le_client_hello("bourre-pair");
+    assert!(
+        serveur.chiffrement[2].is_some(),
+        "le serveur a ses clés 1-RTT"
+    );
+    let mut place = std::vec![0_u8; 1_500];
+    while serveur.poll_transmit(&mut place, horloge).expect("émet") > 0 {}
+    // §8.1 compte même un datagramme illisible : le budget se rouvre.
+    let mut bruit = std::vec![0_u8; 1_200];
+    serveur.on_datagram(&mut bruit, horloge).expect("jeté");
+    serveur.sonder = true;
+    let ecrit = serveur.poll_transmit(&mut place, horloge).expect("émet");
+    assert!(ecrit >= 1_200, "bourré");
+    let mut datagramme = place.get(..ecrit).expect("écrit").to_vec();
+    assert!(commence_par_un_initial(&datagramme));
+
+    let initiales = Secret::initial(&ORIGINE, Role::Server)
+        .expect("dérivable")
+        .keys()
+        .expect("dérivables");
+    let poignee = serveur.chiffrement[1]
+        .as_ref()
+        .expect("le serveur a ses clés Handshake");
+    let premier = open_packet(&mut datagramme, &initiales, None, CLIENT.len())
+        .expect("l'Initial s'ouvre")
+        .total;
+    let reste = datagramme.get_mut(premier..).expect("dans le datagramme");
+    let second = open_packet(reste, poignee, None, CLIENT.len())
+        .expect("le Handshake s'ouvre")
+        .total;
+    let bourrage = datagramme
+        .get(premier + second..)
+        .expect("dans le datagramme");
+    assert!(!bourrage.is_empty(), "il y a du bourrage");
+    assert!(
+        bourrage.iter().all(|octet| *octet == 0),
+        "derrière le Handshake, rien que du bourrage : aucun paquet 1-RTT"
+    );
+}
+
+/// **SOUS UNE FENÊTRE FERMÉE, LE `CRYPTO` ATTEND, DANS CHAQUE ESPACE.**
+///
+/// Le serveur vient de lire le `ClientHello` : il doit un `ACK` `Initial`, et
+/// son `ServerHello` comme son vol `Handshake` attendent. La fenêtre est
+/// fermée : l'acquittement passe outre, et rien d'autre — le `CRYPTO`
+/// sollicite, et la fenêtre le borne. Sans la retenue du `CRYPTO` en mode
+/// restreint (`retenu`), le `ServerHello` et le vol `Handshake` partaient avec
+/// l'acquittement, hors fenêtre.
+#[test]
+fn sous_une_fenetre_fermee_le_crypto_attend() {
+    let (_atelier, mut serveur, _client, horloge) = apres_le_client_hello("fenetre-crypto");
+    assert!(serveur.recus[0].owes_ack());
+    let (initial_avant, initial_attente) = serveur.sortie[0].en_attente();
+    let (poignee_avant, poignee_attente) = serveur.sortie[1].en_attente();
+    assert!(!initial_attente.is_empty(), "le ServerHello attend");
+    assert!(!poignee_attente.is_empty(), "le vol Handshake attend");
+    fenetre_pleine(&mut serveur);
+
+    let tard = horloge + super::ACQUITTEMENT_MAX_US + 1;
+    let (vides, emis) = reveils_a_vide(&mut serveur, tard, 1_000);
+    assert_eq!(vides, 0, "aucun réveil à vide");
+    assert_eq!(emis.len(), 1, "un seul datagramme : l'acquittement");
+    assert!(!serveur.recus[0].owes_ack(), "l'ACK est parti");
+    let datagramme = emis.first().expect("un datagramme");
+    assert!(commence_par_un_initial(datagramme));
+    assert!(
+        datagramme.len() < 1_200,
+        "un Initial qui ne sollicite pas n'est pas bourré"
+    );
+    assert_eq!(
+        serveur.sortie[0].en_attente().0,
+        initial_avant,
+        "le ServerHello attend toujours"
+    );
+    assert_eq!(
+        serveur.sortie[1].en_attente().0,
+        poignee_avant,
+        "le vol Handshake attend toujours"
+    );
+    assert_eq!(serveur.emis[0].in_flight(), 0);
+    assert_eq!(serveur.emis[1].in_flight(), 0);
+    assert_eq!(serveur.congestion.available(), 0);
+}
