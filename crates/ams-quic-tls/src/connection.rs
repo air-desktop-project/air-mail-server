@@ -776,14 +776,30 @@ impl Connection {
 
     /// Un datagramme est arrivé pour cette connexion.
     ///
-    /// # CE QU'ON NE SAIT PAS OUVRIR ARRÊTE LE PARCOURS, ET NE CONDAMNE PAS
+    /// # CE QU'ON NE SAIT PAS OUVRIR SE JETTE, ET L'ON PASSE AU SUIVANT
     ///
     /// §12.2 : plusieurs paquets tiennent dans un datagramme, et chacun porte sa
-    /// longueur — sauf le dernier, à en-tête court. Un paquet qu'on ne sait pas
-    /// ouvrir fait donc perdre la frontière du suivant : on s'arrête là, sans
-    /// fermer. §5.2 le demande — « endpoints MUST discard packets that cannot be
-    /// authenticated » —, et fermer offrirait la connexion à qui sait envoyer un
-    /// datagramme.
+    /// longueur — sauf le dernier, à en-tête court. « If decryption fails
+    /// (because the keys are not available or for any other reason), the
+    /// receiver MAY either discard or buffer the packet for later processing and
+    /// MUST attempt to process the remaining packets. »
+    ///
+    /// **LA LONGUEUR D'UN EN-TÊTE LONG EST EN CLAIR** (§5.4 de RFC 9001 ne masque
+    /// que le numéro de paquet) : un paquet qu'on ne sait pas ouvrir — pas de
+    /// clés, `0-RTT`, échec du déchiffrement — laisse donc lire la frontière du
+    /// suivant, et l'on y passe. On ne s'arrête que là où la frontière se perd :
+    /// un en-tête illisible, un `Retry` ou une négociation de version, une
+    /// longueur qui déborde du datagramme.
+    ///
+    /// **AVANT CE CORRECTIF, ON S'ARRÊTAIT AU PREMIER PAQUET SANS CLÉS** (revue de
+    /// sécurité du 2026-12-13). Un client qui a jeté ses clés `Initial` perdait
+    /// alors le `Handshake` que le serveur coalesce derrière un `Initial`
+    /// retransmis — et, sous pertes, la poignée de main restait bloquée
+    /// jusqu'au délai d'inactivité.
+    ///
+    /// **RIEN DE CELA NE CONDAMNE** : §5.2 le demande — « endpoints MUST discard
+    /// packets that cannot be authenticated » —, et fermer offrirait la
+    /// connexion à qui sait envoyer un datagramme.
     ///
     /// # Errors
     ///
@@ -814,9 +830,10 @@ impl Connection {
             let Some(avance) = self.un_paquet(reste, maintenant)? else {
                 return Ok(());
             };
-            // **PAS DE GARDE SUR UN ZÉRO** : un paquet ouvert occupe au moins
-            // son en-tête, et §17 n'en connaît pas de vide. Une garde ici
-            // rendrait une branche que rien ne peut emprunter.
+            // **PAS DE GARDE SUR UN ZÉRO** : la frontière rendue, qu'on ait ouvert
+            // le paquet ou non, est au-delà de son en-tête (`Incoming`), et §17
+            // n'en connaît pas de vide. Une garde ici rendrait une branche que
+            // rien ne peut emprunter.
             rang = rang.saturating_add(avance);
             // **LA POIGNÉE AVANCE ENTRE DEUX PAQUETS DU MÊME DATAGRAMME.**
             //
@@ -906,6 +923,9 @@ impl Connection {
         // `None` à chaque espace, et l'on retombe sur le « rien à dire » plus
         // bas. Une garde ici serait une seconde façon de dire la même chose,
         // et l'une des deux ne serait jamais empruntée.
+        // Pour savoir, après coup, si ce datagramme a porté un `Handshake` : seul
+        // le scellement fait avancer ce numéro.
+        let poignee_avant = self.prochain[rang_de(Space::Handshake)];
         let (mut ecrit, mut sollicite) = self.composer(out, place, false, maintenant);
         // ── §7 DE RFC 9002 : CE QUI NE SOLLICITE PAS PASSE OUTRE LA FENÊTRE ──
         //
@@ -941,8 +961,19 @@ impl Connection {
         let octets = u64::try_from(ecrit).unwrap_or(0);
         // §8.1 compte TOUT ce qui part : la garde d'amplification borne les
         // octets, pas les paquets utiles.
+        //
+        // **L'ESPACE DIT SI UN `Handshake` EST PARTI** : c'est ainsi que
+        // `State` apprend qu'un client a jeté ses clés `Initial` (§4.9.1, voir
+        // plus bas). Avant ce correctif, on passait toujours `Space::Initial`, et la
+        // branche de `State` prévue pour le client ne s'exécutait jamais (revue
+        // de sécurité du 2026-12-13). Le reste de `on_packet_sent` ne regarde
+        // pas l'espace.
+        let espace = match self.prochain[rang_de(Space::Handshake)] > poignee_avant {
+            true => Space::Handshake,
+            false => Space::Initial,
+        };
         self.etat
-            .on_packet_sent(Space::Initial, octets, sollicite, maintenant);
+            .on_packet_sent(espace, octets, sollicite, maintenant);
         // §2 de RFC 9002, en revanche : « Packets that contain only ACK frames
         // do not count toward congestion control limits. »
         //
@@ -969,7 +1000,43 @@ impl Connection {
             self.etat.on_keepalive_sent(maintenant);
         }
         self.maintenir = false;
+        // ── §4.9.1 DE RFC 9001 : LE CLIENT JETTE SES CLÉS `Initial` EN ÉMETTANT ──
+        //
+        // « a client MUST discard Initial keys when it first sends a Handshake
+        // packet ». **`State` EN DÉCIDE, ET L'ON SUIT** : `on_packet_sent` vient
+        // de lui dire qu'un `Handshake` est parti, et lui seul tient le rôle.
+        // Côté serveur, les clés sont déjà parties à la réception (`un_paquet`),
+        // et `initiales_emission` est vide quand `State` les dit jetées.
+        //
+        // **ICI, APRÈS LE COMPTE DES OCTETS, ET NON DANS `composer`** : ce
+        // datagramme porte souvent un `Initial` devant son `Handshake` —
+        // l'acquittement de celui du serveur. Jeter l'espace avant que
+        // `congestion.on_sent` ait compté le datagramme rendrait des octets que
+        // la fenêtre n'a pas encore vus partir.
+        //
+        // **C'EST CE QUI LAISSE PARTIR L'ACQUITTEMENT `Initial`** : avant ce
+        // correctif, les clés partaient à la RÉCEPTION du premier `Handshake` (revue
+        // de sécurité du 2026-12-13). L'acquittement dû ne partait jamais, le
+        // serveur retransmettait son `Initial`, et le client ne savait plus le
+        // lire.
+        if self.initiales_emission.is_some() && !self.etat.has_keys(Space::Initial) {
+            self.jeter_les_initiales(maintenant);
+        }
         ecrit
+    }
+
+    /// Jette les clés `Initial` et ce que l'espace tenait (§4.9.1 de RFC 9001).
+    ///
+    /// Ce qui restait en vol ne sera jamais acquitté : le garder figerait le
+    /// sondage de cet espace, et le compter en vol rétrécirait la fenêtre pour
+    /// toujours.
+    fn jeter_les_initiales(&mut self, maintenant: u64) {
+        self.initiales_emission = None;
+        self.initiales_reception = None;
+        let rendus = self.emis[rang_de(Space::Initial)].discard();
+        self.congestion.on_acked(rendus, maintenant);
+        self.sortie[rang_de(Space::Initial)] = Sortie::default();
+        self.enveloppes[rang_de(Space::Initial)].clear();
     }
 
     /// Compose un datagramme dans `out`, sur `place` octets au plus.
@@ -1134,19 +1201,24 @@ impl Connection {
 
     /// Ouvre un paquet et traite ses trames. Rend ce qu'il occupait.
     ///
-    /// `None` veut dire « on ne sait pas lire la suite » — et non « c'est une
-    /// faute ».
+    /// `None` veut dire « on ne sait pas où commence la suite » — et non « c'est
+    /// une faute ». Un paquet qu'on ne sait pas ouvrir mais dont la frontière se
+    /// lit rend cette frontière, et le parcours continue (§12.2, voir
+    /// `on_datagram`).
     fn un_paquet(&mut self, reste: &mut [u8], maintenant: u64) -> Result<Option<usize>, Error> {
         let Ok(arrivee) = Incoming::read(reste, self.local.len()) else {
             return Ok(None);
         };
+        // §12.2 : où commence le paquet suivant, lu AVANT toute tentative
+        // d'ouverture — c'est ce qui permet de passer outre celui-ci.
+        let suivant = arrivee.packet_len();
         let Some(niveau) = arrivee.kind().and_then(Level::of) else {
             return Ok(None);
         };
         // §8.3 de RFC 9001 : le `0-RTT` ne se sert pas, et nous ne l'offrons
-        // pas (C6).
+        // pas (C6). Il se jette, et le suivant se lit (§12.2).
         if niveau == Level::ZeroRtt {
-            return Ok(None);
+            return Ok(suivant);
         }
         // ── §7.2 : LE CLIENT APPREND L'IDENTIFIANT DU SERVEUR ───────────────
         //
@@ -1176,20 +1248,23 @@ impl Connection {
         let rang = rang_de(espace);
         let plus_grand = self.recus[rang].largest();
 
-        // **LES CLÉS D'ABORD, LE DÉCHIFFREMENT ENSUITE.** Un espace dont on n'a
-        // pas encore les clés fait s'arrêter le parcours : §5.7 de RFC 9001
+        // **LES CLÉS D'ABORD, LE DÉCHIFFREMENT ENSUITE.** Un paquet d'un espace
+        // dont on n'a pas — ou plus — les clés se jette : §5.7 de RFC 9001
         // permet de retenir ces paquets, mais retenir est de la mémoire offerte
-        // à qui en demande, et le pair réémettra.
+        // à qui en demande, et le pair réémettra. **LE SUIVANT SE LIT** (§12.2) :
+        // c'est typiquement le `Handshake` qu'un serveur coalesce derrière un
+        // `Initial` retransmis, quand le client a déjà jeté ses clés `Initial`.
+        // Un paquet qui ne se déchiffre pas se jette de même.
         let ouvert = match (rang, self.initiales_reception.as_ref()) {
             (0, Some(clefs)) => open_packet(reste, clefs, plus_grand, self.local.len()),
-            (0, None) => return Ok(None),
+            (0, None) => return Ok(suivant),
             _ => match self.dechiffrement[rang].as_ref() {
                 Some(clefs) => open_packet(reste, clefs, plus_grand, self.local.len()),
-                None => return Ok(None),
+                None => return Ok(suivant),
             },
         };
         let Ok(ouvert) = ouvert else {
-            return Ok(None);
+            return Ok(suivant);
         };
 
         // §12.4 : un paquet doit porter au moins une trame. Un paquet vide n'est
@@ -1226,16 +1301,21 @@ impl Connection {
         // en prend acte sans fermer : le pair réémettra, et les trous se
         // combleront.
         let _ = self.recus[rang].on_received(ouvert.number, sollicite, maintenant);
-        // §4.9.1 de RFC 9001 : un serveur jette ses clés `Initial` dès qu'il
-        // traite un paquet `Handshake` avec succès. Les garder laisserait
-        // ouverte une porte que personne n'a plus de raison d'emprunter.
-        if ouvert.kind == PacketKind::Long(LongKind::Handshake) {
-            self.initiales_emission = None;
-            self.initiales_reception = None;
-            let rendus = self.emis[rang_de(Space::Initial)].discard();
-            self.congestion.on_acked(rendus, maintenant);
-            self.sortie[rang_de(Space::Initial)] = Sortie::default();
-            self.enveloppes[rang_de(Space::Initial)].clear();
+        // §4.9.1 de RFC 9001 : « a server MUST discard Initial keys when it
+        // first successfully processes a Handshake packet ». Les garder
+        // laisserait ouverte une porte que personne n'a plus de raison
+        // d'emprunter.
+        //
+        // **LE SERVEUR SEULEMENT** — corrigé après la revue de sécurité du
+        // 2026-12-13. Le client, lui, les jette quand il ÉMET son
+        // premier `Handshake` (« a client MUST discard Initial keys when it first
+        // sends a Handshake packet », voir `emettre`). Les jeter ici, à la
+        // réception, lui faisait perdre l'acquittement `Initial` qu'il devait
+        // encore au serveur : celui-ci gardait son `Initial` en vol, le
+        // retransmettait, et le client ne pouvait plus le lire.
+        if matches!(self.role, Role::Server) && ouvert.kind == PacketKind::Long(LongKind::Handshake)
+        {
+            self.jeter_les_initiales(maintenant);
         }
         self.etat.on_packet_processed(espace, maintenant);
         Ok(Some(ouvert.total))

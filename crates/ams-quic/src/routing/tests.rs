@@ -398,3 +398,51 @@ fn un_en_tete_court_ne_porte_pas_d_adresse_de_retour() {
         "§17.3 : la forme courte n'a pas ce champ"
     );
 }
+
+/// **LA FRONTIÈRE DU PREMIER PAQUET SE LIT EN CLAIR** (§12.2).
+///
+/// C'est elle qui permet de passer au paquet suivant d'un datagramme sans
+/// savoir ouvrir celui-ci : le champ `Length` d'un en-tête long n'est pas
+/// protégé. Un en-tête court va jusqu'au bout ; un `Retry` et une négociation
+/// de version n'ont pas de longueur ; une longueur qui déborde ne dit rien.
+#[test]
+fn la_frontiere_du_premier_paquet_se_lit_en_clair() {
+    // `long` annonce 0x400 octets de numéro et de charge, derrière un en-tête
+    // de 18 octets pour un `Initial` (jeton vide) et de 17 pour un `Handshake`.
+    // D'où `fin`, la frontière : 18 + 0x400, et 17 + 0x400.
+    for (kind, fin) in [
+        (LongKind::Initial, 1_042_usize),
+        (LongKind::ZeroRtt, 1_041),
+        (LongKind::Handshake, 1_041),
+    ] {
+        let tient = long(kind, VERSION_1, 1_500);
+        assert_eq!(
+            lire(&tient).expect("lisible").packet_len(),
+            Some(fin),
+            "{kind:?}"
+        );
+        // Pile à la frontière : la borne est inclusive.
+        let pile = long(kind, VERSION_1, fin);
+        assert_eq!(
+            lire(&pile).expect("lisible").packet_len(),
+            Some(fin),
+            "{kind:?}"
+        );
+        // Un octet de moins : la longueur annoncée déborde du datagramme.
+        let deborde = long(kind, VERSION_1, fin.checked_sub(1).expect("positif"));
+        assert_eq!(
+            lire(&deborde).expect("lisible").packet_len(),
+            None,
+            "{kind:?}"
+        );
+    }
+    // Un en-tête court s'étend jusqu'au bout du datagramme (§17.3).
+    let bref = court(77);
+    assert_eq!(lire(&bref).expect("lisible").packet_len(), Some(77));
+    // Un `Retry` n'a pas de longueur (§17.2.5).
+    let retry = long(LongKind::Retry, VERSION_1, 64);
+    assert_eq!(lire(&retry).expect("lisible").packet_len(), None);
+    // Une négociation de version non plus (§17.2.1).
+    let negociation = long(LongKind::Initial, 0, 64);
+    assert_eq!(lire(&negociation).expect("lisible").packet_len(), None);
+}
