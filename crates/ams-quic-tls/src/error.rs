@@ -61,6 +61,12 @@ pub enum Reason {
     /// serait pire, puisque deux connexions différentes en dériveraient la même
     /// valeur.
     ExportImpossible,
+    /// Trop de paquets reçus ne se sont pas authentifiés (§6.6 de RFC 9001).
+    ///
+    /// « the endpoint MUST immediately close the connection with a connection
+    /// error of type AEAD_LIMIT_REACHED ». La connexion a déjà fermé d'elle-même
+    /// quand cette faute est rendue.
+    LimiteAeadAtteinte,
 }
 
 /// Une faute.
@@ -101,6 +107,7 @@ impl Error {
             Reason::BadParameters => {
                 ams_proto_quic::TransportError::TransportParameterError.value()
             }
+            Reason::LimiteAeadAtteinte => ams_proto_quic::TransportError::AeadLimitReached.value(),
             // La raison QUIC porte déjà le sien, et c'est celui-là qu'on écrit.
             Reason::Quic(raison) => raison.code().map_or(0x0a, ams_proto_quic_code),
         }
@@ -138,6 +145,7 @@ impl core::fmt::Display for Error {
             Reason::Quic(_) => "les niveaux de chiffrement ont été mal employés",
             Reason::PasEncoreDeFlux => "la poignée de main n'a pas encore ouvert les flux",
             Reason::ExportImpossible => "la poignée de main n'est pas terminée : rien à exporter",
+            Reason::LimiteAeadAtteinte => "la limite d'usage de l'AEAD est atteinte (§6.6)",
         };
         write!(f, "{quoi} — on ferme avec {:#06x}", self.close_code())
     }

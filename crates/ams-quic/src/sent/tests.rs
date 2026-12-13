@@ -102,6 +102,27 @@ fn un_paquet_d_acquittement_seul_n_est_pas_en_vol() {
     assert!(!acquis.eliciting);
 }
 
+/// **LE BOURRAGE PART AVEC LE PAQUET QUI LE PORTE** (revue de sécurité du
+/// 2026-12-13, M1).
+///
+/// Rattaché à un paquet en vol, il compte en vol et l'acquittement le rend ;
+/// un paquet hors du vol, ou absent, ne prend rien — rien ne le rendrait.
+#[test]
+fn le_bourrage_part_avec_le_paquet_qui_le_porte() {
+    let mut espace = Sent::new();
+    espace.on_sent(0, 1_000, 60, false, false).expect("place");
+    espace.on_sent(1, 1_000, 300, true, true).expect("place");
+    espace.on_padded(0, 840);
+    espace.on_padded(7, 840);
+    assert_eq!(espace.in_flight(), 300, "hors du vol ou absent : rien");
+    espace.on_padded(1, 840);
+    assert_eq!(espace.in_flight(), 1_140);
+
+    let acquis = espace.on_ack(&ack(1, 1), false).expect("lisible");
+    assert_eq!(acquis.bytes, 1_140, "le bourrage est rendu avec son paquet");
+    assert_eq!(espace.in_flight(), 0);
+}
+
 /// **RIEN N'EST PERDU TANT QUE RIEN N'EST ACQUITTÉ** (§A.10).
 ///
 /// Sans point de comparaison, « parti avant un paquet acquitté » n'a pas de

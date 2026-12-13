@@ -317,8 +317,15 @@ impl Client {
         self.a_pose_un_initial |= matches!(espace, Space::Initial);
         let rang = Self::rang(espace);
         let plan = match espace {
+            // §7.2 : le client adopte l'identifiant du serveur dès son premier
+            // `Initial` reçu. **C'EST CE QUI REND LA COALESCENCE HONNÊTE** :
+            // §12.2 veut une même destination pour tous les paquets d'un
+            // datagramme, et le serveur ignore ce qui suit un changement.
             Space::Initial => Plan::Initial {
-                destination: identifiant(&ORIGINE),
+                destination: match self.plus_grand[0] {
+                    Some(_) => identifiant(&LOCAL),
+                    None => identifiant(&ORIGINE),
+                },
                 source: identifiant(&CLIENT),
                 token: &[],
             },
@@ -4689,9 +4696,159 @@ fn un_paquet_qui_ne_se_dechiffre_pas_n_arrete_pas_le_parcours() {
         .expect("jeté, et non fatal");
 
     assert!(!serveur.is_closed());
+    assert_eq!(serveur.echecs_d_authentification, 1, "§6.6 : compté");
     assert_ne!(
         serveur.recus[0].largest(),
         avant,
         "l'`Initial` intact qui suit doit être lu (§12.2)"
     );
+}
+
+/// Les octets en vol que comptent les trois espaces de ce bout.
+fn en_vol_des_espaces(bout: &Connection) -> u64 {
+    bout.emis
+        .iter()
+        .map(ams_quic::Sent::in_flight)
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// **LA CONGESTION NE COMPTE QUE CE QUE L'ACQUITTEMENT RENDRA** (§2 et §A.5 de
+/// RFC 9002).
+///
+/// Après chaque datagramme émis, les octets en vol de la congestion égalent la
+/// somme de ceux des trois espaces ; une fois tout acquitté, ils tombent à zéro.
+///
+/// **AVANT LA CORRECTION** (seconde revue de sécurité du 2026-12-13, M1), la
+/// congestion comptait le datagramme entier, bourrage et paquets
+/// d'acquittement compris, alors que chaque paquet n'enregistrait que sa
+/// taille et que l'acquittement ne rendait que celle-là. Le `[Initial ACK,
+/// Handshake Finished]` du client, bourré à 1200 octets par §4.9.1, laissait
+/// ainsi un millier d'octets fantômes en vol — de même que le `ClientHello` et
+/// ses retransmissions —, et une fenêtre réduite à `MINIMUM_WINDOW` ne se
+/// rouvrait plus.
+#[test]
+fn la_congestion_ne_compte_que_ce_que_l_acquittement_rendra() {
+    let atelier = atelier("congestion-en-vol");
+    let (mut client, mut serveur, mut horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    // Le premier datagramme du `ClientHello` : 1200 octets, dont quelques-uns
+    // de bourrage. **LE BOURRAGE COMPTE EN VOL** — c'est de la place prise sur
+    // le chemin —, rattaché au paquet qui le précède.
+    assert_eq!(en_vol_des_espaces(&client), 1_200, "bourrage compris");
+    assert_eq!(client.congestion.in_flight(), en_vol_des_espaces(&client));
+    let mut place = vec![0_u8; 1500];
+    for _ in 0..40_u32 {
+        for vers_le_serveur in [true, false] {
+            let (de, vers) = match vers_le_serveur {
+                true => (&mut *client, &mut *serveur),
+                false => (&mut *serveur, &mut *client),
+            };
+            loop {
+                let ecrit = de.poll_transmit(&mut place, horloge).expect("émet");
+                if ecrit == 0 {
+                    break;
+                }
+                assert_eq!(
+                    de.congestion.in_flight(),
+                    en_vol_des_espaces(de),
+                    "après {ecrit} octets émis (client : {vers_le_serveur})"
+                );
+                let mut datagramme = place[..ecrit].to_vec();
+                vers.on_datagram(&mut datagramme, horloge).expect("lu");
+            }
+        }
+        horloge = horloge.saturating_add(30_000);
+        assert!(!client.on_timeout(horloge));
+        assert!(!serveur.on_timeout(horloge));
+    }
+    assert!(client.is_established() && serveur.is_established());
+    for bout in [&*client, &*serveur] {
+        assert_eq!(en_vol_des_espaces(bout), 0, "tout est acquitté");
+        assert_eq!(bout.congestion.in_flight(), 0, "rien de fantôme");
+    }
+}
+
+/// **M2 — §6.6 DE RFC 9001 : TROP DE PAQUETS QUI NE S'AUTHENTIFIENT PAS FONT
+/// FERMER.**
+///
+/// Seconde revue de sécurité du 2026-12-13 : depuis §12.2, le parcours continue
+/// après un paquet qui ne s'authentifie pas, et un tiers pouvait soumettre une
+/// falsification par paquet coalescé sans que rien n'en borne le nombre. Seuls
+/// les échecs d'authentification comptent : un paquet trop court pour être
+/// échantillonné n'a rien soumis à l'AEAD.
+#[test]
+fn la_limite_d_integrite_fait_fermer() {
+    let (_atelier, mut serveur, mut client, horloge) = etabli("limite-integrite");
+    let limite = serveur.limite_d_integrite();
+    assert_eq!(limite, 1 << 52, "AES-128-GCM négocié par défaut");
+
+    let mut abime = un_paquet_du_client(&mut client, &[0x01]);
+    let dernier = abime.len() - 1;
+    abime[dernier] ^= 0x01;
+    serveur.on_datagram(&mut abime, horloge).expect("jeté");
+    assert_eq!(serveur.echecs_d_authentification, 1);
+
+    // Trop court pour un échantillon : jeté, mais pas compté.
+    let mut court = std::vec![0x40_u8];
+    court.extend_from_slice(&LOCAL);
+    court.extend_from_slice(&[0, 0, 0]);
+    serveur.on_datagram(&mut court, horloge).expect("jeté");
+    assert_eq!(serveur.echecs_d_authentification, 1);
+
+    serveur.echecs_d_authentification = limite;
+    let mut abime = un_paquet_du_client(&mut client, &[0x01]);
+    let dernier = abime.len() - 1;
+    abime[dernier] ^= 0x01;
+    let faute = serveur
+        .on_datagram(&mut abime, horloge)
+        .expect_err("§6.6 : la limite d'intégrité est franchie");
+    assert_eq!(faute.reason(), Reason::LimiteAeadAtteinte);
+    assert_eq!(faute.close_code(), 0x0f, "AEAD_LIMIT_REACHED");
+
+    // §6.6 : « immediately close the connection […] and not process any more
+    // packets ». La connexion a fermé d'elle-même, et un paquet valide n'est
+    // plus lu.
+    assert_eq!(serveur.etat.state(), ams_quic::State::Closing);
+    assert_eq!(serveur.fermeture, Some(0x0f));
+    let avant = serveur.recus[2].largest();
+    let mut valide = un_paquet_du_client(&mut client, &[0x01]);
+    serveur
+        .on_datagram(&mut valide, horloge)
+        .expect("en fermeture, rien ne se lit");
+    assert_eq!(serveur.recus[2].largest(), avant, "non lu");
+}
+
+/// **§12.2 : UN AUTRE IDENTIFIANT DE DESTINATION ARRÊTE LE PARCOURS** (seconde
+/// revue de sécurité du 2026-12-13, m1).
+///
+/// « Receivers SHOULD ignore any subsequent packets with a different
+/// Destination Connection ID than the first packet in the datagram. » Un
+/// `0-RTT` adressé ailleurs ouvre le datagramme ; le `1-RTT` authentique qui le
+/// suit est ignoré. Le même `1-RTT` derrière un `0-RTT` qui nous est adressé
+/// est lu : c'est bien l'identifiant qui arrête, et non le `0-RTT`.
+#[test]
+fn un_autre_identifiant_de_destination_arrete_le_parcours() {
+    for (destination, lu) in [(&ORIGINE, false), (&LOCAL, true)] {
+        let (_atelier, mut serveur, mut client, horloge) = etabli("autre-identifiant");
+        let avant = serveur.recus[2].largest();
+        let mut datagramme = std::vec![0xd1_u8, 0, 0, 0, 1];
+        datagramme.push(u8::try_from(destination.len()).expect("huit"));
+        datagramme.extend_from_slice(destination);
+        datagramme.push(u8::try_from(CLIENT.len()).expect("quatre"));
+        datagramme.extend_from_slice(&CLIENT);
+        datagramme.push(20);
+        datagramme.extend_from_slice(&[0x5a_u8; 20]);
+        client.poser(&mut datagramme, Space::Application, &[0x01]);
+
+        serveur
+            .on_datagram(&mut datagramme, horloge)
+            .expect("ignoré, et non fatal");
+
+        assert!(!serveur.is_closed());
+        assert_eq!(serveur.echecs_d_authentification, 0);
+        assert_eq!(
+            serveur.recus[2].largest() != avant,
+            lu,
+            "derrière un `0-RTT` vers {destination:02x?}"
+        );
+    }
 }

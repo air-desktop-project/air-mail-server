@@ -331,6 +331,33 @@ impl Sent {
         Ok(())
     }
 
+    /// Le datagramme qui portait ce paquet a été bourré derrière lui (§14.1 de
+    /// RFC 9000).
+    ///
+    /// # LE BOURRAGE APPARTIENT AU DERNIER PAQUET QUI SOLLICITE
+    ///
+    /// Les octets nuls posés derrière le dernier paquet d'un datagramme ne
+    /// sont dans aucun paquet : rien ne les acquitte. Les compter en vol sans
+    /// les rattacher à un paquet les y laisserait à jamais — c'est ce que la
+    /// revue de sécurité du 2026-12-13 a relevé (M1), un millier d'octets
+    /// fantômes par datagramme bourré. Rattachés au paquet `numero`, ils
+    /// partent avec lui : acquittés, perdus ou jetés.
+    ///
+    /// **UN PAQUET ABSENT OU HORS DU VOL NE PREND RIEN** : un paquet qui
+    /// n'est pas en vol ne sera jamais rendu, et ses octets de bourrage pas
+    /// davantage — l'appelant ne doit donc pas les compter.
+    pub fn on_padded(&mut self, numero: u64, octets: u64) {
+        if let Some(paquet) = self
+            .paquets
+            .iter_mut()
+            .flatten()
+            .find(|paquet| paquet.numero == numero && paquet.en_vol)
+        {
+            paquet.octets = paquet.octets.saturating_add(octets);
+            self.en_vol = self.en_vol.saturating_add(octets);
+        }
+    }
+
     /// Un `ACK` est arrivé (§A.7).
     ///
     /// # LES INTERVALLES SE LISENT UNE FOIS, ET ON EN GARDE LE PLUS PETIT
