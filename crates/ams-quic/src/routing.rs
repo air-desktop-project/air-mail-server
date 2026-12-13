@@ -164,6 +164,29 @@ pub struct Incoming {
     /// que c'est lui que le réseau transporte et lui qui sert de mesure à
     /// l'anti-amplification.
     datagram: usize,
+    /// Ce que le PREMIER PAQUET occupe, depuis le début du datagramme — `None`
+    /// quand on ne peut pas le savoir.
+    ///
+    /// **C'EST CE QUI PERMET DE PASSER AU SUIVANT SANS SAVOIR OUVRIR CELUI-CI**
+    /// (§12.2). Le champ `Length` d'un en-tête long n'est pas protégé (§5.4 de
+    /// RFC 9001 ne masque que le numéro de paquet et les bits bas du premier
+    /// octet) : la frontière se lit en clair. Un en-tête court s'étend jusqu'au
+    /// bout du datagramme (§17.3). `None` pour un `Retry` et une négociation de
+    /// version, qui n'ont pas de longueur et ne peuvent être suivis de rien, et
+    /// pour une longueur qui dépasse le datagramme.
+    ///
+    /// **INVÉRIFIÉ, COMME LE RESTE** : un menteur choisit cette longueur. Elle ne
+    /// sert qu'à savoir où lire ensuite, jamais à croire ce qu'on y lit.
+    packet: Option<usize>,
+}
+
+/// Où s'arrête un paquet à en-tête long dont le numéro commence à `debut` et
+/// qui annonce `longueur` octets — s'il tient dans les `taille` du datagramme.
+fn etendue(debut: usize, longueur: u64, taille: usize) -> Option<usize> {
+    usize::try_from(longueur)
+        .ok()
+        .and_then(|longueur| debut.checked_add(longueur))
+        .filter(|fin| *fin <= taille)
 }
 
 impl Incoming {
@@ -190,6 +213,7 @@ impl Incoming {
                 destination: court.destination(),
                 source: ConnectionId::EMPTY,
                 datagram: taille,
+                packet: Some(taille),
             });
         }
         // **UN EN-TÊTE QU'ON NE SAIT PAS LIRE SE JETTE, MÊME POUR NÉGOCIER.**
@@ -197,22 +221,24 @@ impl Incoming {
         // reçu ; on ne peut pas les renvoyer si on ne sait pas les lire. Une
         // version future dont les identifiants dépasseraient vingt octets
         // tomberait ici — c'est une limite, et elle est écrite.
-        let (kind, version, destination, source) = match parse_long(datagram) {
+        let (kind, version, destination, source, packet) = match parse_long(datagram) {
             Ok(Long::Numbered(entete)) => (
                 Some(PacketKind::Long(entete.kind())),
                 entete.version(),
                 entete.destination(),
                 entete.source(),
+                etendue(entete.number_offset(), entete.length(), taille),
             ),
             Ok(Long::Retry(retry)) => (
                 Some(PacketKind::Long(LongKind::Retry)),
                 VERSION_1,
                 retry.destination,
                 retry.source,
+                None,
             ),
             // §17.2.1 : pas de type, parce qu'il n'y en a pas.
             Ok(Long::Negotiation(negociation)) => {
-                (None, 0, negociation.destination, negociation.source)
+                (None, 0, negociation.destination, negociation.source, None)
             }
             Err(_) => return Err(Discard::NotAPacket),
         };
@@ -222,6 +248,7 @@ impl Incoming {
             destination,
             source,
             datagram: taille,
+            packet,
         })
     }
 
@@ -259,6 +286,14 @@ impl Incoming {
     #[must_use]
     pub const fn datagram_len(&self) -> usize {
         self.datagram
+    }
+
+    /// Ce que le premier paquet occupe, depuis le début du datagramme : là où
+    /// commence le suivant (§12.2). `None` quand on ne peut pas le savoir —
+    /// voir le champ.
+    #[must_use]
+    pub const fn packet_len(&self) -> Option<usize> {
+        self.packet
     }
 
     /// Ce datagramme peut-il porter une nouvelle connexion (§14.1) ?

@@ -493,6 +493,28 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > `sous_une_fenetre_fermee_le_crypto_attend` (le `CRYPTO` reste retenu hors fenêtre),
 > `sous_la_borne_d_amplification_un_acquittement_tu_ne_reveille_pas` et
 > `en_draining_l_acquittement_du_ne_reveille_pas`.
+>
+> **0.2.75 (2026-12-13) — sous pertes, une poignée de main restait bloquée
+> jusqu'au délai d'inactivité.** Deux écarts relevés par la revue de sécurité, et
+> qui se combinaient. **RFC 9000 § 12.2** : un paquet qu'on ne savait pas ouvrir
+> arrêtait le parcours du datagramme, alors que la RFC exige de « process the
+> remaining packets » ; le champ `Length` d'un en-tête long étant en clair,
+> `Incoming::packet_len` rend désormais la frontière du suivant, et un paquet sans
+> clés, en `0-RTT` ou qui ne se déchiffre pas est sauté, non plus terminal.
+> **RFC 9001 § 4.9.1** : le client jetait ses clés `Initial` au premier `Handshake`
+> *reçu* ; il les jette maintenant au premier `Handshake` *émis*, après avoir posé
+> l'acquittement `Initial` qu'il doit encore — et `poll_transmit` passe enfin
+> `Space::Handshake` à `State::on_packet_sent`, dont la branche client ne
+> s'exécutait jamais. Combinés, ils faisaient ignorer au client chaque sondage
+> `[Initial, Handshake]` du serveur. Défendu par
+> `sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage` (bout en bout, pertes
+> choisies, inactivité de 10 s : avant, rien n'aboutissait ; après, la poignée
+> aboutit au premier sondage), `le_client_garde_ses_clefs_initiales_jusqu_a_son_premier_handshake`,
+> `un_paquet_qu_on_ne_sait_pas_ouvrir_n_arrete_pas_le_parcours`,
+> `un_paquet_qui_ne_se_dechiffre_pas_n_arrete_pas_le_parcours` et
+> `la_frontiere_du_premier_paquet_se_lit_en_clair` ; chacun échoue sans la
+> correction qu'il garde. Le PTO anti-interblocage du client (RFC 9002 § 6.2.2.1)
+> n'est **pas** armé : ce scénario se débloque sans lui.
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau
