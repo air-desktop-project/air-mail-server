@@ -220,3 +220,27 @@ fn le_seuil_de_temps_voit_le_dernier_paquet() {
     // Mais passé le seuil de temps, il est perdu.
     assert!(is_lost(9, 1_000, 10, 1_000_u64.saturating_add(seuil), &rtt));
 }
+
+/// **UN ESPACE JETÉ SORT DU VOL SANS TOUCHER À LA FENÊTRE** (§6.4 et §A.11 de
+/// RFC 9002 ; revue de sécurité du 2026-12-13, m-a).
+///
+/// Acquitter les mêmes octets ferait croître la fenêtre en démarrage lent ; les
+/// jeter ne la change pas, et ne divise rien non plus.
+#[test]
+fn un_espace_jete_sort_du_vol_sans_toucher_a_la_fenetre() {
+    let mut controle = Congestion::new();
+    controle.on_sent(3_600);
+    let avant = controle;
+    controle.on_discarded(2_400);
+    assert_eq!(controle.in_flight(), 1_200);
+    assert_eq!(
+        controle.window(),
+        avant.window(),
+        "ni croissance, ni division"
+    );
+    assert!(controle.in_slow_start());
+    // Au-delà du vol : rien de négatif.
+    controle.on_discarded(5_000);
+    assert_eq!(controle.in_flight(), 0);
+    assert_eq!(controle.window(), INITIAL_WINDOW);
+}

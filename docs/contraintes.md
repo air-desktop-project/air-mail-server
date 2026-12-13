@@ -530,9 +530,28 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > SHOULD) : un paquet dont l'identifiant de destination diffère de celui du
 > premier arrête le parcours. Défendus par
 > `la_congestion_ne_compte_que_ce_que_l_acquittement_rendra`,
-> `le_bourrage_part_avec_le_paquet_qui_le_porte`, `la_limite_d_integrite_fait_fermer`
-> et `un_autre_identifiant_de_destination_arrete_le_parcours`, chacun avec sa
-> contre-épreuve.
+> `la_limite_d_integrite_fait_fermer` et
+> `un_autre_identifiant_de_destination_arrete_le_parcours`, qui ont chacun leur
+> contre-épreuve (une variante du code qui le fait échouer), et par l'essai
+> unitaire `le_bourrage_part_avec_le_paquet_qui_le_porte` (`ams-quic`), qui n'en a
+> pas.
+>
+> Une contre-revue a fait ajouter, toujours dans 0.2.75 : **m-a** — jeter
+> l'espace `Initial` « acquittait » ses octets en vol, ce qui faisait croître la
+> fenêtre en démarrage lent (aggravé par M1 : le bourrage passait par là) ;
+> `Congestion::on_discarded` les retire du vol sans toucher à la fenêtre
+> (RFC 9002 § 6.4, § A.11). Défendu par
+> `jeter_un_espace_vide_son_vol_sans_toucher_a_la_fenetre` et
+> `un_espace_jete_sort_du_vol_sans_toucher_a_la_fenetre` (`ams-proto-quic`) ; le
+> premier a sa contre-épreuve (retour à `on_acked`), le second non. **m-e** :
+> `un_paquet_bourre_perdu_rend_ses_octets_et_rien_de_plus` (contre-épreuve :
+> compter le datagramme entier) et
+> `un_initial_qui_ne_fait_qu_acquitter_ne_met_rien_en_vol` (contre-épreuve :
+> compter le datagramme entier sans la garde « sollicite »). **m-c** : le
+> commentaire de `HandshakeDone` affirmait que les clés `Handshake` partaient à la
+> confirmation (§ 4.9.2 de RFC 9001) ; elles ne sont jamais remises à `None`. Le
+> commentaire dit désormais ce que fait le code ; **le comportement n'est pas
+> corrigé**.
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau

@@ -5001,3 +5001,134 @@ fn un_autre_identifiant_de_destination_arrete_le_parcours() {
         );
     }
 }
+
+/// **m-a — JETER UN ESPACE NE TOUCHE PAS À LA FENÊTRE** (§6.4 et §A.11 de
+/// RFC 9002 ; contre-revue de sécurité du 2026-12-13).
+///
+/// Le client a son `ClientHello` en vol dans l'espace `Initial`. Jeter l'espace
+/// retire ces octets du vol, et la fenêtre reste ce qu'elle était. La version
+/// précédente les « acquittait » : en démarrage lent, la fenêtre grandissait
+/// d'autant, pour des octets que personne n'a reçus.
+#[test]
+fn jeter_un_espace_vide_son_vol_sans_toucher_a_la_fenetre() {
+    let atelier = atelier("jeter-un-espace");
+    let (mut client, _serveur, _horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    let fenetre = client.congestion.window();
+    let en_vol = client.emis[0].in_flight();
+    assert!(en_vol >= 1_200, "le `ClientHello` est en vol : {en_vol}");
+    assert_eq!(client.congestion.in_flight(), en_vol);
+
+    client.jeter_les_initiales();
+
+    assert_eq!(client.emis[0].in_flight(), 0, "l'espace est vide");
+    assert_eq!(client.congestion.in_flight(), 0, "sorti du vol");
+    assert_eq!(
+        client.congestion.window(),
+        fenetre,
+        "la fenêtre n'a pas bougé"
+    );
+}
+
+/// Vérifie qu'un bout compte en vol exactement ce que ses espaces retiennent.
+fn vol_exact(bout: &Connection, quand: &str) {
+    assert_eq!(
+        bout.congestion.in_flight(),
+        en_vol_des_espaces(bout),
+        "{quand}"
+    );
+}
+
+/// **m-e — UN PAQUET BOURRÉ DÉCLARÉ PERDU REND SES OCTETS, ET RIEN DE PLUS**
+/// (contre-revue de sécurité du 2026-12-13).
+///
+/// Le troisième datagramme du client — `[Initial ACK, Handshake Finished]`,
+/// bourré à 1200 octets, le bourrage rattaché au `Handshake` — se perd. Le
+/// client le sonde, le serveur acquitte la sonde, et le `Handshake` d'origine
+/// est déclaré perdu. À chaque étape — émission, réception, échéance —, les
+/// octets en vol de la congestion égalent la somme exacte de ce que retiennent
+/// les espaces ; à la fin, zéro.
+#[test]
+fn un_paquet_bourre_perdu_rend_ses_octets_et_rien_de_plus() {
+    let atelier = atelier("bourre-perdu");
+    let (mut client, mut serveur, mut horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    let mut place = vec![0_u8; 1500];
+    // Le `ClientHello` est le premier datagramme du client.
+    let mut rangs = [1_u32, 0_u32];
+    let mut perte_constatee = false;
+    let mut fini = false;
+    for _ in 0..200_u32 {
+        for vers_le_serveur in [true, false] {
+            let (de, vers, rang) = match vers_le_serveur {
+                true => (&mut *client, &mut *serveur, &mut rangs[0]),
+                false => (&mut *serveur, &mut *client, &mut rangs[1]),
+            };
+            loop {
+                let ecrit = de.poll_transmit(&mut place, horloge).expect("émet");
+                if ecrit == 0 {
+                    break;
+                }
+                vol_exact(de, "après émission");
+                *rang = rang.saturating_add(1);
+                if vers_le_serveur && *rang == 3 {
+                    assert_eq!(ecrit, 1_200, "le datagramme perdu est bourré");
+                    continue;
+                }
+                let mut datagramme = place[..ecrit].to_vec();
+                vers.on_datagram(&mut datagramme, horloge).expect("lu");
+                vol_exact(vers, "après réception");
+            }
+        }
+        perte_constatee |= !client.congestion.in_slow_start();
+        fini = client.is_established()
+            && serveur.is_established()
+            && en_vol_des_espaces(&client) == 0
+            && en_vol_des_espaces(&serveur) == 0;
+        if fini {
+            break;
+        }
+        let prochain = client
+            .deadline(horloge)
+            .into_iter()
+            .chain(serveur.deadline(horloge))
+            .min()
+            .expect("une échéance");
+        horloge = prochain.max(horloge.saturating_add(1));
+        assert!(!client.on_timeout(horloge));
+        assert!(!serveur.on_timeout(horloge));
+        vol_exact(&client, "après échéance");
+        vol_exact(&serveur, "après échéance");
+    }
+    assert!(perte_constatee, "le client a déclaré une perte (§7.3.2)");
+    assert!(fini, "tout est acquitté");
+    assert_eq!(client.congestion.in_flight(), 0);
+    assert_eq!(serveur.congestion.in_flight(), 0);
+}
+
+/// **m-e — UN `Initial` QUI NE FAIT QU'ACQUITTER, BOURRÉ, NE MET RIEN EN VOL**
+/// (contre-revue de sécurité du 2026-12-13).
+///
+/// §14.1 bourre tout datagramme du client portant un `Initial`, même celui qui
+/// ne fait qu'acquitter. Aucun paquet n'y sollicite : le bourrage n'a pas de
+/// paquet où se rattacher (`composer`, `dernier` vide), et rien n'entre en vol.
+#[test]
+fn un_initial_qui_ne_fait_qu_acquitter_ne_met_rien_en_vol() {
+    let atelier = atelier("initial-acquitte");
+    let (mut client, mut serveur, horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    livrer(&mut client, &mut serveur, horloge);
+    let mut place = vec![0_u8; 1500];
+    let ecrit = serveur.poll_transmit(&mut place, horloge).expect("émet");
+    let mut seul = seul_l_initial(&place[..ecrit]);
+    client.on_datagram(&mut seul, horloge).expect("lu");
+    assert!(client.recus[0].owes_ack());
+    let avant = client.congestion.in_flight();
+
+    let ecrit = client.poll_transmit(&mut place, horloge).expect("émet");
+
+    assert_eq!(ecrit, 1_200, "bourré (§14.1)");
+    assert_eq!(
+        composition(&place[..ecrit]),
+        std::vec![PacketKind::Long(LongKind::Initial)]
+    );
+    assert_eq!(client.congestion.in_flight(), avant, "rien de neuf en vol");
+    vol_exact(&client, "après l'acquittement seul");
+}
