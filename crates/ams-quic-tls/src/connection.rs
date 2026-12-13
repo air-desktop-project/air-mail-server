@@ -899,10 +899,29 @@ impl Connection {
         let mut ecrit = 0_usize;
         let mut porte_un_initial = false;
         let mut sollicite = false;
+        let mut a_bourrer = false;
         // §12.2 : « Coalescing packets in order of increasing encryption levels
         // […] makes it more likely that the receiver will be able to process all
         // the packets in a single pass. »
         for espace in [Space::Initial, Space::Handshake, Space::Application] {
+            // §14.1 : « a client MUST expand the payload of all UDP datagrams
+            // carrying Initial packets to at least […] 1200 bytes », et un
+            // serveur, ceux qui portent un `Initial` sollicitant. **ON LE DÉCIDE
+            // AVANT LE `1-RTT`, ET UN DATAGRAMME À BOURRER N'EN PORTE PAS** : un
+            // paquet à en-tête court n'a pas de champ de longueur (§17.3), sa
+            // charge va jusqu'au bout du datagramme, et un bourrage posé
+            // derrière entrerait dans son chiffré — le pair ne pourrait plus
+            // l'authentifier. Le `1-RTT` attend le datagramme suivant.
+            //
+            // Côté serveur, on bourre dès qu'un `Initial` voyage avec quelque
+            // chose qui sollicite, même si c'est le `Handshake` : c'est plus que
+            // §14.1 ne demande, jamais moins, et toujours borné par `place`.
+            if espace == Space::Application {
+                a_bourrer = porte_un_initial && (matches!(self.role, Role::Client) || sollicite);
+                if a_bourrer {
+                    break;
+                }
+            }
             let reste = out.get_mut(ecrit..place).unwrap_or_default();
             let Some((avance, elicite)) = self.un_envoi(espace, reste, maintenant) else {
                 continue;
@@ -915,8 +934,7 @@ impl Connection {
             return Ok(0);
         }
 
-        // §14.1 : « a server MUST expand the payload of all UDP datagrams
-        // carrying ack-eliciting Initial packets to at least […] 1200 bytes. »
+        // §14.1, décidé plus haut (`a_bourrer`), avant le `1-RTT`.
         //
         // **LE BOURRAGE SE MET DERRIÈRE, EN OCTETS NULS.** §19.1 : le type zéro
         // est `PADDING`, et un paquet à en-tête long dit sa propre longueur —
@@ -929,14 +947,15 @@ impl Connection {
         // octets, un sondage `Initial` la franchissait — 4800 octets émis pour
         // 1469 reçus, sur une adresse jamais validée. C'est ce qui fait d'un
         // serveur un amplificateur. `un_envoi` garantit désormais qu'un
-        // `Initial` ne sollicite que si `place` atteint 1200 : le bourrage
-        // borné à `place` atteint donc toujours le plancher quand §14.1 l'exige.
-        if porte_un_initial && sollicite && ecrit < INITIAL_DATAGRAM_OCTETS_MIN {
-            // `ecrit` est inférieur au plancher, et `cible` ne dépasse ni
-            // `place` ni donc le tampon : la découpe tient, et une garde y
-            // serait morte.
+        // `Initial` ne sollicite — et qu'un client n'en émet — que si `place`
+        // atteint 1200 : le bourrage borné à `place` atteint donc le plancher
+        // quand §14.1 l'exige. Quand seul le `Handshake` sollicite à côté d'un
+        // `Initial` qui acquitte, sous le plancher, c'est `place` qui borne.
+        if a_bourrer && ecrit < INITIAL_DATAGRAM_OCTETS_MIN {
             let cible = min(INITIAL_DATAGRAM_OCTETS_MIN, place);
-            out[ecrit.min(cible)..cible].fill(0);
+            out.get_mut(ecrit.min(cible)..cible)
+                .unwrap_or_default()
+                .fill(0);
             ecrit = ecrit.max(cible);
         }
 
@@ -955,10 +974,12 @@ impl Connection {
         if sollicite {
             self.congestion.on_sent(octets);
         }
-        // **LE SONDAGE N'EST FAIT QUE S'IL A SOLLICITÉ.** Un `Initial` à qui la
-        // place refuse ses 1200 octets ne porte que des acquittements (voir
-        // `un_envoi`) : le sondage attend alors que le budget se rouvre, plutôt
-        // que de se croire fait.
+        // **LE SONDAGE N'EST FAIT QUE SI LE DATAGRAMME A SOLLICITÉ** — par
+        // n'importe lequel de ses paquets : un `PING` en `Handshake` le fait
+        // aussi bien qu'un `Initial`. Sous le plancher, l'`Initial` ne porte que
+        // des acquittements (voir `un_envoi`) ; si rien d'autre ne sollicite
+        // dans le datagramme, le sondage reste dû et attend que la place se
+        // rouvre, plutôt que de se croire fait.
         if sollicite {
             self.sonder = false;
         }
@@ -1829,6 +1850,12 @@ impl Connection {
         // `Initial` est le premier espace du datagramme : `out` est donc toute
         // la place.
         let bride = espace == Space::Initial && out.len() < INITIAL_DATAGRAM_OCTETS_MIN;
+        // **CÔTÉ CLIENT, PAS D'`INITIAL` DU TOUT SOUS LE PLANCHER** : §14.1 lui
+        // fait bourrer même celui qui ne fait qu'acquitter, et la place ne le
+        // permet pas. L'acquittement attend le datagramme suivant.
+        if bride && matches!(self.role, Role::Client) {
+            return None;
+        }
 
         // §13.2 : l'`ACK` d'abord. Il ne sollicite rien, et le placer devant
         // garantit qu'il part même si la charge est pleine.

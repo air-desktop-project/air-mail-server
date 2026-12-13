@@ -458,8 +458,20 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > octets** : en dessous, il ne porte que l'`ACK` (et une éventuelle fermeture),
 > et le `CRYPTO` comme le sondage attendent que le budget se rouvre. Défendu par
 > `le_bourrage_ne_franchit_pas_la_borne_d_amplification` et
-> `sous_le_plancher_l_initial_ne_porte_que_des_acquittements`
+> `sous_le_plancher_l_initial_ne_porte_que_des_acquittements`,
+> `sous_le_plancher_le_bourrage_reste_borne_par_la_place` et
+> `sous_la_bride_le_sondage_reste_du`
 > (`crates/ams-quic-tls/src/connection/tests.rs`).
+>
+> **Côté client, § 14.1 n'était pas tenu non plus** : il bourre *tout* datagramme
+> portant un `Initial`, même celui qui ne fait qu'acquitter, et notre client
+> acquittait l'`Initial` du serveur dans un datagramme de 43 octets. Depuis
+> 0.2.73, un datagramme client qui porte un `Initial` fait 1200 octets, et sous ce
+> plancher le client n'émet pas d'`Initial` du tout (`un_client_bourre_meme_l_initial_qui_acquitte`,
+> `un_client_n_emet_aucun_initial_sous_le_plancher`). Un datagramme à bourrer ne
+> porte plus de paquet `1-RTT`, dont le chiffré absorberait le bourrage (§ 17.3) —
+> garde reprise d'Air, **qu'aucun essai ne fait échouer quand on la retire** :
+> seule la couverture la tient.
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau
