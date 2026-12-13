@@ -98,7 +98,7 @@ exclude = ["fuzz"]
 # Version en LOCKSTEP : toutes les crates du workspace la partagent via
 # `version.workspace = true`. Un seul numéro à incrémenter par release, donc
 # aucune dérive possible entre les paquets.
-version = "0.2.73"
+version = "0.2.74"
 edition = "2024"
 # Égale au `channel` de `rust-toolchain.toml`. Les deux doivent bouger ensemble :
 # ce champ fait échouer le build avec un message clair si quelqu'un compile avec
@@ -178,7 +178,7 @@ ams-sasl = { path = "crates/ams-sasl", version = "0.2.45" }
 ams-spf = { path = "crates/ams-spf", version = "0.2.45" }
 ams-session = { path = "crates/ams-session", version = "0.2.45" }
 ams-store = { path = "crates/ams-store", version = "0.2.45" }
-ams-tls-systeme = { path = "crates/ams-tls-systeme", version = "0.2.73" }
+ams-tls-systeme = { path = "crates/ams-tls-systeme", version = "0.2.74" }
 
 #
 # LES DÉPENDANCES EXTERNES n'entrent qu'au moment où une crate les consomme.

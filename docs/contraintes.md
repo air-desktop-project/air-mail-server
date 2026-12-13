@@ -470,8 +470,28 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > plancher le client n'émet pas d'`Initial` du tout (`un_client_bourre_meme_l_initial_qui_acquitte`,
 > `un_client_n_emet_aucun_initial_sous_le_plancher`). Un datagramme à bourrer ne
 > porte plus de paquet `1-RTT`, dont le chiffré absorberait le bourrage (§ 17.3) —
-> garde reprise d'Air, **qu'aucun essai ne fait échouer quand on la retire** :
-> seule la couverture la tient.
+> garde reprise d'Air. Jusqu'à 0.2.74, **aucun essai ne la faisait échouer quand
+> on la retirait** et seule la couverture la tenait ; depuis,
+> `un_datagramme_bourre_s_ouvre_en_entier_chez_le_pair` ouvre chaque paquet du
+> datagramme avec les clés du pair et vérifie que seul du bourrage suit le dernier.
+>
+> **0.2.74 (2026-12-13) — un acquittement dû faisait tourner l'appelant à vide.**
+> Un client qui devait un `ACK` `Initial` sous une fenêtre de congestion de moins
+> de 1200 octets n'émettait aucun `Initial` (§ 14.1 bourre même celui qui
+> n'acquitte que) ; l'acquittement restait dû, son échéance restait passée, et
+> `deadline` rendait `maintenant` sans fin jusqu'au sondage — 200 000 réveils sans
+> émission comptés par la revue de sécurité. Deux corrections. **RFC 9002 § 7** :
+> ce qui ne sollicite pas ne compte pas en vol ; quand la fenêtre a réduit la place
+> et que rien n'a pu partir, `poll_transmit` recompose en ne posant que l'`ACK` et
+> la fermeture, à la place hors fenêtre — § 8.1 borne toujours le serveur, et
+> l'`Initial` du client part toujours bourré à 1200 octets. **`deadline`** ignore
+> l'échéance d'un acquittement que le dernier `poll_transmit` a dû taire (budget de
+> § 8.1 trop court pour un paquet, état `Draining`), jusqu'au prochain datagramme
+> reçu. Défendu par `sous_une_fenetre_fermee_le_client_acquitte_son_initial`,
+> `sous_une_fenetre_fermee_le_serveur_n_emet_que_l_acquittement`,
+> `sous_une_fenetre_fermee_la_fermeture_part`,
+> `sous_la_borne_d_amplification_un_acquittement_tu_ne_reveille_pas` et
+> `en_draining_l_acquittement_du_ne_reveille_pas`.
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau
