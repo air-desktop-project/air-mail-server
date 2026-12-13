@@ -4471,3 +4471,47 @@ fn un_datagramme_bourre_s_ouvre_en_entier_chez_le_pair() {
         "derrière le Handshake, rien que du bourrage : aucun paquet 1-RTT"
     );
 }
+
+/// **SOUS UNE FENÊTRE FERMÉE, LE `CRYPTO` ATTEND, DANS CHAQUE ESPACE.**
+///
+/// Le serveur vient de lire le `ClientHello` : il doit un `ACK` `Initial`, et
+/// son `ServerHello` comme son vol `Handshake` attendent. La fenêtre est
+/// fermée : l'acquittement passe outre, et rien d'autre — le `CRYPTO`
+/// sollicite, et la fenêtre le borne. Sans la retenue du `CRYPTO` en mode
+/// restreint (`retenu`), le `ServerHello` et le vol `Handshake` partaient avec
+/// l'acquittement, hors fenêtre.
+#[test]
+fn sous_une_fenetre_fermee_le_crypto_attend() {
+    let (_atelier, mut serveur, _client, horloge) = apres_le_client_hello("fenetre-crypto");
+    assert!(serveur.recus[0].owes_ack());
+    let (initial_avant, initial_attente) = serveur.sortie[0].en_attente();
+    let (poignee_avant, poignee_attente) = serveur.sortie[1].en_attente();
+    assert!(!initial_attente.is_empty(), "le ServerHello attend");
+    assert!(!poignee_attente.is_empty(), "le vol Handshake attend");
+    fenetre_pleine(&mut serveur);
+
+    let tard = horloge + super::ACQUITTEMENT_MAX_US + 1;
+    let (vides, emis) = reveils_a_vide(&mut serveur, tard, 1_000);
+    assert_eq!(vides, 0, "aucun réveil à vide");
+    assert_eq!(emis.len(), 1, "un seul datagramme : l'acquittement");
+    assert!(!serveur.recus[0].owes_ack(), "l'ACK est parti");
+    let datagramme = emis.first().expect("un datagramme");
+    assert!(commence_par_un_initial(datagramme));
+    assert!(
+        datagramme.len() < 1_200,
+        "un Initial qui ne sollicite pas n'est pas bourré"
+    );
+    assert_eq!(
+        serveur.sortie[0].en_attente().0,
+        initial_avant,
+        "le ServerHello attend toujours"
+    );
+    assert_eq!(
+        serveur.sortie[1].en_attente().0,
+        poignee_avant,
+        "le vol Handshake attend toujours"
+    );
+    assert_eq!(serveur.emis[0].in_flight(), 0);
+    assert_eq!(serveur.emis[1].in_flight(), 0);
+    assert_eq!(serveur.congestion.available(), 0);
+}

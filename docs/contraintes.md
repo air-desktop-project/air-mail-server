@@ -490,6 +490,7 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > reçu. Défendu par `sous_une_fenetre_fermee_le_client_acquitte_son_initial`,
 > `sous_une_fenetre_fermee_le_serveur_n_emet_que_l_acquittement`,
 > `sous_une_fenetre_fermee_la_fermeture_part`,
+> `sous_une_fenetre_fermee_le_crypto_attend` (le `CRYPTO` reste retenu hors fenêtre),
 > `sous_la_borne_d_amplification_un_acquittement_tu_ne_reveille_pas` et
 > `en_draining_l_acquittement_du_ne_reveille_pas`.
 
