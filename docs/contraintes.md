@@ -448,6 +448,19 @@ ce « reçu ». Sans lui, un attaquant obtiendrait trois fois un tout petit
 datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 `ams_quic::Connection` (`send_budget`, `amplification_limited`), écrite plus tôt.
 
+> **0.2.73 (2026-12-13) — la garde était franchie par le bourrage, jusqu'à cette
+> version.** `ams_quic_tls::Connection::poll_transmit` bourrait un datagramme
+> portant un `Initial` sollicitant jusqu'à 1200 octets **du tampon de
+> l'appelant**, et non de la place que `send_budget` laissait : un sondage sur une
+> adresse non validée émettait 4800 octets pour 1469 reçus (trouvé par le fuzz de
+> l'import de cette crate dans Air). Désormais, le bourrage ne dépasse jamais la
+> place autorisée, et **un `Initial` ne sollicite que si la place atteint 1200
+> octets** : en dessous, il ne porte que l'`ACK` (et une éventuelle fermeture),
+> et le `CRYPTO` comme le sondage attendent que le budget se rouvre. Défendu par
+> `le_bourrage_ne_franchit_pas_la_borne_d_amplification` et
+> `sous_le_plancher_l_initial_ne_porte_que_des_acquittements`
+> (`crates/ams-quic-tls/src/connection/tests.rs`).
+
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau
 qui perd des paquets d'un balayage de port, et un client mal réglé d'une attaque.

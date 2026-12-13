@@ -3732,3 +3732,143 @@ fn le_credit_d_un_flux_se_rouvre_a_mesure_qu_on_le_lit() {
         "§19.10 : le flux lu doit être rouvert d'une fenêtre devant la lecture"
     );
 }
+
+/// Le serveur tout juste né d'un premier datagramme client, sans réponse encore.
+fn juste_accepte(nom: &str) -> (Atelier, Connection, u64, u64) {
+    let atelier = atelier(nom);
+    let (autorite, cert, cle) = materiel(&atelier.0).expect(SANS_OPENSSL);
+    let horloge = 1_000_000_u64;
+    let mut client = Client::new(
+        config_client(&autorite, air_tls::alpn_h3()),
+        &ses_parametres_avec_flux(),
+    );
+    let mut premier_datagramme = client.parler();
+    let recus = u64::try_from(premier_datagramme.len()).expect("tient");
+    let arrivee = premier(&premier_datagramme);
+    let mut serveur = Connection::accept(
+        config_serveur(&cert, &cle),
+        &arrivee,
+        identifiant(&LOCAL),
+        identifiant(&CLIENT),
+        INACTIVITE_US,
+        horloge,
+    )
+    .expect("constructible");
+    serveur
+        .on_datagram(&mut premier_datagramme, horloge)
+        .expect("accepté");
+    (atelier, serveur, horloge, recus)
+}
+
+/// **UNE FERMETURE À CODE D'ALERTE TLS NE PANIQUE PAS FAUTE DE PLACE** (§10.2).
+///
+/// Le code d'une alerte (`0x0100` + alerte, §4.8 de RFC 9001) prend deux octets
+/// en entier de §16 : la trame `CONNECTION_CLOSE` en fait alors cinq au moins.
+/// La première version réservait quatre octets, puis écrivait sous un `expect`
+/// — qui paniquait quand il en restait exactement quatre. On essaie ici toutes
+/// les tailles de tampon, jusqu'à ce que la fermeture parte.
+#[test]
+fn une_fermeture_a_code_d_alerte_ne_panique_pas_faute_de_place() {
+    let (_atelier, mut serveur, _client, horloge) = etabli("fermeture-quatre");
+    let code = crate::Error::new(Reason::Tls(40)).close_code();
+    assert_eq!(code, 0x0128);
+    let mut cinq = [0_u8; 5];
+    assert!(
+        Frame::ConnectionClose {
+            code,
+            frame_type: Some(0),
+            reason: &[],
+        }
+        .write(cinq.get_mut(..4).expect("quatre"))
+        .is_err(),
+        "quatre octets ne suffisent pas"
+    );
+    serveur.close_with(code, horloge);
+
+    let mut tampon = std::vec![0_u8; 1_500];
+    let mut partie = false;
+    for taille in 1..=80_usize {
+        let ecrit = serveur
+            .poll_transmit(tampon.get_mut(..taille).expect("dans le tampon"), horloge)
+            .expect("une fermeture ne fait pas échouer l'émission");
+        if ecrit > 0 {
+            partie = true;
+            break;
+        }
+    }
+    assert!(partie, "la fermeture finit par partir");
+}
+
+/// **LE BOURRAGE NE FRANCHIT PAS LA BORNE D'AMPLIFICATION** (§8.1, §14.1).
+///
+/// Trouvé par le fuzz de l'import dans Air. Un client envoie son premier
+/// datagramme, puis se tait ; le serveur répond, puis sonde à chaque délai. La
+/// première version bourrait tout datagramme portant un `Initial` sollicitant
+/// jusqu'à 1200 octets **du tampon de l'appelant**, et non de la place que le
+/// budget autorisait : au deuxième sondage, le serveur avait émis plus de trois
+/// fois ce qu'il avait reçu, sur une adresse jamais validée.
+#[test]
+fn le_bourrage_ne_franchit_pas_la_borne_d_amplification() {
+    let (_atelier, mut serveur, mut horloge, recus) = juste_accepte("bourrage-borne");
+    let mut emis = 0_u64;
+    for _ in 0..8 {
+        let mut place = std::vec![0_u8; 1_500];
+        for _ in 0..8 {
+            let ecrit = serveur
+                .poll_transmit(&mut place, horloge)
+                .expect("le serveur avance");
+            if ecrit == 0 {
+                break;
+            }
+            emis = emis.saturating_add(u64::try_from(ecrit).expect("tient"));
+            assert!(
+                emis <= recus.saturating_mul(3),
+                "§8.1 : {emis} octets émis pour {recus} reçus"
+            );
+        }
+        let Some(quand) = serveur.deadline(horloge) else {
+            break;
+        };
+        horloge = quand.saturating_add(1);
+        let _ = serveur.on_timeout(horloge);
+    }
+    assert!(emis > 0, "le serveur a répondu");
+}
+
+/// **SOUS 1200 OCTETS DE PLACE, L'`INITIAL` NE SOLLICITE PAS** (§14.1).
+///
+/// Un tampon de 1199 octets : le `CRYPTO` de l'`Initial` — le `ServerHello` —
+/// ne part pas, puisqu'un datagramme qui le porterait devrait faire 1200
+/// octets. Il attend, intact, et part avec la place suivante, dans un
+/// datagramme qui atteint le plancher.
+#[test]
+fn sous_le_plancher_l_initial_ne_porte_que_des_acquittements() {
+    let (_atelier, mut serveur, horloge, _recus) = juste_accepte("plancher");
+    let initial = super::rang_de(Space::Initial);
+    let avant = serveur.sortie[initial].en_attente().1.len();
+    assert!(avant > 0, "le ServerHello attend");
+
+    let mut etroit = std::vec![0_u8; 1_199];
+    let _ = serveur
+        .poll_transmit(&mut etroit, horloge)
+        .expect("le serveur avance");
+    let (decalage, attente) = serveur.sortie[initial].en_attente();
+    assert_eq!(
+        (decalage, attente.len()),
+        (0, avant),
+        "§14.1 : le CRYPTO de l'Initial n'est pas parti sous 1200 octets"
+    );
+
+    let mut large = std::vec![0_u8; 1_500];
+    let ecrit = serveur
+        .poll_transmit(&mut large, horloge)
+        .expect("le serveur avance");
+    assert!(
+        ecrit >= 1_200,
+        "§14.1 : le datagramme qui porte l'Initial sollicitant fait {ecrit} octets"
+    );
+    assert!(
+        serveur.sortie[initial].en_attente().1.len() < avant,
+        "le ServerHello est parti"
+    );
+}

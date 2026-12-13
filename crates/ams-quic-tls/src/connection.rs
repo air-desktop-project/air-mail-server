@@ -118,12 +118,6 @@ pub const ACQUITTEMENT_MAX_MS: u64 = 25;
 /// Le même, en microsecondes.
 const ACQUITTEMENT_MAX_US: u64 = ACQUITTEMENT_MAX_MS.saturating_mul(1_000);
 
-/// Ce qu'une trame `CONNECTION_CLOSE` de transport occupe au minimum (§19.19).
-///
-/// Un type, un code, le type de trame fautive et une longueur de raison nulle —
-/// quatre entiers de §16, un octet chacun quand ils sont petits.
-const FERMETURE_OCTETS: usize = 4;
-
 /// Ce qu'une trame `CRYPTO` occupe au pire avant ses octets (§19.6).
 ///
 /// Un type sur un octet, puis un décalage et une longueur — deux entiers de §16,
@@ -928,10 +922,20 @@ impl Connection {
         // est `PADDING`, et un paquet à en-tête long dit sa propre longueur —
         // ces octets-là sont donc hors de tout paquet, et le pair les ignore
         // comme il ignore la fin d'un datagramme.
+        //
+        // **JAMAIS AU-DELÀ DE `place`.** La première version bourrait jusqu'à
+        // 1200 octets **du tampon de l'appelant**, et non de la place que le
+        // budget autorisait : quand la garde de §8.1 ne laissait plus 1200
+        // octets, un sondage `Initial` la franchissait — 4800 octets émis pour
+        // 1469 reçus, sur une adresse jamais validée. C'est ce qui fait d'un
+        // serveur un amplificateur. `un_envoi` garantit désormais qu'un
+        // `Initial` ne sollicite que si `place` atteint 1200 : le bourrage
+        // borné à `place` atteint donc toujours le plancher quand §14.1 l'exige.
         if porte_un_initial && sollicite && ecrit < INITIAL_DATAGRAM_OCTETS_MIN {
-            // `ecrit` est inférieur au plancher, et `cible` ne dépasse pas le
-            // tampon : la découpe tient, et une garde y serait morte.
-            let cible = min(INITIAL_DATAGRAM_OCTETS_MIN, out.len());
+            // `ecrit` est inférieur au plancher, et `cible` ne dépasse ni
+            // `place` ni donc le tampon : la découpe tient, et une garde y
+            // serait morte.
+            let cible = min(INITIAL_DATAGRAM_OCTETS_MIN, place);
             out[ecrit.min(cible)..cible].fill(0);
             ecrit = ecrit.max(cible);
         }
@@ -951,7 +955,13 @@ impl Connection {
         if sollicite {
             self.congestion.on_sent(octets);
         }
-        self.sonder = false;
+        // **LE SONDAGE N'EST FAIT QUE S'IL A SOLLICITÉ.** Un `Initial` à qui la
+        // place refuse ses 1200 octets ne porte que des acquittements (voir
+        // `un_envoi`) : le sondage attend alors que le budget se rouvre, plutôt
+        // que de se croire fait.
+        if sollicite {
+            self.sonder = false;
+        }
         // **LE MARQUEUR NE BOUGE QUE SI QUELQUE CHOSE A SOLLICITÉ.** Un
         // datagramme qui ne porterait que des acquittements ne maintient rien :
         // le pair ne répondra pas, et le chemin ne se rouvre pas.
@@ -1809,6 +1819,16 @@ impl Connection {
         let borne = min(capacite, trames.len());
         let mut pose = 0_usize;
         let mut sollicite = false;
+        // §14.1 : un datagramme qui porte un `Initial` sollicitant fait au moins
+        // 1200 octets. **QUAND LA PLACE NE LES LAISSE PAS, L'`INITIAL` NE
+        // SOLLICITE PAS** : il ne porte que ce qui ne demande pas de réponse —
+        // l'`ACK`, et la fermeture (§13.2.1). Ni `CRYPTO` ni `PING` : leur
+        // envoi attend que le budget de §8.1 rouvre 1200 octets. L'autre voie —
+        // bourrer jusqu'au plancher malgré le budget — est celle qui faisait du
+        // serveur un amplificateur ; partir sous le plancher violerait §14.1.
+        // `Initial` est le premier espace du datagramme : `out` est donc toute
+        // la place.
+        let bride = espace == Space::Initial && out.len() < INITIAL_DATAGRAM_OCTETS_MIN;
 
         // §13.2 : l'`ACK` d'abord. Il ne sollicite rien, et le placer devant
         // garantit qu'il part même si la charge est pleine.
@@ -1835,20 +1855,24 @@ impl Connection {
                 frame_type: Some(0),
                 reason: &[],
             };
-            // **ON DEMANDE LA PLACE AVANT D'ÉCRIRE**, plutôt que d'essayer et de
-            // rattraper : un `if let Ok` mettrait la décision dans l'échec de
-            // l'écriture, où elle est plus difficile à lire — et à éprouver.
-            if borne.saturating_sub(pose) >= FERMETURE_OCTETS {
-                let place = trames.get_mut(pose..borne).unwrap_or_default();
-                pose = pose
-                    .saturating_add(close.write(place).expect("la place vient d'être vérifiée"));
+            // **C'EST L'ÉCRITURE QUI DIT S'IL Y A LA PLACE.** La première
+            // version réservait quatre octets — « un octet chacun quand ils
+            // sont petits » —, puis écrivait sous un `expect`. Mais le code
+            // d'une alerte TLS (`0x0100` + alerte, §4.8 de RFC 9001) prend deux
+            // octets en entier de §16 : la trame en fait alors cinq, et
+            // l'`expect` paniquait quand il en restait exactement quatre. Pas de
+            // place : rien n'est écrit, et la fermeture attend le paquet
+            // suivant.
+            let place = trames.get_mut(pose..borne).unwrap_or_default();
+            if let Ok(ecrits) = close.write(place) {
+                pose = pose.saturating_add(ecrits);
                 self.a_dire = false;
             }
         }
 
         // Le flux `CRYPTO`, à la place qui reste.
         let mut porte = None;
-        if self.fermeture.is_none() {
+        if self.fermeture.is_none() && !bride {
             let (decalage, attente) = self.sortie[rang].en_attente();
             if !attente.is_empty() {
                 // La trame porte un type et deux entiers de §16, qui font huit
@@ -1919,7 +1943,7 @@ impl Connection {
         // **UNE SEULE TRAME POUR LES DEUX MOTIFS** : si quelque chose sollicite
         // déjà, le maintien est fait — il n'y a pas de `PING` à ajouter pour
         // tenir un chemin que le trafic tient déjà.
-        if (self.sonder || self.maintenir) && !sollicite && pose < borne {
+        if (self.sonder || self.maintenir) && !sollicite && !bride && pose < borne {
             let place = trames.get_mut(pose..borne).unwrap_or_default();
             pose = pose.saturating_add(
                 Frame::Ping
