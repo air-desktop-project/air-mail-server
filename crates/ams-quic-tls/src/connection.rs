@@ -321,6 +321,23 @@ pub struct Connection {
     /// droit de passer devant la fenêtre de congestion, pour la même raison :
     /// sans lui, un pair muet interdirait le paquet qui le réveillerait.
     maintenir: bool,
+    /// Le dernier `poll_transmit` a-t-il dû taire un acquittement dû ?
+    ///
+    /// # SANS LUI, `deadline` RÉVEILLE SANS FIN POUR RIEN
+    ///
+    /// L'échéance d'un acquittement ne s'efface qu'en l'émettant. Quand on ne
+    /// le peut pas — budget de §8.1 trop court pour un paquet, état `Draining`
+    /// où l'on n'émet plus rien —, elle reste passée, `deadline` rend
+    /// `maintenant` à chaque appel, et la boucle de l'appelant tourne à vide.
+    /// La revue de sécurité du 2026-12-13 en a compté 200 000 réveils sans
+    /// émission.
+    ///
+    /// **C'EST UN CONSTAT, ET NON UNE PRÉDICTION** : rien ne refait ici le
+    /// calcul de ce que `poll_transmit` aurait pu poser. Il dit seulement que
+    /// la dernière tentative a échoué. Seul un datagramme reçu change ce qui
+    /// bornait — il rouvre le budget de §8.1, il acquitte ce qui était en vol —,
+    /// et c'est donc lui qui l'efface (`on_datagram`).
+    acquittement_tu: bool,
     /// Faut-il dire au client que la poignée de main est confirmée (§19.20) ?
     a_confirmer: bool,
     /// A-t-on déjà pris acte de la fin de la poignée de main ?
@@ -520,6 +537,7 @@ impl Connection {
             sondages: 0,
             sonder: false,
             maintenir: false,
+            acquittement_tu: false,
             a_confirmer: false,
             confirmee: false,
             fermeture: None,
@@ -646,6 +664,7 @@ impl Connection {
             sondages: 0,
             sonder: false,
             maintenir: false,
+            acquittement_tu: false,
             a_confirmer: false,
             confirmee: false,
             fermeture: None,
@@ -771,6 +790,8 @@ impl Connection {
     /// [`Reason::Quic`] pour ce que §4.1.3 de RFC 9001 refuse entre les niveaux,
     /// [`Reason::Tls`] si la poignée de main refuse ce qu'elle lit.
     pub fn on_datagram(&mut self, datagramme: &mut [u8], maintenant: u64) -> Result<(), Error> {
+        // Ce qui taisait un acquittement a pu changer : voir `acquittement_tu`.
+        self.acquittement_tu = false;
         // §8.1 : « servers MUST count all of the payload bytes received in
         // datagrams that are uniquely attributed to a single connection. This
         // includes […] datagrams that contain packets that are all discarded. »
@@ -828,8 +849,19 @@ impl Connection {
     ///
     /// [`Reason::Tls`] si la poignée de main refuse d'avancer.
     pub fn poll_transmit(&mut self, out: &mut [u8], maintenant: u64) -> Result<usize, Error> {
+        let ecrit = self.emettre(out, maintenant);
+        // **UN ZÉRO QUI LAISSE UN ACQUITTEMENT DÛ EST UN ACQUITTEMENT TU** :
+        // voir `acquittement_tu`, que `deadline` consulte. Constaté ici, à la
+        // seule porte de sortie, plutôt qu'à chacun des `return` du corps :
+        // un oubli parmi eux rouvrirait la boucle.
+        self.acquittement_tu = ecrit == 0 && self.recus.iter().any(Received::owes_ack);
+        Ok(ecrit)
+    }
+
+    /// Le corps de [`Self::poll_transmit`].
+    fn emettre(&mut self, out: &mut [u8], maintenant: u64) -> usize {
         if self.muet() {
-            return Ok(0);
+            return 0;
         }
         // Ce que l'application vient de finir de lire rend sa place avant qu'on
         // compose : c'est ce qui met le `MAX_STREAMS` dans CE paquet-ci plutôt
@@ -862,79 +894,48 @@ impl Connection {
             true => MAX_DATAGRAM_SIZE,
             false => self.congestion.available(),
         };
-        let budget = min(self.etat.send_budget(), fenetre);
-        let place = min(
-            usize::try_from(budget).unwrap_or(usize::MAX),
+        let hors_fenetre = min(
+            usize::try_from(self.etat.send_budget()).unwrap_or(usize::MAX),
             min(
                 out.len(),
                 usize::try_from(MAX_DATAGRAM_SIZE).unwrap_or(1_200),
             ),
         );
+        let place = min(usize::try_from(fenetre).unwrap_or(usize::MAX), hors_fenetre);
         // **PAS DE GARDE SUR UN BUDGET NUL** : une tranche vide fait rendre
         // `None` à chaque espace, et l'on retombe sur le « rien à dire » plus
         // bas. Une garde ici serait une seconde façon de dire la même chose,
         // et l'une des deux ne serait jamais empruntée.
-        let mut ecrit = 0_usize;
-        let mut porte_un_initial = false;
-        let mut sollicite = false;
-        let mut a_bourrer = false;
-        // §12.2 : « Coalescing packets in order of increasing encryption levels
-        // […] makes it more likely that the receiver will be able to process all
-        // the packets in a single pass. »
-        for espace in [Space::Initial, Space::Handshake, Space::Application] {
-            // §14.1 : « a client MUST expand the payload of all UDP datagrams
-            // carrying Initial packets to at least […] 1200 bytes », et un
-            // serveur, ceux qui portent un `Initial` sollicitant. **ON LE DÉCIDE
-            // AVANT LE `1-RTT`, ET UN DATAGRAMME À BOURRER N'EN PORTE PAS** : un
-            // paquet à en-tête court n'a pas de champ de longueur (§17.3), sa
-            // charge va jusqu'au bout du datagramme, et un bourrage posé
-            // derrière entrerait dans son chiffré — le pair ne pourrait plus
-            // l'authentifier. Le `1-RTT` attend le datagramme suivant.
-            //
-            // Côté serveur, on bourre dès qu'un `Initial` voyage avec quelque
-            // chose qui sollicite, même si c'est le `Handshake` : c'est plus que
-            // §14.1 ne demande, jamais moins, et toujours borné par `place`.
-            if espace == Space::Application {
-                a_bourrer = porte_un_initial && (matches!(self.role, Role::Client) || sollicite);
-                if a_bourrer {
-                    break;
-                }
-            }
-            let reste = out.get_mut(ecrit..place).unwrap_or_default();
-            let Some((avance, elicite)) = self.un_envoi(espace, reste, maintenant) else {
-                continue;
-            };
-            porte_un_initial |= espace == Space::Initial;
-            sollicite |= elicite;
-            ecrit = ecrit.saturating_add(avance);
+        let (mut ecrit, mut sollicite) = self.composer(out, place, false, maintenant);
+        // ── §7 DE RFC 9002 : CE QUI NE SOLLICITE PAS PASSE OUTRE LA FENÊTRE ──
+        //
+        // « Packets containing only ACK frames do not count toward bytes in
+        // flight and are not congestion controlled » (§7), et §2 ne compte en
+        // vol que ce qui sollicite. **LA FENÊTRE NE BORNE DONC PAS UN PAQUET QUI
+        // NE SOLLICITE RIEN** — un acquittement, ou la fermeture qui part seule.
+        //
+        // **LA PREMIÈRE VERSION LES BORNAIT** (revue de sécurité du 2026-12-13) :
+        // un client qui devait un `ACK` `Initial` sous une fenêtre de moins de
+        // 1200 octets ne posait aucun `Initial` — §14.1 bourre même celui qui ne
+        // fait qu'acquitter —, l'acquittement restait dû, son échéance restait
+        // passée, et `deadline` rendait `maintenant` sans fin jusqu'au sondage.
+        //
+        // Quand la fenêtre a réduit la place et que rien n'a pu partir, on
+        // recompose donc en ne posant QUE ce qui ne sollicite pas, à la place
+        // hors fenêtre. **LE RESTE TIENT** : §8.1 borne toujours un serveur
+        // (`hors_fenetre` en part), et un `Initial` du client part toujours
+        // bourré à 1200 octets, ou ne part pas.
+        //
+        // **APRÈS, ET NON À LA PLACE** : sous la fenêtre, un acquittement part
+        // déjà avec ce qui sollicite, et le détacher coûterait un paquet. Quand
+        // la place n'a pas été réduite par la fenêtre (`place == hors_fenetre`),
+        // recomposer ne poserait rien de plus : c'est la même place, et moins
+        // de trames.
+        if ecrit == 0 && place < hors_fenetre {
+            (ecrit, sollicite) = self.composer(out, hors_fenetre, true, maintenant);
         }
         if ecrit == 0 {
-            return Ok(0);
-        }
-
-        // §14.1, décidé plus haut (`a_bourrer`), avant le `1-RTT`.
-        //
-        // **LE BOURRAGE SE MET DERRIÈRE, EN OCTETS NULS.** §19.1 : le type zéro
-        // est `PADDING`, et un paquet à en-tête long dit sa propre longueur —
-        // ces octets-là sont donc hors de tout paquet, et le pair les ignore
-        // comme il ignore la fin d'un datagramme.
-        //
-        // **JAMAIS AU-DELÀ DE `place`.** La première version bourrait jusqu'à
-        // 1200 octets **du tampon de l'appelant**, et non de la place que le
-        // budget autorisait : quand la garde de §8.1 ne laissait plus 1200
-        // octets, un sondage `Initial` la franchissait — 4800 octets émis pour
-        // 1469 reçus, sur une adresse jamais validée. C'est ce qui fait d'un
-        // serveur un amplificateur. `un_envoi` garantit désormais qu'un
-        // `Initial` ne sollicite — et qu'un client n'en émet — que si `place`
-        // atteint 1200 : le bourrage borné à `place` atteint donc le plancher
-        // quand §14.1 l'exige. Quand seul le `Handshake` sollicite à côté d'un
-        // `Initial` qui acquitte, sous le plancher, c'est `place` qui borne.
-        if a_bourrer && ecrit < INITIAL_DATAGRAM_OCTETS_MIN {
-            let cible = min(INITIAL_DATAGRAM_OCTETS_MIN, place);
-            out.get_mut(ecrit.min(cible)..cible)
-                .unwrap_or_default()
-                .fill(0);
-            ecrit = ecrit.max(cible);
+            return 0;
         }
 
         let octets = u64::try_from(ecrit).unwrap_or(0);
@@ -968,7 +969,83 @@ impl Connection {
             self.etat.on_keepalive_sent(maintenant);
         }
         self.maintenir = false;
-        Ok(ecrit)
+        ecrit
+    }
+
+    /// Compose un datagramme dans `out`, sur `place` octets au plus.
+    ///
+    /// Rend ce qu'il occupe, et s'il sollicite un acquittement.
+    ///
+    /// `restreint` ne laisse poser que ce qui ne sollicite pas — l'`ACK` et la
+    /// fermeture — dans tous les espaces : c'est le datagramme qui passe outre
+    /// la fenêtre de congestion (voir `emettre`).
+    fn composer(
+        &mut self,
+        out: &mut [u8],
+        place: usize,
+        restreint: bool,
+        maintenant: u64,
+    ) -> (usize, bool) {
+        let mut ecrit = 0_usize;
+        let mut porte_un_initial = false;
+        let mut sollicite = false;
+        let mut a_bourrer = false;
+        // §12.2 : « Coalescing packets in order of increasing encryption levels
+        // […] makes it more likely that the receiver will be able to process all
+        // the packets in a single pass. »
+        for espace in [Space::Initial, Space::Handshake, Space::Application] {
+            // §14.1 : « a client MUST expand the payload of all UDP datagrams
+            // carrying Initial packets to at least […] 1200 bytes », et un
+            // serveur, ceux qui portent un `Initial` sollicitant. **ON LE DÉCIDE
+            // AVANT LE `1-RTT`, ET UN DATAGRAMME À BOURRER N'EN PORTE PAS** : un
+            // paquet à en-tête court n'a pas de champ de longueur (§17.3), sa
+            // charge va jusqu'au bout du datagramme, et un bourrage posé
+            // derrière entrerait dans son chiffré — le pair ne pourrait plus
+            // l'authentifier. Le `1-RTT` attend le datagramme suivant.
+            //
+            // Côté serveur, on bourre dès qu'un `Initial` voyage avec quelque
+            // chose qui sollicite, même si c'est le `Handshake` : c'est plus que
+            // §14.1 ne demande, jamais moins, et toujours borné par `place`.
+            if espace == Space::Application {
+                a_bourrer = porte_un_initial && (matches!(self.role, Role::Client) || sollicite);
+                if a_bourrer {
+                    break;
+                }
+            }
+            let reste = out.get_mut(ecrit..place).unwrap_or_default();
+            let Some((avance, elicite)) = self.un_envoi(espace, reste, restreint, maintenant)
+            else {
+                continue;
+            };
+            porte_un_initial |= espace == Space::Initial;
+            sollicite |= elicite;
+            ecrit = ecrit.saturating_add(avance);
+        }
+        // §14.1, décidé plus haut (`a_bourrer`), avant le `1-RTT`.
+        //
+        // **LE BOURRAGE SE MET DERRIÈRE, EN OCTETS NULS.** §19.1 : le type zéro
+        // est `PADDING`, et un paquet à en-tête long dit sa propre longueur —
+        // ces octets-là sont donc hors de tout paquet, et le pair les ignore
+        // comme il ignore la fin d'un datagramme.
+        //
+        // **JAMAIS AU-DELÀ DE `place`.** La première version bourrait jusqu'à
+        // 1200 octets **du tampon de l'appelant**, et non de la place que le
+        // budget autorisait : quand la garde de §8.1 ne laissait plus 1200
+        // octets, un sondage `Initial` la franchissait — 4800 octets émis pour
+        // 1469 reçus, sur une adresse jamais validée. C'est ce qui fait d'un
+        // serveur un amplificateur. `un_envoi` garantit désormais qu'un
+        // `Initial` ne sollicite — et qu'un client n'en émet — que si `place`
+        // atteint 1200 : le bourrage borné à `place` atteint donc le plancher
+        // quand §14.1 l'exige. Quand seul le `Handshake` sollicite à côté d'un
+        // `Initial` qui acquitte, sous le plancher, c'est `place` qui borne.
+        if a_bourrer && ecrit < INITIAL_DATAGRAM_OCTETS_MIN {
+            let cible = min(INITIAL_DATAGRAM_OCTETS_MIN, place);
+            out.get_mut(ecrit.min(cible)..cible)
+                .unwrap_or_default()
+                .fill(0);
+            ecrit = ecrit.max(cible);
+        }
+        (ecrit, sollicite)
     }
 
     /// Quand se réveiller — le plus proche des délais qui comptent.
@@ -976,11 +1053,18 @@ impl Connection {
     pub fn deadline(&self, maintenant: u64) -> Option<u64> {
         let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
         let mut quand = self.etat.deadline(pto);
+        // **UN ACQUITTEMENT QU'ON N'A PAS PU ÉMETTRE NE RÉVEILLE PAS** : son
+        // échéance ne s'efface qu'en l'émettant, et la rendre ferait répondre
+        // `maintenant` sans fin (voir `acquittement_tu`). Le prochain datagramme
+        // reçu la fait revenir.
+        let acquittement_permis = !self.acquittement_tu;
         for rang in 0..ESPACES {
             for candidat in [
                 self.emis[rang].loss_time(),
                 self.emis[rang].pto_deadline(&self.rtt, ACQUITTEMENT_MAX_US, self.sondages),
-                self.recus[rang].ack_deadline(ACQUITTEMENT_MAX_US),
+                self.recus[rang]
+                    .ack_deadline(ACQUITTEMENT_MAX_US)
+                    .filter(|_| acquittement_permis),
             ] {
                 quand = plus_tot(quand, candidat);
             }
@@ -1798,6 +1882,7 @@ impl Connection {
         &mut self,
         espace: Space,
         out: &mut [u8],
+        restreint: bool,
         maintenant: u64,
     ) -> Option<(usize, bool)> {
         let rang = rang_de(espace);
@@ -1827,7 +1912,13 @@ impl Connection {
         // serveur un amplificateur ; partir sous le plancher violerait §14.1.
         // `Initial` est le premier espace du datagramme : `out` est donc toute
         // la place.
+        //
+        // **`restreint` RETIENT DE MÊME TOUT CE QUI SOLLICITE**, dans tous les
+        // espaces : c'est le datagramme qui passe outre la fenêtre de
+        // congestion (voir `emettre`), et §7 de RFC 9002 ne le permet qu'à ce
+        // qui ne sollicite pas — l'`ACK` et la fermeture.
         let bride = espace == Space::Initial && out.len() < INITIAL_DATAGRAM_OCTETS_MIN;
+        let retenu = bride || restreint;
         // **CÔTÉ CLIENT, PAS D'`INITIAL` DU TOUT SOUS LE PLANCHER** : §14.1 lui
         // fait bourrer même celui qui ne fait qu'acquitter, et la place ne le
         // permet pas. L'acquittement attend le datagramme suivant.
@@ -1877,7 +1968,7 @@ impl Connection {
 
         // Le flux `CRYPTO`, à la place qui reste.
         let mut porte = None;
-        if self.fermeture.is_none() && !bride {
+        if self.fermeture.is_none() && !retenu {
             let (decalage, attente) = self.sortie[rang].en_attente();
             if !attente.is_empty() {
                 // La trame porte un type et deux entiers de §16, qui font huit
@@ -1911,7 +2002,7 @@ impl Connection {
         // Les flux, à la place qui reste, et seulement en `1-RTT`.
         let mut emporte = None;
         let mut annule = None;
-        if self.fermeture.is_none() && espace == Space::Application {
+        if self.fermeture.is_none() && !restreint && espace == Space::Application {
             pose = self.annoncer_les_credits(&mut trames, pose, borne, &mut sollicite);
             // **L'ANNULATION AVANT LES OCTETS**, et l'ordre a une raison : un
             // flux annulé n'a plus d'octets à poser (§3.3), et le pair a tout
@@ -1930,7 +2021,7 @@ impl Connection {
         }
 
         // §19.20 : le serveur, et lui seul, dit que la poignée est confirmée.
-        if self.a_confirmer && espace == Space::Application && pose < borne {
+        if self.a_confirmer && !restreint && espace == Space::Application && pose < borne {
             let place = trames.get_mut(pose..borne).unwrap_or_default();
             pose = pose.saturating_add(
                 Frame::HandshakeDone
@@ -1948,7 +2039,7 @@ impl Connection {
         // **UNE SEULE TRAME POUR LES DEUX MOTIFS** : si quelque chose sollicite
         // déjà, le maintien est fait — il n'y a pas de `PING` à ajouter pour
         // tenir un chemin que le trafic tient déjà.
-        if (self.sonder || self.maintenir) && !sollicite && !bride && pose < borne {
+        if (self.sonder || self.maintenir) && !sollicite && !retenu && pose < borne {
             let place = trames.get_mut(pose..borne).unwrap_or_default();
             pose = pose.saturating_add(
                 Frame::Ping
