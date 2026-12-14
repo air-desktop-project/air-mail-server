@@ -63,7 +63,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ams_h3::{Http3Client, ReponseRecue};
 use ams_proto_http::StatusCode;
@@ -138,11 +137,25 @@ impl core::fmt::Display for Faute {
 
 impl std::error::Error for Faute {}
 
-/// L'heure, en microsecondes d'époque — ce que la pile attend partout.
+/// L'instant courant de la pile QUIC, en microsecondes.
+///
+/// # MONOTONE, ET NON L'HEURE MURALE
+///
+/// La pile QUIC compte ses délais — retransmission, inactivité, périodes de
+/// récupération de la congestion — en différences d'instants. **ELLE EXIGE UNE
+/// HORLOGE QUI NE RECULE PAS** (revue de sécurité du 2026-12-14, m2 ; contre-
+/// revue du même jour, M-B). L'heure murale recule à chaque correction de NTP ou
+/// réglage à la main : une période de récupération qui commencerait « dans le
+/// futur » ferait ignorer les pertes suivantes, et un délai d'inactivité reculé
+/// garderait une connexion morte. On compte donc depuis un `Instant` pris au
+/// premier appel, une fois pour tout le processus.
+///
+/// `u64::MAX` si le décompte ne tient pas en 64 bits — plus de cinq cent mille
+/// ans de fonctionnement : le délai sature, il ne repart pas de zéro.
 fn maintenant() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |ecoule| u64::try_from(ecoule.as_micros()).unwrap_or(0))
+    static ORIGINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origine = *ORIGINE.get_or_init(std::time::Instant::now);
+    u64::try_from(origine.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Une connexion QUIC ouverte vers un pair, et le conducteur HTTP/3 dessus.

@@ -594,7 +594,8 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > existent, mais rien ne les appelle.
 >
 > **Seconde passe de la même revue** (verdict « apte avec réserves »), chaque
-> point avec un essai qui échoue sous la variante du code qui le défait :
+> point avec un essai qui échoue sous la variante du code qui le défait, **sauf
+> m8**, qui ne change que de la documentation :
 >
 > - **m1** : en évitement de congestion, `on_acked` est appelé paquet par paquet,
 >   et `1200 × octets / fenêtre` tronquait le gain à zéro au-delà de 1,44 Mo de
@@ -602,10 +603,9 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 >   acquittée (`l_evitement_croit_d_un_datagramme_par_fenetre`) ;
 > - **m2** : le début de la récupération est borné par l'instant d'envoi
 >   (`instant.max(envoye_a)`), et l'horloge doit être monotone
->   (`une_horloge_qui_recule_ne_divise_pas_deux_fois`). **Ce n'est pas le cas
->   aujourd'hui** : `ams-loop-tokio` (`quic.rs`) et `ams-quic-dial` passent
->   l'heure murale (`SystemTime`). La borne limite le dégât d'un recul, elle ne
->   remplace pas une horloge monotone ;
+>   (`une_horloge_qui_recule_ne_divise_pas_deux_fois`). La borne limite le dégât
+>   d'un recul ; l'horloge des appelants est rendue monotone à la troisième passe
+>   (M-B, ci-dessous) ;
 > - **m3** : un `ACK` d'un numéro jamais émis ferme en `PROTOCOL_VIOLATION`
 >   (§ 13.1 de RFC 9000, `Reason::AckOfUnsentPacket` ;
 >   `un_acquittement_d_un_paquet_jamais_emis_condamne`) ;
@@ -622,11 +622,45 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > - **m8** : la doc du sondage anti-interblocage dit ce qui part avec les deux
 >   jeux de clés (`Initial` et `Handshake` accolés, bourrés).
 >
+> **Troisième passe, après la contre-revue du même jour** (m1 à m8 jugés justes) :
+>
+> - **M-A** (majeur) : le délai d'inactivité suivait le recul des sondages
+>   (`dernier_signe + max(inactivité, 3 × PTO × 2^n)`). Un pair qui se tait, des
+>   données en vol, repoussait l'extinction à chaque sondage : la connexion ne
+>   mourait jamais, et un pair qui ouvre des connexions puis disparaît épuisait
+>   celles du serveur. L'inactivité et la période de fermeture (§ 10.1 et § 10.2
+>   de RFC 9000) prennent désormais le PTO **sans recul** (`pto_de_l_etat`), et le
+>   compte des sondages est plafonné à dix (`SONDAGES_MAX`) —
+>   `un_pair_muet_avec_des_donnees_en_vol_s_eteint_a_l_inactivite`,
+>   `la_fermeture_ne_suit_pas_le_recul`, `le_recul_des_sondages_est_plafonne` ;
+> - **M-B** : la pile reçoit une horloge **monotone**. `ams-loop-tokio`
+>   (`quic::maintenant`, que la fermeture HTTP/3 de `h3.rs` lit aussi) et
+>   `ams-quic-dial` comptent en microsecondes depuis un `Instant` pris au premier
+>   appel, et saturent à `u64::MAX` au lieu de deux replis différents. L'heure
+>   murale ne reste que là où elle doit différer d'un lancement à l'autre :
+>   l'amorce du tirage des identifiants. L'horloge d'HTTP (`http::maintenant`,
+>   jetons de session) reste murale : elle ne touche pas QUIC ;
+> - **m-i** : en fermeture, le sondage `Initial` est tenu pour fait, et aucun
+>   `PING` ne part plus à côté du `CONNECTION_CLOSE` (§ 10.2.1 de RFC 9000) :
+>   ce `PING` faisait solliciter le datagramme de fermeture, et un sondage dû se
+>   croyait fait par lui (`en_fermeture_le_sondage_initial_est_tenu_pour_fait`) ;
+> - **m-ii** : l'ancre du sondage anti-interblocage ne repart que sur un `ACK`
+>   qui acquitte du neuf (annexe A.7 ;
+>   `un_acquittement_sans_rien_de_neuf_ne_repousse_pas_le_sondage`).
+>
+> Chacun de ces cinq essais échoue sous la variante du code qui défait son
+> point. **Sans contre-épreuve** : le PTO sans recul passé à la réception d'un
+> `CONNECTION_CLOSE` (période de vidange), et l'horloge monotone de M-B, qui
+> n'a pas d'essai — rien ne simule un recul de l'heure murale sous la boucle.
+>
 > **Restent non faits** : le `max_ack_delay` annoncé par le pair n'est pas lu (le
 > PTO `Application` et le plafond du délai annoncé prennent notre constante de
 > 25 ms) ; pas de garde « limité par l'application » ni de plafond de fenêtre, pas
 > de saut de numéros de paquet (§ 21.4 de RFC 9000) ; un délai d'inactivité nul
-> laisse le serveur sans aucune échéance ; la congestion persistante (§ 7.6).
+> laisse le serveur sans aucune échéance ; la congestion persistante (§ 7.6) ;
+> l'ordre d'émission de `HANDSHAKE_DONE` et des `ACK` dans un même datagramme
+> (m-iii de la contre-revue, relevé seulement) ; l'`ACK` qui part encore à côté
+> du `CONNECTION_CLOSE` en fermeture (Air l'a retiré, § 10.2.1).
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau

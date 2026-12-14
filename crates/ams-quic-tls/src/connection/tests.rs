@@ -4731,15 +4731,16 @@ fn sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage() {
     let (mut client, mut serveur, mut horloge) = premier_vol(&atelier.0, DIX_SECONDES);
     let debut = horloge;
     let mut vus = Vec::new();
-    // **LES SONDAGES DU CLIENT SE PERDENT AUSSI** — ses datagrammes quatre à
-    // onze — depuis le sondage anti-interblocage (§6.2.2.1 de RFC 9002, revue
-    // de sécurité du 2026-12-14). Sans rien en vol, le client sonde désormais
-    // lui-même, et bien plus tôt que le serveur : son échantillon de trajet est
-    // quasi nul, et ses sondages partent à 1, 3, 7, … millisecondes, en
-    // doublant. Le serveur, sans échantillon, ne sonde qu'à 999 ms. Les huit
-    // sondages du client partis avant celui-là se perdent : sinon, son `PING`
-    // `Handshake` débloquerait tout avant que le sondage du serveur — ce que
-    // cet essai surveille — ne parte.
+    // Le client perd ses datagrammes 3 à 11 : le 3, son `[Initial ACK,
+    // Handshake ACK]`, est la perte du scénario ; les 4 à 11 sont les huit
+    // sondages anti-interblocage (§6.2.2.1 de RFC 9002, revue de sécurité du
+    // 2026-12-14) qu'il émet avant le premier sondage du serveur. Sans rien en
+    // vol, le client sonde désormais lui-même, et bien plus tôt que le serveur
+    // : son échantillon de trajet est quasi nul, et ses sondages partent à 1, 3,
+    // 7, … millisecondes, en doublant. Le serveur, sans échantillon, ne sonde
+    // qu'à 999 ms. Sans ces pertes, le `PING` `Handshake` du client
+    // débloquerait tout avant que le sondage du serveur — ce que cet essai
+    // surveille — ne parte.
     let mut perdus = std::vec![(Sens::VersLeClient, 3)];
     perdus.extend((3..=11).map(|rang| (Sens::VersLeServeur, rang)));
 
@@ -5828,4 +5829,173 @@ fn jeter_les_initiales_efface_leur_sondage() {
     serveur.sondage_initial = true;
     serveur.jeter_les_initiales();
     assert!(!serveur.sondage_initial);
+}
+
+// ── CORRIGÉ APRÈS LA CONTRE-REVUE DU 2026-12-14 (M-A, m-i, m-ii) ────────────
+
+/// **UN PAIR MUET, DES DONNÉES EN VOL : LA CONNEXION S'ÉTEINT AU DÉLAI
+/// D'INACTIVITÉ** (§10.1 de RFC 9000 ; contre-revue de sécurité du 2026-12-14,
+/// M-A).
+///
+/// Le client a des paquets `1-RTT` en vol, et le serveur ne répond plus rien.
+/// Chaque sondage échoit, double le suivant — et ne doit pas repousser
+/// l'inactivité. **CONTRE-ÉPREUVE** : avec le PTO doublé dans le délai
+/// d'inactivité, l'échéance recule à chaque sondage, et la connexion s'éteint
+/// bien après la borne — ou jamais.
+#[test]
+fn un_pair_muet_avec_des_donnees_en_vol_s_eteint_a_l_inactivite() {
+    let atelier = atelier("pto-pair-muet");
+    let (mut client, _serveur, horloge) = face_a_face(&atelier.0);
+    let numero = client.prochain[2];
+    en_vol_applicatif(&mut client, numero, 4, horloge);
+    let borne = client.idle_timeout().max(
+        client
+            .rtt
+            .pto(super::ACQUITTEMENT_MAX_US, 0)
+            .saturating_mul(3),
+    );
+    assert!(borne > 0, "un délai d'inactivité est négocié");
+
+    let mut place = std::vec![0_u8; 1_500];
+    let mut maintenant = horloge;
+    let mut eteinte = false;
+    let mut sondages = 0_u32;
+    // §10.1 : le délai repart aussi au premier envoi qui sollicite après la
+    // dernière réception — ici le premier sondage, puisque les paquets en vol
+    // sont inscrits sans être émis.
+    let mut premier_envoi = None;
+    for _ in 0..1_000_u32 {
+        let Some(quand) = client.deadline(maintenant) else {
+            break;
+        };
+        maintenant = quand.max(maintenant.saturating_add(1));
+        if client.on_timeout(maintenant) {
+            eteinte = true;
+            break;
+        }
+        sondages = sondages.max(client.sondages);
+        // Le serveur ne reçoit rien : ce qui part se perd.
+        while client.poll_transmit(&mut place, maintenant).expect("émet") > 0 {
+            premier_envoi.get_or_insert(maintenant);
+        }
+    }
+    assert!(eteinte, "la connexion s'éteint");
+    assert!(sondages >= 3, "plusieurs sondages ont échu : {sondages}");
+    let depart = premier_envoi.expect("un sondage est parti");
+    assert!(
+        maintenant <= depart.saturating_add(borne),
+        "au délai d'inactivité, et non après : {} µs pour une borne de {borne}",
+        maintenant.saturating_sub(depart)
+    );
+}
+
+/// **LE RECUL DES SONDAGES EST PLAFONNÉ** (contre-revue de sécurité du
+/// 2026-12-14, M-A) : au plafond, un sondage de plus ne double plus rien.
+/// **CONTRE-ÉPREUVE** : sans le `min(SONDAGES_MAX)`, le compte dépasse le
+/// plafond.
+#[test]
+fn le_recul_des_sondages_est_plafonne() {
+    let atelier = atelier("pto-plafond");
+    let (mut client, _serveur, horloge) = face_a_face(&atelier.0);
+    let numero = client.prochain[2];
+    en_vol_applicatif(&mut client, numero, 1, horloge);
+    client.sondages = super::SONDAGES_MAX;
+    let echeance = client.emis[2]
+        .pto_deadline(&client.rtt, super::ACQUITTEMENT_MAX_US, client.sondages)
+        .expect("un sondage est armé");
+    assert!(!client.on_timeout(echeance));
+    assert!(client.sonder, "le sondage a échu");
+    assert_eq!(client.sondages, super::SONDAGES_MAX);
+}
+
+/// **EN FERMETURE, LE SONDAGE `Initial` EST TENU POUR FAIT** (contre-revue de
+/// sécurité du 2026-12-14, m-i) : seul le `CONNECTION_CLOSE` part, aucun `PING`
+/// ne le portera. **CONTRE-ÉPREUVES** : sans la clause de fermeture, il reste dû
+/// jusqu'à l'extinction ; sans la garde du `PING` en fermeture, un `PING` part à
+/// côté du `CONNECTION_CLOSE`.
+#[test]
+fn en_fermeture_le_sondage_initial_est_tenu_pour_fait() {
+    let (_atelier, mut serveur, _client, horloge) = apres_le_client_hello("pto-fermeture");
+    let mut place = std::vec![0_u8; 1_500];
+    while serveur.poll_transmit(&mut place, horloge).expect("émet") > 0 {}
+    serveur.sonder = true;
+    serveur.sondage_initial = true;
+    serveur.close(TransportError::ProtocolViolation, horloge);
+    let en_vol = serveur.en_vol_des_espaces();
+    assert!(serveur.poll_transmit(&mut place, horloge).expect("émet") > 0);
+    // §10.2.1 de RFC 9000 : seul le `CONNECTION_CLOSE` part, qui ne sollicite
+    // pas et n'entre donc pas en vol. Un `PING` à côté y entrerait.
+    assert_eq!(
+        serveur.en_vol_des_espaces(),
+        en_vol,
+        "aucun `PING` en fermeture"
+    );
+    assert!(!serveur.sonder, "tenu pour fait");
+    assert!(!serveur.sondage_initial);
+}
+
+/// **UN `ACK` QUI N'ACQUITTE RIEN DE NEUF NE REPOUSSE PAS LE SONDAGE** (annexe
+/// A.7 de RFC 9002 ; contre-revue de sécurité du 2026-12-14, m-ii).
+///
+/// Le client a son `ClientHello` acquitté et attend, sans rien en vol : son
+/// sondage anti-interblocage est armé. Le même `ACK`, répété plus tard, ne doit
+/// pas le repousser — sinon un pair le tiendrait à distance à volonté.
+/// **CONTRE-ÉPREUVE** : avec l'ancre réarmée sur tout `ACK`, l'échéance recule,
+/// et cet essai échoue.
+#[test]
+fn un_acquittement_sans_rien_de_neuf_ne_repousse_pas_le_sondage() {
+    let atelier = atelier("pto-ack-repete");
+    let (mut client, mut serveur, horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    livrer(&mut client, &mut serveur, horloge);
+    let mut place = std::vec![0_u8; 1_500];
+    let ecrit = serveur.poll_transmit(&mut place, horloge).expect("émet");
+    let mut seul = seul_l_initial(place.get(..ecrit).expect("écrit"));
+    client.on_datagram(&mut seul, horloge).expect("lu");
+    let avant = client
+        .sondage_anti_interblocage()
+        .expect("le client attend, sans rien en vol");
+    let deja = client.emis[0]
+        .largest_acked()
+        .expect("le `ClientHello` est acquitté");
+
+    client
+        .sur_un_acquittement(
+            &acquitte(deja, 0),
+            Space::Initial,
+            horloge.saturating_add(500_000),
+        )
+        .expect("un `ACK` répété se lit");
+    assert_eq!(client.sondage_anti_interblocage(), Some(avant));
+}
+
+/// **LA PÉRIODE DE FERMETURE NE SUIT PAS LE RECUL** (§10.2 de RFC 9000 ;
+/// contre-revue de sécurité du 2026-12-14, M-A) : trois fois le délai de base,
+/// même après dix sondages sans réponse. **CONTRE-ÉPREUVE** : avec le PTO doublé,
+/// la fin de la fermeture recule de mille vingt-quatre fois, et cet essai
+/// échoue.
+#[test]
+fn la_fermeture_ne_suit_pas_le_recul() {
+    let atelier = atelier("pto-fermeture-recul");
+    let (mut client, _serveur, horloge) = face_a_face(&atelier.0);
+    client.sondages = super::SONDAGES_MAX;
+    client.close(TransportError::NoError, horloge);
+    let mut place = std::vec![0_u8; 1_500];
+    while client.poll_transmit(&mut place, horloge).expect("émet") > 0 {}
+    let borne = horloge.saturating_add(
+        client
+            .rtt
+            .pto(super::ACQUITTEMENT_MAX_US, 0)
+            .saturating_mul(3),
+    );
+    let mut maintenant = horloge;
+    let mut eteinte = false;
+    while let Some(quand) = client.deadline(maintenant) {
+        assert!(quand <= borne, "la fermeture dure trois délais de base");
+        maintenant = quand.max(maintenant.saturating_add(1));
+        if client.on_timeout(maintenant) {
+            eteinte = true;
+            break;
+        }
+    }
+    assert!(eteinte, "la connexion s'éteint à la fin de sa fermeture");
 }
