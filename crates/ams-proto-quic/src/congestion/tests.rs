@@ -134,8 +134,9 @@ fn un_acquittement_pendant_la_recuperation_ne_fait_pas_croitre() {
     assert_eq!(controle.window(), apres, "rien n'a bougé");
     assert!(controle.in_flight() < INITIAL_WINDOW, "le vol a diminué");
 
-    // Et un acquittement d'après la période, lui, compte.
-    controle.on_acked(1_200, 1_001);
+    // Et un acquittement d'après la période, lui, compte — une fenêtre entière
+    // fait gagner un datagramme.
+    controle.on_acked(apres, 1_001);
     assert!(controle.window() > apres);
 }
 
@@ -243,4 +244,122 @@ fn un_espace_jete_sort_du_vol_sans_toucher_a_la_fenetre() {
     controle.on_discarded(5_000);
     assert_eq!(controle.in_flight(), 0);
     assert_eq!(controle.window(), INITIAL_WINDOW);
+}
+
+/// **DEUX PERTES DANS DEUX PÉRIODES SUCCESSIVES : DEUX DIVISIONS** (§7.3.2 et
+/// annexe B.8 de RFC 9002) — à condition de recevoir les VRAIS instants.
+///
+/// L'appelant passait `0, 0` (revue de sécurité du 2026-12-14) : la période
+/// commençait à zéro, et toute perte suivante s'y voyait couverte. Ce module-ci
+/// faisait déjà ce qu'il fallait des instants qu'on lui donnait ; l'essai qui
+/// échoue sans la correction vit chez l'appelant (`ams-quic-tls`).
+#[test]
+fn deux_periodes_successives_divisent_deux_fois() {
+    let mut controle = Congestion::new();
+    controle.on_sent(INITIAL_WINDOW);
+    controle.on_lost(1_200, 1_000, 2_000);
+    assert_eq!(controle.window(), INITIAL_WINDOW / 2);
+    // Parti à 2 500, après le début de la première période (2 000).
+    controle.on_lost(1_200, 2_500, 3_000);
+    assert_eq!(controle.window(), INITIAL_WINDOW / 4);
+
+    // L'appel fautif d'autrefois : la seconde perte n'aurait rien divisé.
+    let mut fautif = Congestion::new();
+    fautif.on_sent(INITIAL_WINDOW);
+    fautif.on_lost(1_200, 0, 0);
+    fautif.on_lost(1_200, 0, 0);
+    assert_eq!(fautif.window(), INITIAL_WINDOW / 2, "une seule division");
+}
+
+/// **UN ACQUITTEMENT SE JUGE SUR L'INSTANT D'ENVOI DU PAQUET** (§7.3.2, annexe
+/// B.5) : parti avant le début de la récupération, il ne fait rien croître, même
+/// acquitté longtemps après.
+#[test]
+fn un_acquittement_se_juge_sur_l_instant_d_envoi() {
+    let mut controle = Congestion::new();
+    controle.on_sent(INITIAL_WINDOW);
+    controle.on_lost(1_200, 500, 1_000);
+    let apres = controle.window();
+    controle.on_acked(1_200, 999);
+    assert_eq!(controle.window(), apres, "parti avant le début");
+    controle.on_acked(1_200, 1_000);
+    assert_eq!(controle.window(), apres, "parti à l'instant même du début");
+    // Parti après : il compte. Une fenêtre entière acquittée fait gagner un
+    // datagramme (voir `l_evitement_croit_d_un_datagramme_par_fenetre`).
+    controle.on_acked(apres, 1_001);
+    assert!(controle.window() > apres, "parti après");
+}
+
+/// **EN ÉVITEMENT, UNE FENÊTRE DE PLUSIEURS MÉGAOCTETS CROÎT ENCORE** — d'un
+/// datagramme par fenêtre acquittée, paquet par paquet (§7.3.3 ; revue de
+/// sécurité du 2026-12-14, m1).
+///
+/// `on_acked` est appelé pour chaque paquet. La formule de §7.3.3 calculée
+/// paquet par paquet, `1200 × 1200 / fenêtre`, vaut zéro dès que la fenêtre
+/// dépasse 1 440 000 octets : la fenêtre restait figée, quel que soit le débit
+/// acquitté. **CONTRE-ÉPREUVE** : sans le cumul `acquittes_en_evitement`, cet
+/// essai échoue (gain nul).
+#[test]
+fn l_evitement_croit_d_un_datagramme_par_fenetre() {
+    let mut controle = Congestion::new();
+    // Démarrage lent jusqu'à une dizaine de mégaoctets.
+    while controle.window() < 10_000_000 {
+        let fenetre = controle.window();
+        controle.on_sent(fenetre);
+        controle.on_acked(fenetre, 1_000);
+    }
+    // Une perte : la fenêtre se divise, et l'on passe en évitement.
+    controle.on_sent(1_200);
+    controle.on_lost(1_200, 1_000, 2_000);
+    assert!(!controle.in_slow_start());
+    let depart = controle.window();
+    assert!(depart > 4_000_000, "une fenêtre de plusieurs mégaoctets");
+
+    // Une fenêtre entière, acquittée paquet par paquet, tous partis après le
+    // début de la récupération.
+    let mut acquitte = 0_u64;
+    while acquitte < depart {
+        controle.on_sent(1_200);
+        controle.on_acked(1_200, 3_000);
+        acquitte = acquitte.saturating_add(1_200);
+    }
+    assert_eq!(
+        controle.window(),
+        depart.saturating_add(MAX_DATAGRAM_SIZE),
+        "un datagramme gagné par fenêtre acquittée"
+    );
+    // Et la suivante en fait gagner un autre : le reliquat est gardé.
+    let suivante = controle.window();
+    let mut acquitte = 0_u64;
+    while acquitte < suivante {
+        controle.on_sent(1_200);
+        controle.on_acked(1_200, 3_000);
+        acquitte = acquitte.saturating_add(1_200);
+    }
+    assert_eq!(
+        controle.window(),
+        suivante.saturating_add(MAX_DATAGRAM_SIZE)
+    );
+}
+
+/// **UNE HORLOGE QUI RECULE N'OUVRE PAS DEUX PÉRIODES POUR UNE RAFALE** (revue
+/// de sécurité du 2026-12-14, m2).
+///
+/// La perte est constatée à 50, mais le paquet perdu était parti à 100 : une
+/// horloge non monotone. Le début de la période est borné par l'envoi, et un
+/// autre paquet de la même rafale, parti à 80, reste couvert. **CONTRE-ÉPREUVE**
+/// : avec `Some(instant)` au lieu de `Some(instant.max(envoye_a))`, la période
+/// commence à 50, et la seconde perte divise une seconde fois.
+#[test]
+fn une_horloge_qui_recule_ne_divise_pas_deux_fois() {
+    let mut controle = Congestion::new();
+    controle.on_sent(INITIAL_WINDOW);
+    controle.on_lost(1_200, 100, 50);
+    assert_eq!(controle.window(), INITIAL_WINDOW / 2);
+    controle.on_lost(1_200, 80, 120);
+    assert_eq!(
+        controle.window(),
+        INITIAL_WINDOW / 2,
+        "parti avant le paquet qui a ouvert la période : même rafale"
+    );
 }

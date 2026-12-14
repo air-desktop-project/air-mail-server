@@ -84,13 +84,32 @@ pub struct Congestion {
     /// le chemin porte**, et se donner un seuil arbitraire reviendrait à le
     /// deviner.
     seuil: Option<u64>,
-    /// Jusqu'à quel instant on est déjà en train de récupérer.
+    /// L'instant où la période de récupération en cours a COMMENCÉ — celui où
+    /// la perte a été constatée (§7.3.2, `congestion_recovery_start_time` de
+    /// l'annexe B.2).
     ///
     /// **UNE PERTE PAR PÉRIODE DE RÉCUPÉRATION, ET PAS UNE PAR PAQUET** (§7.3.2)
     /// : une rafale perdue est UN événement de congestion. Diviser la fenêtre
     /// une fois par paquet perdu la ramènerait au minimum sur la première rafale
     /// venue, et l'on ne s'en relèverait qu'après plusieurs secondes.
-    recuperation_jusqu_a: Option<u64>,
+    ///
+    /// **LA PÉRIODE NE SE FERME PAS PAR UNE DATE** : elle se ferme quand un
+    /// paquet envoyé APRÈS son début est acquitté ou perdu. C'est pourquoi tout
+    /// se compare ici à l'instant d'ENVOI des paquets, jamais à l'instant où
+    /// l'on apprend leur sort.
+    debut_de_recuperation: Option<u64>,
+    /// Les octets acquittés en évitement de congestion, pas encore convertis
+    /// en croissance de la fenêtre (§7.3.3, le `bytes_acked` de TCP — RFC 3465).
+    ///
+    /// **SANS CE CUMUL, LA FENÊTRE CESSAIT DE CROÎTRE** (revue de sécurité du
+    /// 2026-12-14, m1). §7.3.3 écrit `cwnd += max_datagram_size * acked /
+    /// cwnd`, et `on_acked` est appelé PAQUET PAR PAQUET : la division entière
+    /// tronquait chaque gain. Au-delà de `1200 × 1200` octets de fenêtre — un
+    /// peu plus d'un mégaoctet et demi —, un paquet de 1200 octets rapportait
+    /// zéro, et la fenêtre restait figée quel que soit le débit acquitté.
+    /// Cumuler, puis ajouter un datagramme par fenêtre entière acquittée, rend
+    /// exactement la croissance de §7.3.3, sans troncature.
+    acquittes_en_evitement: u64,
 }
 
 impl Default for Congestion {
@@ -107,7 +126,8 @@ impl Congestion {
             fenetre: INITIAL_WINDOW,
             en_vol: 0,
             seuil: None,
-            recuperation_jusqu_a: None,
+            debut_de_recuperation: None,
+            acquittes_en_evitement: 0,
         }
     }
 
@@ -161,7 +181,16 @@ impl Congestion {
         self.en_vol = self.en_vol.saturating_sub(octets);
     }
 
-    /// Un paquet est acquitté, à cet instant.
+    /// Un paquet ENVOYÉ À `envoye_a` est acquitté (§7.3, annexe B.5).
+    ///
+    /// # C'EST L'INSTANT D'ENVOI, ET NON CELUI DE L'ACQUITTEMENT
+    ///
+    /// §7.3.2 : « The recovery period […] ends when a packet sent during the
+    /// recovery period is acknowledged. » Ce qui décide, c'est donc QUAND LE
+    /// PAQUET EST PARTI. La version précédente recevait l'instant de
+    /// l'acquittement : un paquet parti avant la perte, mais acquitté après,
+    /// faisait croître la fenêtre alors qu'il était déjà en vol quand la
+    /// congestion s'est produite (revue de sécurité du 2026-12-14).
     ///
     /// # DEUX RÉGIMES, ET LEUR FRONTIÈRE EST LE SEUIL
     ///
@@ -173,14 +202,15 @@ impl Congestion {
     /// on partage le chemin, et l'augmentation additive contre la diminution
     /// multiplicative est ce qui fait converger plusieurs émetteurs vers une
     /// part équitable.
-    pub fn on_acked(&mut self, octets: u64, instant: u64) {
+    pub fn on_acked(&mut self, octets: u64, envoye_a: u64) {
         self.en_vol = self.en_vol.saturating_sub(octets);
-        // §7.3.2 : UN PAQUET ACQUITTÉ ENVOYÉ AVANT LA FIN DE LA RÉCUPÉRATION NE
-        // FAIT PAS CROÎTRE LA FENÊTRE. Il ne prouve rien du nouveau régime : il
-        // était déjà en vol quand la congestion s'est produite.
+        // §7.3.2 et B.5 (`InCongestionRecovery(sent_time)`) : UN PAQUET ENVOYÉ
+        // AVANT LE DÉBUT DE LA RÉCUPÉRATION NE FAIT PAS CROÎTRE LA FENÊTRE. Il ne
+        // prouve rien du nouveau régime : il était déjà en vol quand la
+        // congestion s'est produite.
         if self
-            .recuperation_jusqu_a
-            .is_some_and(|jusqu_a| instant <= jusqu_a)
+            .debut_de_recuperation
+            .is_some_and(|debut| envoye_a <= debut)
         {
             return;
         }
@@ -189,28 +219,51 @@ impl Congestion {
             return;
         }
         // §7.3.3 : `cwnd += max_datagram_size * acked / cwnd`, ce qui fait un
-        // datagramme par aller-retour complet.
-        let gain = MAX_DATAGRAM_SIZE
-            .saturating_mul(octets)
-            .checked_div(self.fenetre)
-            .unwrap_or(0);
-        self.fenetre = self.fenetre.saturating_add(gain);
+        // datagramme par fenêtre acquittée. **ON CUMULE, PUIS ON CONVERTIT** :
+        // voir `acquittes_en_evitement` — la division paquet par paquet
+        // tronquait le gain à zéro au-delà d'un mégaoctet et demi de fenêtre.
+        self.acquittes_en_evitement = self.acquittes_en_evitement.saturating_add(octets);
+        if self.acquittes_en_evitement >= self.fenetre {
+            self.acquittes_en_evitement = self.acquittes_en_evitement.saturating_sub(self.fenetre);
+            self.fenetre = self.fenetre.saturating_add(MAX_DATAGRAM_SIZE);
+        }
     }
 
-    /// Une perte est constatée, à cet instant, pour un paquet envoyé à
-    /// `envoye_a`.
+    /// Une perte est constatée à `instant`, et le plus RÉCENT des paquets
+    /// perdus était parti à `envoye_a` (annexe B.8, `OnPacketsLost`).
+    ///
+    /// # LES DEUX INSTANTS SONT NÉCESSAIRES, ET AUCUN NE SE DEVINE
+    ///
+    /// `instant` ouvre la période de récupération ; `envoye_a` dit si la perte
+    /// appartient déjà à la période en cours. **L'APPELANT PASSAIT `0, 0`**
+    /// (revue de sécurité du 2026-12-14) : la première perte ouvrait une période
+    /// commencée à l'instant zéro, toute perte suivante — partie après zéro —
+    /// aurait dû en ouvrir une nouvelle, mais `0 <= 0` la déclarait couverte. La
+    /// fenêtre ne baissait plus jamais après la première perte, alors que
+    /// `on_acked` continuait de la faire croître.
     ///
     /// # UNE SEULE DIVISION PAR PÉRIODE, ET C'EST TOUT L'ART
     ///
     /// Une rafale perdue est UN événement de congestion, pas dix. La période de
     /// récupération dure jusqu'à ce que tout ce qui était en vol soit acquitté
     /// ou perdu ; pendant ce temps, les pertes suivantes ne divisent plus rien.
+    ///
+    /// # L'HORLOGE DOIT ÊTRE MONOTONE
+    ///
+    /// Tous les instants de ce module — ceux d'envoi comme `instant` — sont lus
+    /// sur UNE MÊME HORLOGE MONOTONE (`CLOCK_MONOTONIC`, jamais l'heure murale).
+    /// Une horloge qui reculerait ferait commencer la période AVANT l'envoi du
+    /// paquet même qui l'ouvre : une perte suivante de la même rafale, partie
+    /// entre les deux, passerait pour une nouvelle période et diviserait la
+    /// fenêtre une seconde fois. **LE DÉBUT EST DONC BORNÉ PAR L'ENVOI**
+    /// (`instant.max(envoye_a)`, revue de sécurité du 2026-12-14, m2) : c'est
+    /// une ceinture, pas une permission — la garantie reste celle de l'horloge.
     pub fn on_lost(&mut self, octets: u64, envoye_a: u64, instant: u64) {
         self.en_vol = self.en_vol.saturating_sub(octets);
         // Le paquet perdu était-il déjà couvert par la récupération en cours ?
         if self
-            .recuperation_jusqu_a
-            .is_some_and(|jusqu_a| envoye_a <= jusqu_a)
+            .debut_de_recuperation
+            .is_some_and(|debut| envoye_a <= debut)
         {
             return;
         }
@@ -218,7 +271,8 @@ impl Congestion {
         // minimum — en deçà, on ne pourrait plus envoyer un paquet plein.
         self.fenetre = self.fenetre.saturating_div(2).max(MINIMUM_WINDOW);
         self.seuil = Some(self.fenetre);
-        self.recuperation_jusqu_a = Some(instant);
+        self.acquittes_en_evitement = 0;
+        self.debut_de_recuperation = Some(instant.max(envoye_a));
     }
 
     /// Le chemin ne répond plus depuis assez longtemps pour qu'on reparte de
@@ -231,7 +285,8 @@ impl Congestion {
     pub const fn on_persistent_congestion(&mut self) {
         self.fenetre = MINIMUM_WINDOW;
         self.seuil = None;
-        self.recuperation_jusqu_a = None;
+        self.debut_de_recuperation = None;
+        self.acquittes_en_evitement = 0;
     }
 
     /// La durée au-delà de laquelle le silence devient une congestion

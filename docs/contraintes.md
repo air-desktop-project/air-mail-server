@@ -552,6 +552,141 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > confirmation (§ 4.9.2 de RFC 9001) ; elles ne sont jamais remises à `None`. Le
 > commentaire dit désormais ce que fait le code ; **le comportement n'est pas
 > corrigé**.
+>
+> **0.2.76 (2026-12-14) — la fenêtre ne baissait qu'une fois par connexion, et
+> une poignée de main pouvait s'interbloquer à la borne d'amplification.** Deux
+> défauts relevés par la revue de sécurité du 2026-12-14. **RFC 9002 § 7.3.2
+> (annexes B.5 et B.8)** : `sur_les_pertes` appelait `on_lost(octets, 0, 0)`. La
+> première perte ouvrait donc une période de récupération commencée à l'instant
+> zéro, et toute perte suivante s'y voyait couverte : la fenêtre ne baissait plus,
+> pendant que les acquittements la faisaient croître. La congestion reçoit
+> désormais l'instant d'envoi du dernier perdu en vol (`Lost::last_sent`) et
+> l'instant présent. Sans perdu en vol (perte d'un paquet d'`ACK` seul), il n'y a
+> plus de division. Chaque paquet acquitté est jugé sur son instant d'envoi
+> (`Sent::on_ack_each`), et non plus sur l'instant de l'`ACK`. **RFC 9002
+> § 6.2.2.1** : le client arme un sondage tant que le serveur n'a pas validé son
+> adresse (`ACK` reçu en `Handshake`, ou `HANDSHAKE_DONE`), même sans rien en
+> vol. Le serveur, qui armait jusqu'ici son sondage quel que soit son budget,
+> ne l'arme plus quand le reste du budget ne porte aucun paquet `Handshake`.
+> Il le réarme dès qu'un datagramme du client arrive.
+>
+> Défendus par `deux_pertes_dans_deux_periodes_font_baisser_la_fenetre_deux_fois`,
+> `un_paquet_parti_avant_la_recuperation_ne_fait_pas_croitre_la_fenetre`,
+> `la_perte_d_un_acquittement_ne_divise_pas_la_fenetre`,
+> `sans_rien_en_vol_le_client_sonde_tant_que_le_serveur_n_a_pas_valide`,
+> `a_la_borne_d_amplification_la_poignee_de_main_aboutit_avant_l_inactivite` et
+> `un_reliquat_de_budget_trop_court_n_arme_pas_le_sondage`. Chacun a sa
+> contre-épreuve, une variante du code qui le fait échouer. L'essai de bout en
+> bout (chaîne de seize copies, identifiants de vingt octets, inactivité de 10 s)
+> n'aboutit pas sans le sondage du client ; avec lui, il aboutit en moins d'une
+> seconde. Sous l'ancien prédicat du serveur, il n'échoue que sur sa précondition.
+> N'ont **pas** de contre-épreuve : `le_sondage_anti_interblocage_a_ses_bornes`,
+> `sous_le_plancher_le_sondage_tient_s_il_tient_en_handshake`, les deux essais de
+> `ams-quic` (`on_ack_each`, `last_sent`) et les deux de `ams-proto-quic`.
+> `sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage` perd désormais aussi
+> les datagrammes 3 à 11 du client, tous partis avant le premier sondage du
+> serveur : sans cela, c'est le sondage du client, et non celui du serveur, qui
+> débloque. Mesuré : avec des identifiants de 4 et 8
+> octets, le vol du serveur s'arrête sur 56 octets de budget dès que la chaîne
+> déborde la borne. C'est assez pour un `PING` `Handshake`, et ce serveur ne
+> s'interbloque pas dans ce cas. **La congestion persistante (§ 7.6) n'est pas
+> branchée** : `Lost::persistent_window` et `Congestion::on_persistent_congestion`
+> existent, mais rien ne les appelle.
+>
+> **Seconde passe de la même revue** (verdict « apte avec réserves »), chaque
+> point avec un essai qui échoue sous la variante du code qui le défait, **sauf
+> m8**, qui ne change que de la documentation :
+>
+> - **m1** : en évitement de congestion, `on_acked` est appelé paquet par paquet,
+>   et `1200 × octets / fenêtre` tronquait le gain à zéro au-delà de 1,44 Mo de
+>   fenêtre. Un cumul (`acquittes_en_evitement`) ajoute un datagramme par fenêtre
+>   acquittée (`l_evitement_croit_d_un_datagramme_par_fenetre`) ;
+> - **m2** : le début de la récupération est borné par l'instant d'envoi
+>   (`instant.max(envoye_a)`), et l'horloge doit être monotone
+>   (`une_horloge_qui_recule_ne_divise_pas_deux_fois`). La borne limite le dégât
+>   d'un recul ; l'horloge des appelants est rendue monotone à la troisième passe
+>   (M-B, ci-dessous) ;
+> - **m3** : un `ACK` d'un numéro jamais émis ferme en `PROTOCOL_VIOLATION`
+>   (§ 13.1 de RFC 9000, `Reason::AckOfUnsentPacket` ;
+>   `un_acquittement_d_un_paquet_jamais_emis_condamne`) ;
+> - **m5** : le sondage `Initial` d'un serveur ne part qu'en `Initial` ; sous
+>   1200 octets de budget, rien ne part à sa place et il reste dû, et le délai
+>   `Initial` n'est armé qu'au plancher
+>   (`le_sondage_initial_du_serveur_part_en_initial_ou_ne_part_pas`,
+>   `jeter_les_initiales_efface_leur_sondage`) ;
+> - **m6** : un `ACK` ne remet plus les sondages à zéro tant que l'adresse du
+>   client n'est pas validée (annexe A.7), et le PTO des espaces `Initial` et
+>   `Handshake` ne compte plus `max_ack_delay` (annexe A.8)
+>   (`un_acquittement_initial_ne_remet_pas_les_sondages_a_zero`,
+>   `le_pto_de_la_poignee_de_main_ne_compte_pas_le_delai_d_acquittement`) ;
+> - **m8** : la doc du sondage anti-interblocage dit ce qui part avec les deux
+>   jeux de clés (`Initial` et `Handshake` accolés, bourrés).
+>
+> **Troisième passe, après la contre-revue du même jour** (m1 à m8 jugés justes) :
+>
+> - **M-A** (majeur) : le délai d'inactivité suivait le recul des sondages
+>   (`dernier_signe + max(inactivité, 3 × PTO × 2^n)`). Un pair qui se tait, des
+>   données en vol, repoussait l'extinction à chaque sondage : la connexion ne
+>   mourait jamais, et un pair qui ouvre des connexions puis disparaît épuisait
+>   celles du serveur. L'inactivité et la période de fermeture (§ 10.1 et § 10.2
+>   de RFC 9000) prennent désormais le PTO **sans recul** (`pto_de_l_etat`), et le
+>   compte des sondages est plafonné à dix (`SONDAGES_MAX`) —
+>   `un_pair_muet_avec_des_donnees_en_vol_s_eteint_a_l_inactivite`,
+>   `la_fermeture_ne_suit_pas_le_recul`, `le_recul_des_sondages_est_plafonne` ;
+> - **M-B** : la pile reçoit une horloge **monotone**. `ams-loop-tokio`
+>   (`quic::maintenant`, que la fermeture HTTP/3 de `h3.rs` lit aussi) et
+>   `ams-quic-dial` comptent en microsecondes depuis un `Instant` pris au premier
+>   appel, et saturent à `u64::MAX` au lieu de deux replis différents. L'heure
+>   murale ne reste que là où elle doit différer d'un lancement à l'autre :
+>   l'amorce du tirage des identifiants. L'horloge d'HTTP (`http::maintenant`,
+>   jetons de session) reste murale : elle ne touche pas QUIC ;
+> - **m-i** : en fermeture, le sondage `Initial` est tenu pour fait, et aucun
+>   `PING` ne part plus à côté du `CONNECTION_CLOSE` (§ 10.2.1 de RFC 9000) :
+>   ce `PING` faisait solliciter le datagramme de fermeture, et un sondage dû se
+>   croyait fait par lui (`en_fermeture_le_sondage_initial_est_tenu_pour_fait`) ;
+> - **m-ii** : l'ancre du sondage anti-interblocage ne repart que sur un `ACK`
+>   qui acquitte du neuf (annexe A.7 ;
+>   `un_acquittement_sans_rien_de_neuf_ne_repousse_pas_le_sondage`).
+>
+> Chacun de ces cinq essais échoue sous la variante du code qui défait son
+> point. **Sans contre-épreuve** : le PTO sans recul passé à la réception d'un
+> `CONNECTION_CLOSE` (période de vidange), et l'horloge monotone de M-B, qui
+> n'a pas d'essai — rien ne simule un recul de l'heure murale sous la boucle.
+>
+> **Quatrième passe, après la revue de la troisième** (« apte avec réserves ») :
+>
+> - **attente active au plafond**, introduite par `SONDAGES_MAX` : `deadline()`
+>   armait le sondage aussi en `Closing` et en `Draining`, et, au plafond,
+>   l'échéance d'un espace où le sondage n'émettait rien (fermeture, ou sondage
+>   parti en `Initial` pendant que du `1-RTT` attendait) restait dans le passé —
+>   `deadline()` rendait `maintenant` sans fin. Le sondage n'est plus armé hors
+>   de `Handshaking` et `Confirmed`, et son échéance part du plus tard de l'envoi
+>   et du dernier sondage échu (`echeance_du_sondage`). Essais servis à l'instant
+>   EXACT de `deadline()` : `au_plafond_une_fermeture_ne_reveille_pas_a_vide`,
+>   `au_plafond_un_sondage_parti_ailleurs_ne_reveille_pas_a_vide` ;
+> - `SONDAGES_MAX` est documenté comme un **écart assumé** à RFC 9002 § 6.2.1 ;
+>   son commentaire affirmait à tort que le plafond ne servait jamais (26 ms ×
+>   1024 ≈ 26,6 s, moins que 30 s d'inactivité) ;
+> - M-A côté serveur (`un_serveur_face_a_un_client_muet_s_eteint_a_l_inactivite`)
+>   et pair muet sans rien en vol (`un_pair_muet_sans_rien_en_vol_s_eteint…`) ;
+> - `close_with` remet `a_confirmer` à faux : un `HANDSHAKE_DONE` dû partait à
+>   côté du `CONNECTION_CLOSE` (`en_fermeture_le_handshake_done_ne_part_plus`).
+>
+> Contre-épreuves : sans la garde d'état, le premier essai d'attente active
+> échoue ; sans le départ au dernier sondage échu, le second ; sans les deux,
+> les deux ; le recul réintroduit fait échouer l'essai du serveur muet ; sans la
+> remise de `a_confirmer`, l'essai du `HANDSHAKE_DONE`. **Sans contre-épreuve** :
+> l'essai du pair muet sans rien en vol (aucun correctif ne touche ce chemin).
+> Le plafond y est posé directement, non atteint en servant les échéances.
+>
+> **Restent non faits** : le `max_ack_delay` annoncé par le pair n'est pas lu (le
+> PTO `Application` et le plafond du délai annoncé prennent notre constante de
+> 25 ms) ; pas de garde « limité par l'application » ni de plafond de fenêtre, pas
+> de saut de numéros de paquet (§ 21.4 de RFC 9000) ; un délai d'inactivité nul
+> laisse le serveur sans aucune échéance ; la congestion persistante (§ 7.6) ;
+> l'ordre d'émission de `HANDSHAKE_DONE` et des `ACK` dans un même datagramme
+> (m-iii de la contre-revue, relevé seulement) ; l'`ACK` qui part encore à côté
+> du `CONNECTION_CLOSE` en fermeture (Air l'a retiré, § 10.2.1).
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau

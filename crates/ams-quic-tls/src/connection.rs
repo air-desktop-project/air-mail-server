@@ -124,6 +124,45 @@ pub const ACQUITTEMENT_MAX_MS: u64 = 25;
 /// Le même, en microsecondes.
 const ACQUITTEMENT_MAX_US: u64 = ACQUITTEMENT_MAX_MS.saturating_mul(1_000);
 
+/// Les trois espaces de numérotation, dans l'ordre de leurs rangs.
+const TOUS_LES_ESPACES: [Space; ESPACES] = [Space::Initial, Space::Handshake, Space::Application];
+
+/// Le plus de doublements que le délai de sondage s'autorise.
+///
+/// # UN ÉCART ASSUMÉ À RFC 9002
+///
+/// §6.2.1 demande de DOUBLER le délai à chaque sondage sans réponse, sans
+/// borne. **CE PLAFOND S'EN ÉCARTE** (contre-revue de sécurité du 2026-12-14,
+/// M-A) : au-delà de dix doublements — mille vingt-quatre fois le délai de
+/// base —, le délai ne croît plus. Ce qui le justifie : depuis M-A, c'est
+/// l'inactivité (§10.1 de RFC 9000), et non le recul, qui borne la vie d'une
+/// connexion dont le pair s'est tu. Le recul n'a plus à la borner, et un
+/// compte sans plafond ne servait qu'à faire grandir des délais que
+/// l'inactivité coupe de toute façon.
+///
+/// **IL N'EST PAS VRAI QUE LE PLAFOND NE SERVE JAMAIS** : en réseau local, le
+/// délai de base de l'espace applicatif vaut environ 26 ms, et dix doublements
+/// font environ 26,6 s — moins que les 30 s d'inactivité par défaut. Le
+/// plafond est donc atteint, et c'est pourquoi l'échéance d'un sondage part du
+/// dernier sondage échu (voir `echeance_du_sondage`) : sans cela, une échéance
+/// passée ne bougeait plus au plafond, et `deadline()` rendait `maintenant`
+/// sans fin (revue de la troisième passe, point 1).
+const SONDAGES_MAX: u32 = 10;
+
+/// Le délai d'acquittement que le sondage de cet espace attend en plus (annexe
+/// A.8 de RFC 9002, `GetPtoTimeAndSpace`).
+///
+/// **ZÉRO EN `Initial` ET EN `Handshake`** (revue de sécurité du 2026-12-14,
+/// m6) : §13.2.1 de RFC 9000 y fait acquitter sans délai, et l'annexe A.8
+/// n'ajoute `max_ack_delay` qu'à l'espace `Application`. Le compter partout
+/// retardait d'autant chaque sondage de la poignée de main.
+const fn delai_d_acquittement_du_pto(espace: Space) -> u64 {
+    match espace {
+        Space::Initial | Space::Handshake => 0,
+        Space::Application => ACQUITTEMENT_MAX_US,
+    }
+}
+
 /// Ce qu'une trame `CRYPTO` occupe au pire avant ses octets (§19.6).
 ///
 /// Un type sur un octet, puis un décalage et une longueur — deux entiers de §16,
@@ -313,6 +352,54 @@ pub struct Connection {
     sondages: u32,
     /// Faut-il sonder au prochain envoi ?
     sonder: bool,
+    /// Le sondage dû est-il celui de l'espace `Initial` d'un serveur ?
+    ///
+    /// # IL NE SE SATISFAIT QUE D'UN `Initial`
+    ///
+    /// §6.2.4 de RFC 9002 : le sondage part dans l'espace dont le délai a
+    /// échu. Un `PING` en `Handshake` n'acquitte rien de ce qu'attend l'espace
+    /// `Initial` — le `ServerHello` que le client n'a peut-être jamais reçu.
+    /// **LA VERSION PRÉCÉDENTE S'EN CONTENTAIT** (revue de sécurité du
+    /// 2026-12-14, m5) : sous 1200 octets de budget, l'`Initial` ne pouvait pas
+    /// solliciter, un `PING` partait en `Handshake` et le sondage se disait
+    /// fait. Désormais rien ne part à sa place, et le sondage reste dû jusqu'à
+    /// ce qu'un `Initial` qui sollicite le porte.
+    ///
+    /// Le client n'est pas concerné : il n'a pas de borne d'amplification, et
+    /// son sondage part dans tous les espaces dont il tient les clés, accolés
+    /// et bourrés (`sondage_anti_interblocage`).
+    ///
+    /// **INVARIANT : VRAI SEULEMENT SI `sonder` L'EST.** Il est posé avec lui
+    /// (`on_timeout`) et retombe avec lui (`emettre`) ; jeter l'espace
+    /// `Initial` ne fait que l'effacer.
+    sondage_initial: bool,
+    /// Le pair a-t-il validé NOTRE adresse (§8.1 de RFC 9000) ?
+    ///
+    /// # CE N'EST PAS `etat.address_validated()`, QUI DIT L'INVERSE
+    ///
+    /// Celui-là dit si NOUS avons validé l'adresse du pair — c'est ce qui borne
+    /// un serveur à trois fois ce qu'il a reçu. Celui-ci dit si le PAIR a
+    /// validé la nôtre (`PeerCompletedAddressValidation`, annexe A.6 de RFC
+    /// 9002) : tant que ce n'est pas le cas, le serveur est peut-être muré à sa
+    /// borne d'amplification, et c'est au client de rompre le silence (§6.2.2.1).
+    ///
+    /// Vrai d'emblée pour un serveur — un client n'a pas de borne. Pour un
+    /// client, vrai au premier `ACK` reçu en `Handshake`, ou à la confirmation.
+    adresse_validee_par_le_pair: bool,
+    /// L'instant d'où part le sondage anti-interblocage du client (§6.2.2.1 de
+    /// RFC 9002).
+    ///
+    /// # POURQUOI UN INSTANT RETENU, ET NON `maintenant`
+    ///
+    /// L'annexe A.8 arme ce sondage à « `now() + duration` », au moment où le
+    /// délai est réarmé — à l'envoi d'un paquet qui sollicite, à l'arrivée d'un
+    /// `ACK`, à l'échéance d'un sondage. `deadline` recalcule tout à chaque
+    /// appel : y lire `maintenant` repousserait l'échéance à chaque réveil, et
+    /// elle n'arriverait jamais.
+    ancre_du_sondage: u64,
+    /// L'instant du dernier sondage échu : l'échéance du suivant n'en part pas
+    /// plus tôt (voir `echeance_du_sondage`).
+    dernier_sondage_echu: u64,
     /// Faut-il MAINTENIR la connexion au prochain envoi ?
     ///
     /// # DEUX MOTIFS D'ÉMETTRE UN `PING`, ET ILS NE SE CONFONDENT PAS
@@ -546,6 +633,10 @@ impl Connection {
             prochain: [0; ESPACES],
             sondages: 0,
             sonder: false,
+            sondage_initial: false,
+            adresse_validee_par_le_pair: false,
+            ancre_du_sondage: maintenant,
+            dernier_sondage_echu: 0,
             maintenir: false,
             acquittement_tu: false,
             a_confirmer: false,
@@ -674,6 +765,11 @@ impl Connection {
             prochain: [0; ESPACES],
             sondages: 0,
             sonder: false,
+            sondage_initial: false,
+            // Un serveur n'a pas de borne d'amplification à se faire lever.
+            adresse_validee_par_le_pair: true,
+            ancre_du_sondage: maintenant,
+            dernier_sondage_echu: 0,
             maintenir: false,
             acquittement_tu: false,
             a_confirmer: false,
@@ -803,8 +899,13 @@ impl Connection {
     pub fn close_with(&mut self, code: u64, maintenant: u64) {
         self.fermeture = Some(code);
         self.a_dire = true;
-        let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-        self.etat.close(pto, maintenant);
+        // §10.2.1 de RFC 9000 : en fermeture, seul le `CONNECTION_CLOSE` part.
+        // Un `HANDSHAKE_DONE` encore dû ne partira donc plus — et ne redeviendra
+        // pas dû, puisque plus aucun paquet n'est traité. **IL PARTAIT JUSQU'ICI
+        // À CÔTÉ DU `CONNECTION_CLOSE`** (revue de la troisième passe, point 4),
+        // comme le `PING` que m-i a retiré.
+        self.a_confirmer = false;
+        self.etat.close(self.pto_de_l_etat(), maintenant);
     }
 
     /// Un datagramme est arrivé pour cette connexion.
@@ -972,7 +1073,8 @@ impl Connection {
         // Ce que les espaces comptent en vol AVANT ce datagramme : la congestion
         // prendra l'écart, voir plus bas.
         let en_vol_avant = self.en_vol_des_espaces();
-        let (mut ecrit, mut sollicite) = self.composer(out, place, false, maintenant);
+        let (mut ecrit, mut sollicite, mut sondage_fait) =
+            self.composer(out, place, false, maintenant);
         // ── §7 DE RFC 9002 : CE QUI NE SOLLICITE PAS PASSE OUTRE LA FENÊTRE ──
         //
         // « Packets containing only ACK frames do not count toward bytes in
@@ -998,7 +1100,7 @@ impl Connection {
         // recomposer ne poserait rien de plus : c'est la même place, et moins
         // de trames.
         if ecrit == 0 && place < hors_fenetre {
-            (ecrit, sollicite) = self.composer(out, hors_fenetre, true, maintenant);
+            (ecrit, sollicite, sondage_fait) = self.composer(out, hors_fenetre, true, maintenant);
         }
         if ecrit == 0 {
             return 0;
@@ -1050,14 +1152,20 @@ impl Connection {
         // des acquittements (voir `un_envoi`) ; si rien d'autre ne sollicite
         // dans le datagramme, le sondage reste dû et attend que la place se
         // rouvre, plutôt que de se croire fait.
-        if sollicite {
+        //
+        // **SAUF LE SONDAGE `Initial` D'UN SERVEUR**, qu'un `Handshake` ne
+        // remplace pas (voir `sondage_initial` ; `composer` en décide).
+        if sondage_fait {
             self.sonder = false;
         }
+        self.sondage_initial &= self.sonder;
         // **LE MARQUEUR NE BOUGE QUE SI QUELQUE CHOSE A SOLLICITÉ.** Un
         // datagramme qui ne porterait que des acquittements ne maintient rien :
         // le pair ne répondra pas, et le chemin ne se rouvre pas.
         if sollicite {
             self.etat.on_keepalive_sent(maintenant);
+            // Annexe A.5 de RFC 9002 : un paquet en vol réarme le délai.
+            self.ancre_du_sondage = maintenant;
         }
         self.maintenir = false;
         // ── §4.9.1 DE RFC 9001 : LE CLIENT JETTE SES CLÉS `Initial` EN ÉMETTANT ──
@@ -1115,13 +1223,17 @@ impl Connection {
         self.initiales_reception = None;
         let rendus = self.emis[rang_de(Space::Initial)].discard();
         self.congestion.on_discarded(rendus);
+        // Un espace jeté n'a plus rien à sonder : un sondage `Initial` encore dû
+        // n'aurait plus d'espace où partir, et resterait dû pour toujours.
+        self.sondage_initial = false;
         self.sortie[rang_de(Space::Initial)] = Sortie::default();
         self.enveloppes[rang_de(Space::Initial)].clear();
     }
 
     /// Compose un datagramme dans `out`, sur `place` octets au plus.
     ///
-    /// Rend ce qu'il occupe, et s'il sollicite un acquittement.
+    /// Rend ce qu'il occupe, s'il sollicite un acquittement, et si le sondage
+    /// dû — s'il y en a un — est fait.
     ///
     /// `restreint` ne laisse poser que ce qui ne sollicite pas — l'`ACK` et la
     /// fermeture — dans tous les espaces : c'est le datagramme qui passe outre
@@ -1132,10 +1244,13 @@ impl Connection {
         place: usize,
         restreint: bool,
         maintenant: u64,
-    ) -> (usize, bool) {
+    ) -> (usize, bool, bool) {
         let mut ecrit = 0_usize;
         let mut porte_un_initial = false;
         let mut sollicite = false;
+        let mut initial_sollicite = false;
+        // Ce qu'était `sonder` en entrant : on le suspend peut-être plus bas.
+        let sonder = self.sonder;
         let mut a_bourrer = false;
         // Le rang du dernier paquet qui sollicite : c'est lui qui portera le
         // bourrage (voir plus bas). Le `1-RTT` n'en est jamais, puisqu'il ne
@@ -1163,11 +1278,23 @@ impl Connection {
                     break;
                 }
             }
+            // ── §6.2.4 DE RFC 9002 : LE SONDAGE `Initial` D'UN SERVEUR NE PART
+            // QU'EN `Initial` ── (revue de sécurité du 2026-12-14, m5)
+            //
+            // S'il n'a pas pu partir en `Initial` — sous le plancher, l'`Initial`
+            // ne porte que l'acquittement —, aucun `PING` ne part à sa place
+            // dans les autres espaces : on suspend `sonder` le temps de les
+            // composer. Ce qu'ils ont de dû (acquittements, retransmissions)
+            // part quand même.
+            if espace == Space::Handshake {
+                self.sonder &= !(self.sondage_initial && !initial_sollicite);
+            }
             let reste = out.get_mut(ecrit..place).unwrap_or_default();
             let Some((avance, elicite)) = self.un_envoi(espace, reste, restreint, maintenant)
             else {
                 continue;
             };
+            initial_sollicite |= espace == Space::Initial && elicite;
             porte_un_initial |= espace == Space::Initial;
             sollicite |= elicite;
             ecrit = ecrit.saturating_add(avance);
@@ -1207,23 +1334,53 @@ impl Connection {
             }
             ecrit = ecrit.max(cible);
         }
-        (ecrit, sollicite)
+        self.sonder = sonder;
+        // Le sondage est fait quand quelque chose a sollicité — en `Initial`
+        // pour le sondage `Initial` d'un serveur.
+        //
+        // **EN FERMETURE, IL EST TENU POUR FAIT** (contre-revue de sécurité du
+        // 2026-12-14, m-i) : seul le `CONNECTION_CLOSE` part (§10.2.1) — à
+        // l'exception d'un `ACK` encore dû, qui ne sollicite pas (Air le retire
+        // aussi ; pas encore ici) —, aucun `PING` ne le portera jamais, et le
+        // garder dû ne servirait qu'à l'entretenir jusqu'à l'extinction.
+        let sondage_fait = self.fermeture.is_some()
+            || match self.sondage_initial {
+                true => initial_sollicite,
+                false => sollicite,
+            };
+        (ecrit, sollicite, sondage_fait)
     }
 
     /// Quand se réveiller — le plus proche des délais qui comptent.
+    ///
+    /// # À LA BORNE D'AMPLIFICATION, PAS DE SONDAGE DU SERVEUR
+    ///
+    /// §6.2.2.1 de RFC 9002 : « If no additional data can be sent, the server's
+    /// PTO timer MUST NOT be armed until datagrams have been received from the
+    /// client. » **LA VERSION PRÉCÉDENTE L'ARMAIT TOUJOURS** (revue de sécurité
+    /// du 2026-12-14) : il échéait, doublait son délai, et n'émettait rien. Le
+    /// prochain datagramme du client rouvre le budget, et le sondage se réarme.
+    /// Voir `un_sondage_peut_partir`.
+    ///
+    /// # ET LE CLIENT, LUI, SONDE MÊME SANS RIEN EN VOL
+    ///
+    /// Voir `sondage_anti_interblocage` (§6.2.2.1 de RFC 9002).
     #[must_use]
     pub fn deadline(&self, maintenant: u64) -> Option<u64> {
-        let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-        let mut quand = self.etat.deadline(pto);
+        let mut quand = plus_tot(
+            self.etat.deadline(self.pto_de_l_etat()),
+            self.sondage_anti_interblocage(),
+        );
         // **UN ACQUITTEMENT QU'ON N'A PAS PU ÉMETTRE NE RÉVEILLE PAS** : son
         // échéance ne s'efface qu'en l'émettant, et la rendre ferait répondre
         // `maintenant` sans fin (voir `acquittement_tu`). Le prochain datagramme
         // reçu la fait revenir.
         let acquittement_permis = !self.acquittement_tu;
-        for rang in 0..ESPACES {
+        for espace in TOUS_LES_ESPACES {
+            let rang = rang_de(espace);
             for candidat in [
                 self.emis[rang].loss_time(),
-                self.emis[rang].pto_deadline(&self.rtt, ACQUITTEMENT_MAX_US, self.sondages),
+                self.echeance_du_sondage(espace),
                 self.recus[rang]
                     .ack_deadline(ACQUITTEMENT_MAX_US)
                     .filter(|_| acquittement_permis),
@@ -1264,25 +1421,45 @@ impl Connection {
 
     /// Le délai est échu. Rend `true` quand la connexion vient de s'éteindre.
     pub fn on_timeout(&mut self, maintenant: u64) -> bool {
-        let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-        if self.etat.on_timeout(pto, maintenant) {
+        if self.etat.on_timeout(self.pto_de_l_etat(), maintenant) {
             return true;
         }
         for rang in 0..ESPACES {
             let perdus = self.emis[rang].detect_lost(&self.rtt, maintenant);
-            self.sur_les_pertes(rang, &perdus);
+            self.sur_les_pertes(rang, &perdus, maintenant);
         }
         // §6.2 : quand le sondage échoit, on réémet plutôt que d'attendre. Le
         // compte DOUBLE le délai suivant, et c'est le seul frein d'un émetteur
         // qui n'entend plus rien.
-        let echu = (0..ESPACES).any(|rang| {
-            self.emis[rang]
-                .pto_deadline(&self.rtt, ACQUITTEMENT_MAX_US, self.sondages)
-                .is_some_and(|quand| quand <= maintenant)
-        });
-        if echu {
-            self.sondages = self.sondages.saturating_add(1);
+        //
+        // §6.2.2.1 de RFC 9002 : quand rien ne peut partir, le délai n'est pas
+        // armé (voir `deadline`) — il ne peut donc pas échoir.
+        //
+        // **CHAQUE ESPACE SONDE CHEZ LUI** (§6.2.4) : l'échéance d'un espace dont
+        // le sondage ne pourrait pas partir n'est pas armée, et celle de
+        // l'`Initial` d'un serveur oblige à sonder en `Initial` (voir
+        // `sondage_initial`).
+        let mut echu = false;
+        let mut initial = false;
+        for espace in TOUS_LES_ESPACES {
+            let ici = self
+                .echeance_du_sondage(espace)
+                .is_some_and(|quand| quand <= maintenant);
+            echu |= ici;
+            initial |= ici && espace == Space::Initial && matches!(self.role, Role::Server);
+        }
+        // §6.2.2.1 : le sondage anti-interblocage du client échoit comme les
+        // autres, et double comme eux.
+        let interblocage = self
+            .sondage_anti_interblocage()
+            .is_some_and(|quand| quand <= maintenant);
+        if echu || interblocage {
+            // Plafonné : voir `SONDAGES_MAX`.
+            self.sondages = self.sondages.saturating_add(1).min(SONDAGES_MAX);
             self.sonder = true;
+            self.sondage_initial |= initial;
+            self.ancre_du_sondage = maintenant;
+            self.dernier_sondage_echu = maintenant;
         }
         // **LE MAINTIEN N'INCRÉMENTE RIEN.** Sa cadence est fixe, et c'est ce
         // qui le distingue du sondage : celui-ci double son délai à chaque essai
@@ -1292,6 +1469,163 @@ impl Connection {
             self.maintenir = true;
         }
         false
+    }
+
+    /// Le délai de retransmission qui borne l'inactivité et la fermeture (§10.1
+    /// et §10.2 de RFC 9000) : SANS le recul des sondages.
+    ///
+    /// # L'INACTIVITÉ NE SUIT PAS LE RECUL
+    ///
+    /// §10.1 porte le délai d'inactivité à « at least three times the current
+    /// PTO ». **LA VERSION PRÉCÉDENTE Y METTAIT LE PTO DOUBLÉ À CHAQUE SONDAGE**
+    /// (contre-revue de sécurité du 2026-12-14, M-A). Or un pair qui se tait ne
+    /// fait plus bouger le dernier signe de vie, mais il fait échoir nos
+    /// sondages : l'échéance d'inactivité reculait d'autant à chaque sondage, et
+    /// une connexion dont le pair avait disparu, des données encore en vol, ne
+    /// s'éteignait jamais. Un pair qui ouvre des connexions puis disparaît
+    /// épuisait ainsi celles d'un serveur. Le délai de base, lui, ne bouge que
+    /// sur une mesure du trajet ; la période de fermeture (§10.2) en prend la
+    /// même valeur.
+    fn pto_de_l_etat(&self) -> u64 {
+        self.rtt.pto(ACQUITTEMENT_MAX_US, 0)
+    }
+
+    /// L'échéance du sondage ANTI-INTERBLOCAGE du client (§6.2.2.1 de RFC
+    /// 9002), s'il en faut un.
+    ///
+    /// # LE SCÉNARIO QU'IL ROMPT
+    ///
+    /// Un serveur à grosse chaîne de certificats épuise sa borne
+    /// d'amplification (§8.1 de RFC 9000) ; le datagramme `[Initial ACK,
+    /// Handshake ACK]` du client se perd, puis la queue du vol du serveur. Le
+    /// serveur a du sollicitant en vol, mais §6.2.2.1 lui interdit de sonder
+    /// sans rien pouvoir émettre. Le client, lui, n'a plus rien qui sollicite :
+    /// son `ClientHello` est acquitté, et un acquittement ne s'acquitte pas.
+    /// **PERSONNE NE PARLE, ET LA CONNEXION MEURT AU DÉLAI D'INACTIVITÉ** (revue
+    /// de sécurité du 2026-12-14).
+    ///
+    /// §6.2.2.1 : « the client MUST set the PTO timer if the client has not
+    /// received an acknowledgment for any of its Handshake packets and the
+    /// handshake is not confirmed […], even if there are no packets in
+    /// flight. » §6.2.4 demande un `Handshake` qui sollicite si l'on en a les
+    /// clés, un `Initial` bourré sinon. **CE QUI PART, EXACTEMENT** : `un_envoi`
+    /// pose un `PING` dans CHAQUE espace dont on tient les clés d'émission.
+    /// Sans clés `Handshake`, c'est un `Initial` bourré à 1200 octets. Avec les
+    /// deux jeux de clés — le client garde ses clés `Initial` jusqu'à son
+    /// premier `Handshake` émis (§4.9.1 de RFC 9001) —, c'est un `Initial` ET un
+    /// `Handshake` qui sollicitent tous deux, accolés dans un même datagramme
+    /// bourré à 1200 octets (§14.1). Ce datagramme-là émis, les clés `Initial`
+    /// sont jetées, et les sondages suivants ne partent plus qu'en `Handshake`.
+    /// Dans tous les cas, il donne au serveur de quoi émettre de nouveau.
+    ///
+    /// **SANS `max_ack_delay`** (annexe A.8 de RFC 9002, revue de sécurité du
+    /// 2026-12-14, m6) : ce sondage vit dans les espaces `Initial` et
+    /// `Handshake`, que le pair acquitte sans délai.
+    ///
+    /// **SEULEMENT PENDANT LA POIGNÉE DE MAIN** : en fermeture, rien d'autre que
+    /// le `CONNECTION_CLOSE` ne part, et sonder ne ferait que doubler un délai.
+    /// Et seulement quand rien ne sollicite en vol : sinon, le sondage ordinaire
+    /// est armé, et il en fait autant.
+    fn sondage_anti_interblocage(&self) -> Option<u64> {
+        let attendu = !self.adresse_validee_par_le_pair
+            && matches!(self.etat.state(), State::Handshaking)
+            && !self.emis.iter().any(Sent::has_eliciting);
+        attendu.then(|| {
+            self.ancre_du_sondage
+                .saturating_add(self.rtt.pto(0, self.sondages))
+        })
+    }
+
+    /// L'échéance du sondage de cet espace (§6.2.1 de RFC 9002), s'il en faut
+    /// un.
+    ///
+    /// # PAS DE SONDAGE EN FERMETURE
+    ///
+    /// En `Closing`, seul le `CONNECTION_CLOSE` part (§10.2.1 de RFC 9000) ; en
+    /// `Draining`, rien du tout (§10.2.2). Un sondage n'y émettrait rien.
+    /// **LA VERSION PRÉCÉDENTE L'ARMAIT ENCORE** (revue de la troisième passe,
+    /// point 1). L'état suffit à le dire : `close_with` pose `fermeture` et fait
+    /// entrer l'état en `Closing` dans le même geste (ou le trouve déjà en
+    /// `Draining`) — un second test sur `fermeture` ne garderait rien de plus.
+    ///
+    /// # L'ÉCHÉANCE AVANCE À CHAQUE EXPIRATION
+    ///
+    /// Elle part du plus tard de deux instants : l'envoi du dernier paquet qui
+    /// sollicite dans l'espace (§6.2.1), et le dernier sondage échu. Le second
+    /// n'est plus tard que lorsque le sondage n'a rien émis DANS CET ESPACE — en
+    /// fermeture, ou quand il est parti en `Initial` (`sondage_initial`) pendant
+    /// que du `1-RTT` attendait. Sans lui, au plafond (`SONDAGES_MAX`), le délai
+    /// ne doublait plus, l'échéance restait dans le passé, et `deadline()`
+    /// rendait `maintenant` sans fin. **APRÈS `on_timeout(t)`, AUCUNE ÉCHÉANCE
+    /// DE SONDAGE NE TOMBE PLUS À `t` OU AVANT** : un sondage échu pose
+    /// `dernier_sondage_echu` à `t`, et le délai est non nul.
+    ///
+    /// Le prix : quand le sondage n'a rien pu émettre dans un espace, le
+    /// suivant y part du dernier échu, et non du dernier envoi — un peu plus
+    /// tard que la RFC. On n'utilise pas `ancre_du_sondage`, qui bouge aussi sur
+    /// chaque `ACK` qui acquitte du neuf : elle retarderait le sondage au-delà
+    /// de la RFC dans le cas ordinaire d'un vol acquitté en partie.
+    fn echeance_du_sondage(&self, espace: Space) -> Option<u64> {
+        let en_service = matches!(self.etat.state(), State::Handshaking | State::Confirmed);
+        if !en_service || !self.un_sondage_peut_partir(espace) {
+            return None;
+        }
+        let delai = delai_d_acquittement_du_pto(espace);
+        self.emis[rang_de(espace)]
+            .pto_deadline(&self.rtt, delai, self.sondages)
+            .map(|quand| {
+                quand.max(
+                    self.dernier_sondage_echu
+                        .saturating_add(self.rtt.pto(delai, self.sondages)),
+                )
+            })
+    }
+
+    /// Un sondage aurait-il la place de partir (§6.2.2.1 de RFC 9002) ?
+    ///
+    /// # « RIEN NE PEUT PARTIR » N'EST PAS « BUDGET NUL »
+    ///
+    /// « If no additional data can be sent, the server's PTO timer MUST NOT be
+    /// armed until datagrams have been received from the client. » Le budget
+    /// ne tombe presque jamais à zéro : le dernier paquet d'un vol en laisse
+    /// quelques octets. **UN RELIQUAT TROP COURT NE PORTE AUCUN PAQUET**, et un
+    /// sondage armé dessus échoirait, doublerait son délai, et n'émettrait rien
+    /// — si bien que, le budget revenu, le serveur attendrait encore un délai
+    /// doublé pour rien.
+    ///
+    /// # CE QU'ON MESURE, EXACTEMENT
+    ///
+    /// Au plancher de §14.1 ou au-delà — ce qui comprend l'adresse validée, où
+    /// le budget est illimité —, un `Initial` bourré tient. En deçà, seul un
+    /// `Handshake` peut solliciter (`un_envoi` bride l'`Initial`), et l'on
+    /// demande à `payload_capacity` — la question même que pose `un_envoi` —
+    /// s'il en tient un. **LE `1-RTT` N'EST PAS CONSIDÉRÉ** : un serveur à la
+    /// borne tient toujours ses clés `Handshake`, et ne pas armer quand seul un
+    /// `1-RTT` tiendrait est l'erreur prudente — le sondage du client y pourvoit.
+    ///
+    /// # L'ESPACE `Initial` NE SONDE QU'AU PLANCHER
+    ///
+    /// Sous 1200 octets, rien qui sollicite ne part en `Initial` (`un_envoi`),
+    /// et un `PING` en `Handshake` ne remplace pas son sondage (voir
+    /// `sondage_initial`, revue de sécurité du 2026-12-14, m5). Son échéance
+    /// n'est donc pas armée : le prochain datagramme du client la rouvre.
+    fn un_sondage_peut_partir(&self, espace: Space) -> bool {
+        let budget = self.etat.send_budget();
+        if budget >= u64::try_from(INITIAL_DATAGRAM_OCTETS_MIN).unwrap_or(u64::MAX) {
+            return true;
+        }
+        if espace == Space::Initial {
+            return false;
+        }
+        let place = usize::try_from(budget).unwrap_or(0);
+        let rang = rang_de(Space::Handshake);
+        self.chiffrement[rang].is_some()
+            && payload_capacity(
+                &self.plan_de(Space::Handshake),
+                self.prochain[rang],
+                self.emis[rang].largest_acked(),
+                place,
+            ) >= 4
     }
 
     /// Ouvre un paquet et traite ses trames. Rend ce qu'il occupait.
@@ -1550,12 +1884,14 @@ impl Connection {
                 Role::Client => {
                     self.poignee.confirmee_par_le_pair();
                     self.etat.on_handshake_confirmed();
+                    // Annexe A.6 de RFC 9002 : la confirmation vaut validation.
+                    self.adresse_validee_par_le_pair = true;
                 }
             },
             Frame::Ack(ref ack) => self.sur_un_acquittement(ack, niveau.space(), maintenant)?,
             Frame::ConnectionClose { .. } => {
-                let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-                self.etat.on_connection_close(pto, maintenant);
+                self.etat
+                    .on_connection_close(self.pto_de_l_etat(), maintenant);
             }
             Frame::Stream {
                 stream,
@@ -1868,12 +2204,34 @@ impl Connection {
         maintenant: u64,
     ) -> Result<(), Error> {
         let rang = rang_de(espace);
+        // §13.1 de RFC 9000 : « An endpoint SHOULD treat receipt of an
+        // acknowledgment for a packet it did not send as a connection error of
+        // type PROTOCOL_VIOLATION ». **ON LE DÉTECTE AVANT TOUT** (revue de
+        // sécurité du 2026-12-14, m3) : `on_ack_each` retiendrait ce numéro
+        // comme plus grand acquitté, et la détection de perte, au seuil de
+        // paquets, déclarerait perdu tout ce qui est en vol — un pair diviserait
+        // ainsi notre fenêtre à volonté. Les numéros d'un espace partent de zéro
+        // et croissent un à un : tout ce qui est parti est sous `prochain`.
+        if ack.largest >= self.prochain[rang] {
+            return Err(Error::new(Reason::Quic(
+                ams_quic::Reason::AckOfUnsentPacket,
+            )));
+        }
         // **`false` : ON NE PRÉTEND PAS SAVOIR D'AVANCE** si cet `ACK` a déjà
         // été vu. §13.2.3 de RFC 9000 fait réacquitter ce qui l'a déjà été, et
         // c'est `Sent::on_ack` qui tranche — il ne rend un plus grand
         // nouvellement acquitté que s'il en a réellement retiré un.
+        //
+        // **LA CONGESTION APPREND CHAQUE PAQUET AVEC SON INSTANT D'ENVOI**
+        // (annexe B.5 de RFC 9002) : c'est lui, et non l'instant de cet `ACK`,
+        // qui dit si le paquet était parti pendant la récupération (§7.3.2). La
+        // version précédente passait le total et `maintenant` (revue de
+        // sécurité du 2026-12-14).
+        let congestion = &mut self.congestion;
         let acquis = self.emis[rang]
-            .on_ack(ack, false)
+            .on_ack_each(ack, false, |octets, parti_a| {
+                congestion.on_acked(octets, parti_a);
+            })
             .map_err(|_| Error::new(Reason::Quic(ams_quic::Reason::TooManyHoles)))?;
 
         // §5.1 de RFC 9002 : l'échantillon de trajet ne se prend que sur le plus
@@ -1885,18 +2243,37 @@ impl Connection {
             let annonce = decode_ack_delay(ack.delay, self.exposant).unwrap_or(0);
             self.rtt.sample(aller_retour, annonce, ACQUITTEMENT_MAX_US);
         }
-        if acquis.bytes > 0 {
-            self.congestion.on_acked(acquis.bytes, maintenant);
+        // §6.2.2.1 de RFC 9002, et l'annexe A.7 qui réarme le délai à chaque
+        // `ACK` : le sondage anti-interblocage repart d'ici — **SI L'`ACK` A
+        // ACQUITTÉ QUELQUE CHOSE DE NEUF** (A.7 rend la main avant le réarmement
+        // quand rien ne l'est ; contre-revue de sécurité du 2026-12-14, m-ii).
+        // Un pair qui répéterait un `ACK` déjà vu repousserait sinon le sondage
+        // à volonté.
+        if acquis.count > 0 {
+            self.ancre_du_sondage = maintenant;
+        }
+        // **UN `ACK` EN `Handshake` PROUVE QUE LE SERVEUR A VALIDÉ NOTRE
+        // ADRESSE** (§8.1 de RFC 9000, `PeerCompletedAddressValidation` de
+        // l'annexe A.6 de RFC 9002) : il a lu un paquet `Handshake`, ce que seul
+        // le détenteur de l'adresse pouvait lui envoyer. Côté serveur, le
+        // drapeau est déjà vrai.
+        if espace == Space::Handshake {
+            self.adresse_validee_par_le_pair = true;
         }
         // **UN ACQUITTEMENT REMET LE COMPTE DE SONDAGES À ZÉRO** : le pair
-        // parle, donc le doublement n'a plus de raison d'être.
-        if acquis.count > 0 {
+        // parle, donc le doublement n'a plus de raison d'être — **SAUF CHEZ UN
+        // CLIENT DONT L'ADRESSE N'EST PAS ENCORE VALIDÉE** (annexe A.7 de RFC
+        // 9002, revue de sécurité du 2026-12-14, m6) : un `ACK` `Initial` ne dit
+        // pas que le serveur peut de nouveau émettre, et repartir d'un délai
+        // court ferait sonder un serveur muré à sa borne au rythme de la
+        // première tentative.
+        if acquis.count > 0 && self.adresse_validee_par_le_pair {
             self.sondages = 0;
         }
         self.sur_les_acquittements(rang, ack);
 
         let perdus = self.emis[rang].detect_lost(&self.rtt, maintenant);
-        self.sur_les_pertes(rang, &perdus);
+        self.sur_les_pertes(rang, &perdus, maintenant);
         Ok(())
     }
 
@@ -1950,7 +2327,7 @@ impl Connection {
     }
 
     /// Ce qui est perdu repart, et la congestion en tient compte.
-    fn sur_les_pertes(&mut self, rang: usize, perdus: &ams_quic::Lost) {
+    fn sur_les_pertes(&mut self, rang: usize, perdus: &ams_quic::Lost, maintenant: u64) {
         if perdus.is_empty() {
             return;
         }
@@ -1983,7 +2360,22 @@ impl Connection {
             }
         }
         self.enveloppes[rang] = restantes;
-        self.congestion.on_lost(perdus.bytes(), 0, 0);
+        // ── ANNEXE B.8 DE RFC 9002 : LES DEUX INSTANTS, OU RIEN ──────────────
+        //
+        // **LA VERSION PRÉCÉDENTE PASSAIT `0, 0`** (revue de sécurité du
+        // 2026-12-14) : la première perte ouvrait une période de récupération
+        // commencée à l'instant zéro, et toute perte suivante, partie après
+        // zéro, s'y voyait couverte. La fenêtre ne baissait plus qu'une fois par
+        // connexion, pendant que les acquittements la faisaient croître.
+        //
+        // **ET SANS PERDU EN VOL, PAS D'ÉVÉNEMENT DE CONGESTION** : un paquet
+        // qui ne portait que des `ACK` n'était pas compté en vol (§2), et sa
+        // perte ne dit rien du chemin. La version précédente divisait la
+        // fenêtre quand même.
+        if let Some(envoye_a) = perdus.last_sent() {
+            self.congestion
+                .on_lost(perdus.bytes(), envoye_a, maintenant);
+        }
     }
 
     /// Tire de TLS ce qu'il a à dire, et installe les clés qu'il donne.
@@ -2290,7 +2682,16 @@ impl Connection {
         // **UNE SEULE TRAME POUR LES DEUX MOTIFS** : si quelque chose sollicite
         // déjà, le maintien est fait — il n'y a pas de `PING` à ajouter pour
         // tenir un chemin que le trafic tient déjà.
-        if (self.sonder || self.maintenir) && !sollicite && !retenu && pose < borne {
+        //
+        // **NI EN FERMETURE** (§10.2.1 de RFC 9000 ; contre-revue de sécurité du
+        // 2026-12-14, m-i) : seul le `CONNECTION_CLOSE` part. Un `PING` à côté le
+        // faisait solliciter, et un sondage dû se croyait fait par lui.
+        if (self.sonder || self.maintenir)
+            && !sollicite
+            && !retenu
+            && self.fermeture.is_none()
+            && pose < borne
+        {
             let place = trames.get_mut(pose..borne).unwrap_or_default();
             pose = pose.saturating_add(
                 Frame::Ping

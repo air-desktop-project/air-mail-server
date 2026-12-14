@@ -743,3 +743,62 @@ fn tout_acquitte_il_n_y_a_plus_rien_a_sonder() {
         "un paquet qui ne sollicite pas ne se sonde pas"
     );
 }
+
+/// **CHAQUE PAQUET EN VOL ACQUITTÉ EST RENDU AVEC SON INSTANT D'ENVOI**
+/// (annexe B.5 de RFC 9002, revue de sécurité du 2026-12-14).
+///
+/// C'est sur cet instant que le contrôle de congestion juge si le paquet était
+/// parti pendant la récupération. Un paquet hors du vol — qui ne portait que
+/// des `ACK` — n'y est pas rendu : il ne fait rien croître.
+#[test]
+fn chaque_paquet_acquitte_est_rendu_avec_son_instant_d_envoi() {
+    let mut espace = Sent::new();
+    espace.on_sent(0, 1_000, 1_200, true, true).expect("place");
+    espace.on_sent(1, 2_000, 40, false, false).expect("place");
+    espace.on_sent(2, 3_000, 900, true, true).expect("place");
+    let mut vus = std::vec::Vec::new();
+
+    let acquis = espace
+        .on_ack_each(&ack(2, 2), false, |octets, parti_a| {
+            vus.push((octets, parti_a))
+        })
+        .expect("lisible");
+
+    assert_eq!(vus, std::vec![(1_200, 1_000), (900, 3_000)]);
+    assert_eq!(acquis.count, 3);
+    assert_eq!(acquis.bytes, 2_100);
+    assert_eq!(espace.in_flight(), 0);
+}
+
+/// **LA PERTE REND L'INSTANT D'ENVOI DU PLUS RÉCENT DES PERDUS EN VOL** (annexe
+/// B.8 de RFC 9002) — et rien quand aucun perdu n'était en vol : il n'y a alors
+/// pas d'événement de congestion.
+#[test]
+fn la_perte_rend_l_envoi_du_plus_recent_des_perdus_en_vol() {
+    let rtt = trajet(50_000);
+    let mut espace = Sent::new();
+    espace.on_sent(0, 1_000, 1_200, true, true).expect("place");
+    espace.on_sent(1, 1_500, 1_200, true, true).expect("place");
+    espace.on_sent(2, 1_800, 40, false, false).expect("place");
+    espace.on_sent(5, 1_900, 1_200, true, true).expect("place");
+    espace.on_ack(&ack(5, 0), false).expect("lisible");
+
+    let perdus = espace.detect_lost(&rtt, 2_000);
+
+    assert_eq!(perdus.numbers(), &[0, 1, 2]);
+    assert_eq!(
+        perdus.last_sent(),
+        Some(1_500),
+        "le paquet 2 n'était pas en vol"
+    );
+    assert_eq!(perdus.bytes(), 2_400);
+
+    let mut sans_vol = Sent::new();
+    sans_vol.on_sent(0, 1_000, 40, false, false).expect("place");
+    sans_vol.on_sent(3, 1_100, 40, false, false).expect("place");
+    sans_vol.on_ack(&ack(3, 0), false).expect("lisible");
+    let perdus = sans_vol.detect_lost(&rtt, 1_200);
+    assert_eq!(perdus.numbers(), &[0]);
+    assert_eq!(perdus.last_sent(), None, "aucun perdu en vol");
+    assert_eq!(perdus.bytes(), 0);
+}

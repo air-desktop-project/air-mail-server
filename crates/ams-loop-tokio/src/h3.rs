@@ -611,7 +611,8 @@ impl<'a, A: Api> Http3Application<'a, A> {
     /// §8.1 : le code applicatif dit au pair ce qu'il a fait de travers. Sans
     /// lui, il attendrait son délai d'inactivité sans savoir pourquoi.
     fn condamner(connexion: &mut Connection, faute: &ams_h3::Error) {
-        connexion.close_with(faute.close_code(), crate::http::maintenant());
+        // L'horloge de la pile QUIC, et non celle d'HTTP : voir `quic::maintenant`.
+        connexion.close_with(faute.close_code(), crate::quic::maintenant());
     }
 }
 
