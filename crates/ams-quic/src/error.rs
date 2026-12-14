@@ -133,6 +133,17 @@ pub enum Reason {
     /// dérive — ce qui se voit dans un débit qui s'écroule, jamais dans un
     /// journal.
     PacketNumberReused,
+    /// Le pair acquitte un numéro de paquet qu'on n'a jamais émis (§13.1 de
+    /// RFC 9000).
+    ///
+    /// « An endpoint SHOULD treat receipt of an acknowledgment for a packet it
+    /// did not send as a connection error of type PROTOCOL_VIOLATION, if it is
+    /// able to detect the condition. » **ON SAIT LE DÉTECTER, DONC ON LE FAIT**
+    /// (revue de sécurité du 2026-12-14, m3) : le plus grand acquitté entre
+    /// dans la détection de perte et dans le codage des numéros. Un pair qui
+    /// acquitterait un numéro à venir ferait déclarer perdu, au seuil de
+    /// paquets, tout ce qui est en vol — et diviser la fenêtre à volonté.
+    AckOfUnsentPacket,
 }
 
 impl Reason {
@@ -169,6 +180,8 @@ impl Reason {
             Self::CryptoInZeroRtt | Self::CryptoAfterLevel | Self::CryptoNotConsumed => {
                 Some(TransportError::ProtocolViolation)
             }
+            // §13.1 : acquitter ce qui n'est jamais parti.
+            Self::AckOfUnsentPacket => Some(TransportError::ProtocolViolation),
             Self::CryptoBufferExceeded => Some(TransportError::CryptoBufferExceeded),
             // §12.3 nous l'interdit à NOUS : le pair n'y est pour rien.
             Self::PacketNumberReused => Some(TransportError::InternalError),
@@ -245,6 +258,7 @@ impl core::fmt::Display for Error {
             Reason::CryptoNotConsumed => "des clés plus hautes, et des octets non lus plus bas",
             Reason::CryptoBufferExceeded => "plus de CRYPTO hors d'ordre qu'on n'en retient",
             Reason::PacketNumberReused => "on a voulu réemployer un numéro de paquet",
+            Reason::AckOfUnsentPacket => "le pair acquitte un paquet jamais émis",
         };
         let suite = match self.se_jette() {
             true => "on le jette",

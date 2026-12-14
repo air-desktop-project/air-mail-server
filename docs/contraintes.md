@@ -584,13 +584,49 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > `sous_le_plancher_le_sondage_tient_s_il_tient_en_handshake`, les deux essais de
 > `ams-quic` (`on_ack_each`, `last_sent`) et les deux de `ams-proto-quic`.
 > `sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage` perd désormais aussi
-> les sondages 4 à 8 du client : sans cela, c'est le sondage du client, et non
-> celui du serveur, qui débloque. Mesuré : avec des identifiants de 4 et 8
+> les datagrammes 3 à 11 du client, tous partis avant le premier sondage du
+> serveur : sans cela, c'est le sondage du client, et non celui du serveur, qui
+> débloque. Mesuré : avec des identifiants de 4 et 8
 > octets, le vol du serveur s'arrête sur 56 octets de budget dès que la chaîne
 > déborde la borne. C'est assez pour un `PING` `Handshake`, et ce serveur ne
 > s'interbloque pas dans ce cas. **La congestion persistante (§ 7.6) n'est pas
 > branchée** : `Lost::persistent_window` et `Congestion::on_persistent_congestion`
 > existent, mais rien ne les appelle.
+>
+> **Seconde passe de la même revue** (verdict « apte avec réserves »), chaque
+> point avec un essai qui échoue sous la variante du code qui le défait :
+>
+> - **m1** : en évitement de congestion, `on_acked` est appelé paquet par paquet,
+>   et `1200 × octets / fenêtre` tronquait le gain à zéro au-delà de 1,44 Mo de
+>   fenêtre. Un cumul (`acquittes_en_evitement`) ajoute un datagramme par fenêtre
+>   acquittée (`l_evitement_croit_d_un_datagramme_par_fenetre`) ;
+> - **m2** : le début de la récupération est borné par l'instant d'envoi
+>   (`instant.max(envoye_a)`), et l'horloge doit être monotone
+>   (`une_horloge_qui_recule_ne_divise_pas_deux_fois`). **Ce n'est pas le cas
+>   aujourd'hui** : `ams-loop-tokio` (`quic.rs`) et `ams-quic-dial` passent
+>   l'heure murale (`SystemTime`). La borne limite le dégât d'un recul, elle ne
+>   remplace pas une horloge monotone ;
+> - **m3** : un `ACK` d'un numéro jamais émis ferme en `PROTOCOL_VIOLATION`
+>   (§ 13.1 de RFC 9000, `Reason::AckOfUnsentPacket` ;
+>   `un_acquittement_d_un_paquet_jamais_emis_condamne`) ;
+> - **m5** : le sondage `Initial` d'un serveur ne part qu'en `Initial` ; sous
+>   1200 octets de budget, rien ne part à sa place et il reste dû, et le délai
+>   `Initial` n'est armé qu'au plancher
+>   (`le_sondage_initial_du_serveur_part_en_initial_ou_ne_part_pas`,
+>   `jeter_les_initiales_efface_leur_sondage`) ;
+> - **m6** : un `ACK` ne remet plus les sondages à zéro tant que l'adresse du
+>   client n'est pas validée (annexe A.7), et le PTO des espaces `Initial` et
+>   `Handshake` ne compte plus `max_ack_delay` (annexe A.8)
+>   (`un_acquittement_initial_ne_remet_pas_les_sondages_a_zero`,
+>   `le_pto_de_la_poignee_de_main_ne_compte_pas_le_delai_d_acquittement`) ;
+> - **m8** : la doc du sondage anti-interblocage dit ce qui part avec les deux
+>   jeux de clés (`Initial` et `Handshake` accolés, bourrés).
+>
+> **Restent non faits** : le `max_ack_delay` annoncé par le pair n'est pas lu (le
+> PTO `Application` et le plafond du délai annoncé prennent notre constante de
+> 25 ms) ; pas de garde « limité par l'application » ni de plafond de fenêtre, pas
+> de saut de numéros de paquet (§ 21.4 de RFC 9000) ; un délai d'inactivité nul
+> laisse le serveur sans aucune échéance ; la congestion persistante (§ 7.6).
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau
