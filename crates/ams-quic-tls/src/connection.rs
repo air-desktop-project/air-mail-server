@@ -127,14 +127,26 @@ const ACQUITTEMENT_MAX_US: u64 = ACQUITTEMENT_MAX_MS.saturating_mul(1_000);
 /// Les trois espaces de numérotation, dans l'ordre de leurs rangs.
 const TOUS_LES_ESPACES: [Space; ESPACES] = [Space::Initial, Space::Handshake, Space::Application];
 
-/// Le plus de doublements que le délai de sondage s'autorise (§6.2.1 de RFC
-/// 9002).
+/// Le plus de doublements que le délai de sondage s'autorise.
 ///
-/// **LE RECUL N'A PAS À CROÎTRE SANS FIN** (contre-revue de sécurité du
-/// 2026-12-14, M-A) : chaque sondage sans réponse double le délai suivant. Dix
-/// doublements — mille vingt-quatre fois le délai de base — dépassent de loin
-/// tout délai d'inactivité raisonnable : la connexion s'éteint bien avant que le
-/// plafond ne serve, et il ne sert qu'à borner ce qui en dépend.
+/// # UN ÉCART ASSUMÉ À RFC 9002
+///
+/// §6.2.1 demande de DOUBLER le délai à chaque sondage sans réponse, sans
+/// borne. **CE PLAFOND S'EN ÉCARTE** (contre-revue de sécurité du 2026-12-14,
+/// M-A) : au-delà de dix doublements — mille vingt-quatre fois le délai de
+/// base —, le délai ne croît plus. Ce qui le justifie : depuis M-A, c'est
+/// l'inactivité (§10.1 de RFC 9000), et non le recul, qui borne la vie d'une
+/// connexion dont le pair s'est tu. Le recul n'a plus à la borner, et un
+/// compte sans plafond ne servait qu'à faire grandir des délais que
+/// l'inactivité coupe de toute façon.
+///
+/// **IL N'EST PAS VRAI QUE LE PLAFOND NE SERVE JAMAIS** : en réseau local, le
+/// délai de base de l'espace applicatif vaut environ 26 ms, et dix doublements
+/// font environ 26,6 s — moins que les 30 s d'inactivité par défaut. Le
+/// plafond est donc atteint, et c'est pourquoi l'échéance d'un sondage part du
+/// dernier sondage échu (voir `echeance_du_sondage`) : sans cela, une échéance
+/// passée ne bougeait plus au plafond, et `deadline()` rendait `maintenant`
+/// sans fin (revue de la troisième passe, point 1).
 const SONDAGES_MAX: u32 = 10;
 
 /// Le délai d'acquittement que le sondage de cet espace attend en plus (annexe
@@ -385,6 +397,9 @@ pub struct Connection {
     /// appel : y lire `maintenant` repousserait l'échéance à chaque réveil, et
     /// elle n'arriverait jamais.
     ancre_du_sondage: u64,
+    /// L'instant du dernier sondage échu : l'échéance du suivant n'en part pas
+    /// plus tôt (voir `echeance_du_sondage`).
+    dernier_sondage_echu: u64,
     /// Faut-il MAINTENIR la connexion au prochain envoi ?
     ///
     /// # DEUX MOTIFS D'ÉMETTRE UN `PING`, ET ILS NE SE CONFONDENT PAS
@@ -621,6 +636,7 @@ impl Connection {
             sondage_initial: false,
             adresse_validee_par_le_pair: false,
             ancre_du_sondage: maintenant,
+            dernier_sondage_echu: 0,
             maintenir: false,
             acquittement_tu: false,
             a_confirmer: false,
@@ -753,6 +769,7 @@ impl Connection {
             // Un serveur n'a pas de borne d'amplification à se faire lever.
             adresse_validee_par_le_pair: true,
             ancre_du_sondage: maintenant,
+            dernier_sondage_echu: 0,
             maintenir: false,
             acquittement_tu: false,
             a_confirmer: false,
@@ -860,6 +877,12 @@ impl Connection {
     pub fn close_with(&mut self, code: u64, maintenant: u64) {
         self.fermeture = Some(code);
         self.a_dire = true;
+        // §10.2.1 de RFC 9000 : en fermeture, seul le `CONNECTION_CLOSE` part.
+        // Un `HANDSHAKE_DONE` encore dû ne partira donc plus — et ne redeviendra
+        // pas dû, puisque plus aucun paquet n'est traité. **IL PARTAIT JUSQU'ICI
+        // À CÔTÉ DU `CONNECTION_CLOSE`** (revue de la troisième passe, point 4),
+        // comme le `PING` que m-i a retiré.
+        self.a_confirmer = false;
         self.etat.close(self.pto_de_l_etat(), maintenant);
     }
 
@@ -1294,9 +1317,10 @@ impl Connection {
         // pour le sondage `Initial` d'un serveur.
         //
         // **EN FERMETURE, IL EST TENU POUR FAIT** (contre-revue de sécurité du
-        // 2026-12-14, m-i) : seul le `CONNECTION_CLOSE` part (§10.2.1), aucun
-        // `PING` ne le portera jamais, et le garder dû ne servirait qu'à
-        // l'entretenir jusqu'à l'extinction.
+        // 2026-12-14, m-i) : seul le `CONNECTION_CLOSE` part (§10.2.1) — à
+        // l'exception d'un `ACK` encore dû, qui ne sollicite pas (Air le retire
+        // aussi ; pas encore ici) —, aucun `PING` ne le portera jamais, et le
+        // garder dû ne servirait qu'à l'entretenir jusqu'à l'extinction.
         let sondage_fait = self.fermeture.is_some()
             || match self.sondage_initial {
                 true => initial_sollicite,
@@ -1332,16 +1356,9 @@ impl Connection {
         let acquittement_permis = !self.acquittement_tu;
         for espace in TOUS_LES_ESPACES {
             let rang = rang_de(espace);
-            let sondage_permis = self.un_sondage_peut_partir(espace);
             for candidat in [
                 self.emis[rang].loss_time(),
-                self.emis[rang]
-                    .pto_deadline(
-                        &self.rtt,
-                        delai_d_acquittement_du_pto(espace),
-                        self.sondages,
-                    )
-                    .filter(|_| sondage_permis),
+                self.echeance_du_sondage(espace),
                 self.recus[rang]
                     .ack_deadline(ACQUITTEMENT_MAX_US)
                     .filter(|_| acquittement_permis),
@@ -1403,14 +1420,9 @@ impl Connection {
         let mut echu = false;
         let mut initial = false;
         for espace in TOUS_LES_ESPACES {
-            let ici = self.un_sondage_peut_partir(espace)
-                && self.emis[rang_de(espace)]
-                    .pto_deadline(
-                        &self.rtt,
-                        delai_d_acquittement_du_pto(espace),
-                        self.sondages,
-                    )
-                    .is_some_and(|quand| quand <= maintenant);
+            let ici = self
+                .echeance_du_sondage(espace)
+                .is_some_and(|quand| quand <= maintenant);
             echu |= ici;
             initial |= ici && espace == Space::Initial && matches!(self.role, Role::Server);
         }
@@ -1425,6 +1437,7 @@ impl Connection {
             self.sonder = true;
             self.sondage_initial |= initial;
             self.ancre_du_sondage = maintenant;
+            self.dernier_sondage_echu = maintenant;
         }
         // **LE MAINTIEN N'INCRÉMENTE RIEN.** Sa cadence est fixe, et c'est ce
         // qui le distingue du sondage : celui-ci double son délai à chaque essai
@@ -1499,6 +1512,51 @@ impl Connection {
             self.ancre_du_sondage
                 .saturating_add(self.rtt.pto(0, self.sondages))
         })
+    }
+
+    /// L'échéance du sondage de cet espace (§6.2.1 de RFC 9002), s'il en faut
+    /// un.
+    ///
+    /// # PAS DE SONDAGE EN FERMETURE
+    ///
+    /// En `Closing`, seul le `CONNECTION_CLOSE` part (§10.2.1 de RFC 9000) ; en
+    /// `Draining`, rien du tout (§10.2.2). Un sondage n'y émettrait rien.
+    /// **LA VERSION PRÉCÉDENTE L'ARMAIT ENCORE** (revue de la troisième passe,
+    /// point 1). L'état suffit à le dire : `close_with` pose `fermeture` et fait
+    /// entrer l'état en `Closing` dans le même geste (ou le trouve déjà en
+    /// `Draining`) — un second test sur `fermeture` ne garderait rien de plus.
+    ///
+    /// # L'ÉCHÉANCE AVANCE À CHAQUE EXPIRATION
+    ///
+    /// Elle part du plus tard de deux instants : l'envoi du dernier paquet qui
+    /// sollicite dans l'espace (§6.2.1), et le dernier sondage échu. Le second
+    /// n'est plus tard que lorsque le sondage n'a rien émis DANS CET ESPACE — en
+    /// fermeture, ou quand il est parti en `Initial` (`sondage_initial`) pendant
+    /// que du `1-RTT` attendait. Sans lui, au plafond (`SONDAGES_MAX`), le délai
+    /// ne doublait plus, l'échéance restait dans le passé, et `deadline()`
+    /// rendait `maintenant` sans fin. **APRÈS `on_timeout(t)`, AUCUNE ÉCHÉANCE
+    /// DE SONDAGE NE TOMBE PLUS À `t` OU AVANT** : un sondage échu pose
+    /// `dernier_sondage_echu` à `t`, et le délai est non nul.
+    ///
+    /// Le prix : quand le sondage n'a rien pu émettre dans un espace, le
+    /// suivant y part du dernier échu, et non du dernier envoi — un peu plus
+    /// tard que la RFC. On n'utilise pas `ancre_du_sondage`, qui bouge aussi sur
+    /// chaque `ACK` qui acquitte du neuf : elle retarderait le sondage au-delà
+    /// de la RFC dans le cas ordinaire d'un vol acquitté en partie.
+    fn echeance_du_sondage(&self, espace: Space) -> Option<u64> {
+        let en_service = matches!(self.etat.state(), State::Handshaking | State::Confirmed);
+        if !en_service || !self.un_sondage_peut_partir(espace) {
+            return None;
+        }
+        let delai = delai_d_acquittement_du_pto(espace);
+        self.emis[rang_de(espace)]
+            .pto_deadline(&self.rtt, delai, self.sondages)
+            .map(|quand| {
+                quand.max(
+                    self.dernier_sondage_echu
+                        .saturating_add(self.rtt.pto(delai, self.sondages)),
+                )
+            })
     }
 
     /// Un sondage aurait-il la place de partir (§6.2.2.1 de RFC 9002) ?
