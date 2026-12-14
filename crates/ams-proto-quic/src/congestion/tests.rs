@@ -244,3 +244,45 @@ fn un_espace_jete_sort_du_vol_sans_toucher_a_la_fenetre() {
     assert_eq!(controle.in_flight(), 0);
     assert_eq!(controle.window(), INITIAL_WINDOW);
 }
+
+/// **DEUX PERTES DANS DEUX PÉRIODES SUCCESSIVES : DEUX DIVISIONS** (§7.3.2 et
+/// annexe B.8 de RFC 9002) — à condition de recevoir les VRAIS instants.
+///
+/// L'appelant passait `0, 0` (revue de sécurité du 2026-12-14) : la période
+/// commençait à zéro, et toute perte suivante s'y voyait couverte. Ce module-ci
+/// faisait déjà ce qu'il fallait des instants qu'on lui donnait ; l'essai qui
+/// échoue sans la correction vit chez l'appelant (`ams-quic-tls`).
+#[test]
+fn deux_periodes_successives_divisent_deux_fois() {
+    let mut controle = Congestion::new();
+    controle.on_sent(INITIAL_WINDOW);
+    controle.on_lost(1_200, 1_000, 2_000);
+    assert_eq!(controle.window(), INITIAL_WINDOW / 2);
+    // Parti à 2 500, après le début de la première période (2 000).
+    controle.on_lost(1_200, 2_500, 3_000);
+    assert_eq!(controle.window(), INITIAL_WINDOW / 4);
+
+    // L'appel fautif d'autrefois : la seconde perte n'aurait rien divisé.
+    let mut fautif = Congestion::new();
+    fautif.on_sent(INITIAL_WINDOW);
+    fautif.on_lost(1_200, 0, 0);
+    fautif.on_lost(1_200, 0, 0);
+    assert_eq!(fautif.window(), INITIAL_WINDOW / 2, "une seule division");
+}
+
+/// **UN ACQUITTEMENT SE JUGE SUR L'INSTANT D'ENVOI DU PAQUET** (§7.3.2, annexe
+/// B.5) : parti avant le début de la récupération, il ne fait rien croître, même
+/// acquitté longtemps après.
+#[test]
+fn un_acquittement_se_juge_sur_l_instant_d_envoi() {
+    let mut controle = Congestion::new();
+    controle.on_sent(INITIAL_WINDOW);
+    controle.on_lost(1_200, 500, 1_000);
+    let apres = controle.window();
+    controle.on_acked(1_200, 999);
+    assert_eq!(controle.window(), apres, "parti avant le début");
+    controle.on_acked(1_200, 1_000);
+    assert_eq!(controle.window(), apres, "parti à l'instant même du début");
+    controle.on_acked(1_200, 1_001);
+    assert!(controle.window() > apres, "parti après");
+}
