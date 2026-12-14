@@ -119,6 +119,14 @@ pub struct Lost {
     /// perdus. Les autres ne comptent pas — un paquet qu'on n'attendait pas
     /// d'acquitter ne prouve rien sur le chemin.
     fenetre: Option<(u64, u64)>,
+    /// L'instant d'envoi du plus récent des perdus EN VOL.
+    ///
+    /// **C'EST CE QUE LE CONTRÔLE DE CONGESTION DOIT RECEVOIR** (annexe B.8 de
+    /// RFC 9002, `sent_time_of_last_loss`) : il dit si la perte ouvre une
+    /// nouvelle période de récupération ou appartient à celle en cours. Sans
+    /// perdu en vol, il n'y a pas d'événement de congestion du tout — un paquet
+    /// qui ne portait que des `ACK` ne dit rien du chemin (§7).
+    dernier_envoi: Option<u64>,
 }
 
 impl Lost {
@@ -138,6 +146,13 @@ impl Lost {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.combien == 0
+    }
+
+    /// L'instant d'envoi du plus récent des perdus en vol — `None` si aucun
+    /// perdu n'était en vol, et alors la congestion n'a rien à apprendre.
+    #[must_use]
+    pub const fn last_sent(&self) -> Option<u64> {
+        self.dernier_envoi
     }
 
     /// La durée entre le plus ancien et le plus récent des perdus sollicitants
@@ -360,6 +375,27 @@ impl Sent {
 
     /// Un `ACK` est arrivé (§A.7).
     ///
+    /// Comme [`Self::on_ack_each`], sans rien dire de chaque paquet.
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::on_ack_each`].
+    pub fn on_ack(&mut self, ack: &Ack<'_>, deja: bool) -> Result<Acked, Error> {
+        self.on_ack_each(ack, deja, |_, _| {})
+    }
+
+    /// Un `ACK` est arrivé (§A.7), et `chacun` reçoit, pour chaque paquet EN
+    /// VOL nouvellement acquitté, ses octets et son instant d'envoi.
+    ///
+    /// # POURQUOI PAQUET PAR PAQUET, ET NON LE RÉSUMÉ
+    ///
+    /// Le contrôle de congestion juge chaque paquet acquitté sur son instant
+    /// d'ENVOI (annexe B.5 de RFC 9002, `OnPacketsAcked`) : un paquet parti
+    /// avant le début de la récupération ne fait pas croître la fenêtre, un
+    /// paquet parti après, si. Un même `ACK` en acquitte des deux sortes, et
+    /// aucun résumé ne sait les séparer sans connaître le début de la
+    /// récupération — que ce module n'a pas à connaître.
+    ///
     /// # LES INTERVALLES SE LISENT UNE FOIS, ET ON EN GARDE LE PLUS PETIT
     ///
     /// §19.3 les écrit du plus grand au plus petit, en différences. Les
@@ -370,7 +406,12 @@ impl Sent {
     ///
     /// [`Reason::TooManyHoles`] si l'`ACK` porte plus d'intervalles que
     /// [`ams_proto_quic::RANGES_MAX`], ou s'il est mal formé.
-    pub fn on_ack(&mut self, ack: &Ack<'_>, deja: bool) -> Result<Acked, Error> {
+    pub fn on_ack_each(
+        &mut self,
+        ack: &Ack<'_>,
+        deja: bool,
+        mut chacun: impl FnMut(u64, u64),
+    ) -> Result<Acked, Error> {
         let (intervalles, combien) = deplier(ack)?;
         let vus = intervalles.get(..combien).unwrap_or_default();
 
@@ -389,6 +430,7 @@ impl Sent {
             if paquet.en_vol {
                 acquis.bytes = acquis.bytes.saturating_add(paquet.octets);
                 self.en_vol = self.en_vol.saturating_sub(paquet.octets);
+                chacun(paquet.octets, paquet.parti_a);
             }
             acquis.eliciting |= paquet.sollicite;
             if paquet.numero == ack.largest {
@@ -432,6 +474,7 @@ impl Sent {
             combien: 0,
             octets: 0,
             fenetre: None,
+            dernier_envoi: None,
         };
         let Some(plus_grand) = self.plus_grand_acquitte else {
             return perdus;
@@ -490,6 +533,11 @@ impl Sent {
             if paquet.en_vol {
                 perdus.octets = perdus.octets.saturating_add(paquet.octets);
                 self.en_vol = self.en_vol.saturating_sub(paquet.octets);
+                perdus.dernier_envoi = Some(
+                    perdus
+                        .dernier_envoi
+                        .map_or(paquet.parti_a, |connu| connu.max(paquet.parti_a)),
+                );
             }
             // §7.6 : seuls les sollicitants EN VOL bornent la fenêtre de
             // congestion persistante.

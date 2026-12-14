@@ -552,6 +552,45 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > confirmation (§ 4.9.2 de RFC 9001) ; elles ne sont jamais remises à `None`. Le
 > commentaire dit désormais ce que fait le code ; **le comportement n'est pas
 > corrigé**.
+>
+> **0.2.76 (2026-12-14) — la fenêtre ne baissait qu'une fois par connexion, et
+> une poignée de main pouvait s'interbloquer à la borne d'amplification.** Deux
+> défauts relevés par la revue de sécurité du 2026-12-14. **RFC 9002 § 7.3.2
+> (annexes B.5 et B.8)** : `sur_les_pertes` appelait `on_lost(octets, 0, 0)`. La
+> première perte ouvrait donc une période de récupération commencée à l'instant
+> zéro, et toute perte suivante s'y voyait couverte : la fenêtre ne baissait plus,
+> pendant que les acquittements la faisaient croître. La congestion reçoit
+> désormais l'instant d'envoi du dernier perdu en vol (`Lost::last_sent`) et
+> l'instant présent. Sans perdu en vol (perte d'un paquet d'`ACK` seul), il n'y a
+> plus de division. Chaque paquet acquitté est jugé sur son instant d'envoi
+> (`Sent::on_ack_each`), et non plus sur l'instant de l'`ACK`. **RFC 9002
+> § 6.2.2.1** : le client arme un sondage tant que le serveur n'a pas validé son
+> adresse (`ACK` reçu en `Handshake`, ou `HANDSHAKE_DONE`), même sans rien en
+> vol. Le serveur, qui armait jusqu'ici son sondage quel que soit son budget,
+> ne l'arme plus quand le reste du budget ne porte aucun paquet `Handshake`.
+> Il le réarme dès qu'un datagramme du client arrive.
+>
+> Défendus par `deux_pertes_dans_deux_periodes_font_baisser_la_fenetre_deux_fois`,
+> `un_paquet_parti_avant_la_recuperation_ne_fait_pas_croitre_la_fenetre`,
+> `la_perte_d_un_acquittement_ne_divise_pas_la_fenetre`,
+> `sans_rien_en_vol_le_client_sonde_tant_que_le_serveur_n_a_pas_valide`,
+> `a_la_borne_d_amplification_la_poignee_de_main_aboutit_avant_l_inactivite` et
+> `un_reliquat_de_budget_trop_court_n_arme_pas_le_sondage`. Chacun a sa
+> contre-épreuve, une variante du code qui le fait échouer. L'essai de bout en
+> bout (chaîne de seize copies, identifiants de vingt octets, inactivité de 10 s)
+> n'aboutit pas sans le sondage du client ; avec lui, il aboutit en moins d'une
+> seconde. Sous l'ancien prédicat du serveur, il n'échoue que sur sa précondition.
+> N'ont **pas** de contre-épreuve : `le_sondage_anti_interblocage_a_ses_bornes`,
+> `sous_le_plancher_le_sondage_tient_s_il_tient_en_handshake`, les deux essais de
+> `ams-quic` (`on_ack_each`, `last_sent`) et les deux de `ams-proto-quic`.
+> `sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage` perd désormais aussi
+> les sondages 4 à 8 du client : sans cela, c'est le sondage du client, et non
+> celui du serveur, qui débloque. Mesuré : avec des identifiants de 4 et 8
+> octets, le vol du serveur s'arrête sur 56 octets de budget dès que la chaîne
+> déborde la borne. C'est assez pour un `PING` `Handshake`, et ce serveur ne
+> s'interbloque pas dans ce cas. **La congestion persistante (§ 7.6) n'est pas
+> branchée** : `Lost::persistent_window` et `Congestion::on_persistent_congestion`
+> existent, mais rien ne les appelle.
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau

@@ -4634,14 +4634,34 @@ fn premier_vol(
     std::boxed::Box<Connection>,
     u64,
 ) {
+    premier_vol_a_chaine(atelier, inactivite, 1, &CLIENT, &LOCAL)
+}
+
+/// Comme [`premier_vol`], l'autorité répétée `copies` fois derrière la feuille —
+/// c'est ce qui fait déborder le vol du serveur au-delà de sa borne
+/// d'amplification (§8.1 de RFC 9000) —, et les identifiants que chacun choisit
+/// pour lui-même.
+fn premier_vol_a_chaine(
+    atelier: &std::path::Path,
+    inactivite: u64,
+    copies: usize,
+    du_client: &[u8],
+    du_serveur: &[u8],
+) -> (
+    std::boxed::Box<Connection>,
+    std::boxed::Box<Connection>,
+    u64,
+) {
     let (autorite, mut cert, cle) = materiel(atelier).expect(SANS_OPENSSL);
-    cert.extend_from_slice(&autorite);
+    for _ in 0..copies {
+        cert.extend_from_slice(&autorite);
+    }
     let horloge = 1_000_000_u64;
     let mut client = std::boxed::Box::new(
         Connection::connect(
             config_client(&autorite, air_tls::alpn_h3()),
             rustls::pki_types::ServerName::try_from("localhost").expect("un nom"),
-            identifiant(&CLIENT),
+            identifiant(du_client),
             identifiant(&ORIGINE),
             inactivite,
             horloge,
@@ -4658,7 +4678,7 @@ fn premier_vol(
         Connection::accept(
             config_serveur(&cert, &cle),
             &arrivee,
-            identifiant(&LOCAL),
+            identifiant(du_serveur),
             arrivee.source(),
             inactivite,
             horloge,
@@ -4692,7 +4712,21 @@ fn sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage() {
     let (mut client, mut serveur, mut horloge) = premier_vol(&atelier.0, DIX_SECONDES);
     let debut = horloge;
     let mut vus = Vec::new();
-    let perdus = [(Sens::VersLeClient, 3), (Sens::VersLeServeur, 3)];
+    // **LES SONDAGES DU CLIENT SE PERDENT AUSSI** — ses datagrammes quatre à
+    // huit — depuis le sondage anti-interblocage (§6.2.2.1 de RFC 9002, revue
+    // de sécurité du 2026-12-14, 0.2.76). Sans rien en vol, le client sonde
+    // désormais lui-même, et bien plus tôt que le serveur, qui n'a pas encore
+    // d'échantillon de trajet : son `PING` `Handshake` débloquerait tout avant
+    // que le sondage du serveur — ce que cet essai surveille — ne parte.
+    let perdus = [
+        (Sens::VersLeClient, 3),
+        (Sens::VersLeServeur, 3),
+        (Sens::VersLeServeur, 4),
+        (Sens::VersLeServeur, 5),
+        (Sens::VersLeServeur, 6),
+        (Sens::VersLeServeur, 7),
+        (Sens::VersLeServeur, 8),
+    ];
 
     let abouti = sous_pertes(&mut client, &mut serveur, &mut horloge, &perdus, &mut vus);
 
@@ -5131,4 +5165,428 @@ fn un_initial_qui_ne_fait_qu_acquitter_ne_met_rien_en_vol() {
     );
     assert_eq!(client.congestion.in_flight(), avant, "rien de neuf en vol");
     vol_exact(&client, "après l'acquittement seul");
+}
+
+// ── CORRIGÉ APRÈS LA REVUE DE SÉCURITÉ (2026-12-14) ─────────────────────────
+
+/// Inscrit `combien` paquets `1-RTT` sollicitants de 1200 octets, partis à
+/// `quand`, numérotés à partir de `depuis` — et les compte en vol, comme
+/// `emettre` l'aurait fait.
+fn en_vol_applicatif(bout: &mut Connection, depuis: u64, combien: u64, quand: u64) {
+    for decalage in 0..combien {
+        bout.emis[2]
+            .on_sent(depuis.saturating_add(decalage), quand, 1_200, true, true)
+            .expect("de la place");
+        bout.congestion.on_sent(1_200);
+    }
+}
+
+/// Un `ACK` d'un seul intervalle : de `largest - first_range` à `largest`.
+fn acquitte(largest: u64, first_range: u64) -> ams_proto_quic::Ack<'static> {
+    ams_proto_quic::Ack {
+        largest,
+        delay: 0,
+        first_range,
+        range_count: 0,
+        encoded_ranges: &[],
+        ecn: None,
+    }
+}
+
+/// **DEUX PERTES DANS DEUX PÉRIODES SUCCESSIVES : LA FENÊTRE BAISSE DEUX FOIS**
+/// (§7.3.2 et annexe B.8 de RFC 9002).
+///
+/// Dix paquets partent ; un `ACK` en déclare quatre perdus — première période.
+/// Dix autres partent APRÈS ; un `ACK` en déclare encore quatre perdus. Ceux-là
+/// sont partis après le début de la première période : c'est une nouvelle
+/// congestion, et la fenêtre doit de nouveau être divisée.
+///
+/// **AVANT LA CORRECTION**, la connexion passait `on_lost(octets, 0, 0)` : la
+/// première période commençait à l'instant zéro, et la seconde perte — un
+/// paquet « parti à zéro » — s'y voyait couverte. La fenêtre, au lieu de
+/// baisser, CROISSAIT des six paquets acquittés.
+#[test]
+fn deux_pertes_dans_deux_periodes_font_baisser_la_fenetre_deux_fois() {
+    let atelier = atelier("pto-deux-periodes");
+    let (mut client, _serveur, horloge) = face_a_face(&atelier.0);
+    let base = client.prochain[2].saturating_add(1_000);
+    let debut = horloge;
+    en_vol_applicatif(&mut client, base, 10, debut);
+    let avant = client.congestion.window();
+    assert!(client.congestion.in_slow_start(), "aucune perte encore");
+
+    // Six acquittés, les quatre premiers perdus au seuil de paquets (§6.1.1).
+    client
+        .sur_un_acquittement(
+            &acquitte(base.saturating_add(9), 5),
+            Space::Application,
+            debut.saturating_add(100),
+        )
+        .expect("lisible");
+    let premiere = client.congestion.window();
+    assert_eq!(
+        premiere,
+        avant.saturating_add(6 * 1_200) / 2,
+        "les six acquittés font croître (démarrage lent), puis la perte divise"
+    );
+
+    // Dix autres partent APRÈS le début de la première période.
+    let ensuite = debut.saturating_add(200);
+    en_vol_applicatif(&mut client, base.saturating_add(10), 10, ensuite);
+    client
+        .sur_un_acquittement(
+            &acquitte(base.saturating_add(19), 5),
+            Space::Application,
+            ensuite.saturating_add(100),
+        )
+        .expect("lisible");
+    let deuxieme = client.congestion.window();
+    assert!(
+        deuxieme < premiere,
+        "la seconde perte ouvre une seconde période et divise encore : {premiere} puis {deuxieme}"
+    );
+    assert!(deuxieme <= premiere.saturating_add(6 * 1_200) / 2);
+    assert_eq!(client.congestion.in_flight(), 0, "tout est sorti du vol");
+}
+
+/// **UN PAQUET PARTI AVANT LA RÉCUPÉRATION, ACQUITTÉ APRÈS, NE FAIT PAS
+/// CROÎTRE LA FENÊTRE** (§7.3.2 et annexe B.5 de RFC 9002).
+///
+/// Ce qui décide, c'est l'instant d'ENVOI. **AVANT LA CORRECTION**, la connexion
+/// passait l'instant de l'acquittement : postérieur au début de la période, il
+/// faisait croître la fenêtre pour des paquets qui étaient déjà en vol quand la
+/// congestion s'est produite.
+#[test]
+fn un_paquet_parti_avant_la_recuperation_ne_fait_pas_croitre_la_fenetre() {
+    let atelier = atelier("pto-avant-recuperation");
+    let (mut client, _serveur, horloge) = face_a_face(&atelier.0);
+    let base = client.prochain[2].saturating_add(1_000);
+    let debut = horloge;
+    en_vol_applicatif(&mut client, base, 10, debut);
+
+    // Seul le dernier est acquitté : les sept premiers sont perdus, les deux
+    // qui le précèdent ne le sont pas encore (moins de trois d'écart).
+    client
+        .sur_un_acquittement(
+            &acquitte(base.saturating_add(9), 0),
+            Space::Application,
+            debut.saturating_add(100),
+        )
+        .expect("lisible");
+    let apres_la_perte = client.congestion.window();
+    let en_vol = client.congestion.in_flight();
+    assert_eq!(en_vol, 2 * 1_200, "les deux en suspens");
+
+    // Les deux en suspens sont acquittés APRÈS le début de la récupération —
+    // mais ils étaient partis AVANT.
+    client
+        .sur_un_acquittement(
+            &acquitte(base.saturating_add(9), 2),
+            Space::Application,
+            debut.saturating_add(200),
+        )
+        .expect("lisible");
+    assert_eq!(
+        client.congestion.window(),
+        apres_la_perte,
+        "partis avant la récupération : aucune croissance"
+    );
+    assert_eq!(client.congestion.in_flight(), 0);
+
+    // Un paquet parti APRÈS le début de la récupération, lui, la fait croître.
+    en_vol_applicatif(
+        &mut client,
+        base.saturating_add(10),
+        1,
+        debut.saturating_add(300),
+    );
+    client
+        .sur_un_acquittement(
+            &acquitte(base.saturating_add(10), 3),
+            Space::Application,
+            debut.saturating_add(400),
+        )
+        .expect("lisible");
+    assert!(client.congestion.window() > apres_la_perte);
+}
+
+/// **LA PERTE D'UN PAQUET QUI N'ÉTAIT PAS EN VOL NE DIVISE RIEN** (§2 et §7 de
+/// RFC 9002, annexe B.8).
+///
+/// Un paquet qui ne porte que des `ACK` n'est pas compté en vol : sa perte ne
+/// dit rien du chemin. **AVANT LA CORRECTION**, la connexion appelait la
+/// congestion pour toute perte, même sans octet en vol, et divisait la fenêtre.
+#[test]
+fn la_perte_d_un_acquittement_ne_divise_pas_la_fenetre() {
+    let atelier = atelier("pto-perte-acquittement");
+    let (mut client, _serveur, horloge) = face_a_face(&atelier.0);
+    let base = client.prochain[2].saturating_add(1_000);
+    for numero in [base, base.saturating_add(3)] {
+        client.emis[2]
+            .on_sent(numero, horloge, 50, false, false)
+            .expect("de la place");
+    }
+    let avant = client.congestion;
+
+    client
+        .sur_un_acquittement(
+            &acquitte(base.saturating_add(3), 0),
+            Space::Application,
+            horloge.saturating_add(100),
+        )
+        .expect("lisible");
+
+    assert_eq!(client.congestion, avant, "ni division, ni croissance");
+    assert!(client.congestion.in_slow_start());
+}
+
+/// Le client a reçu le début du vol du serveur, la queue s'est perdue, et son
+/// propre `[Initial ACK, Handshake ACK]` aussi : il n'a plus rien qui
+/// sollicite en vol, et l'adresse n'est pas validée côté serveur.
+///
+/// Rend les deux bouts, l'horloge, et le nombre de datagrammes que le serveur
+/// a émis.
+fn client_sans_rien_en_vol(
+    nom: &str,
+    copies: usize,
+    identifiants: (&[u8], &[u8]),
+    inactivite: u64,
+) -> (
+    std::boxed::Box<Connection>,
+    std::boxed::Box<Connection>,
+    u64,
+    usize,
+) {
+    let (mut client, mut serveur, horloge) = premier_vol_a_chaine(
+        &atelier(nom).0,
+        inactivite,
+        copies,
+        identifiants.0,
+        identifiants.1,
+    );
+    // **LE `ClientHello` TIENT SUR DEUX DATAGRAMMES** (le partage de clé
+    // hybride en fait plus de 1200 octets) : la suite part d'abord.
+    livrer(&mut client, &mut serveur, horloge);
+    let mut place = vec![0_u8; 1500];
+    let mut vol = Vec::new();
+    loop {
+        let ecrit = serveur.poll_transmit(&mut place, horloge).expect("émet");
+        if ecrit == 0 {
+            break;
+        }
+        vol.push(place[..ecrit].to_vec());
+    }
+    let emis = vol.len();
+    // **LA QUEUE DU VOL SE PERD.**
+    vol.pop();
+    for mut datagramme in vol {
+        client.on_datagram(&mut datagramme, horloge).expect("lu");
+    }
+    // **L'ACQUITTEMENT DU CLIENT SE PERD AUSSI.**
+    let ecrit = client.poll_transmit(&mut place, horloge).expect("émet");
+    assert_eq!(
+        composition(&place[..ecrit]),
+        std::vec![
+            PacketKind::Long(LongKind::Initial),
+            PacketKind::Long(LongKind::Handshake)
+        ],
+        "le client acquitte dans les deux espaces"
+    );
+    assert_eq!(
+        client.poll_transmit(&mut place, horloge).expect("émet"),
+        0,
+        "et n'a rien d'autre à dire"
+    );
+    assert!(
+        client.emis.iter().all(|espace| !espace.has_eliciting()),
+        "rien qui sollicite en vol"
+    );
+    (client, serveur, horloge, emis)
+}
+
+/// **§6.2.2.1 DE RFC 9002 : LE CLIENT SONDE MÊME SANS RIEN EN VOL, TANT QUE LE
+/// SERVEUR N'A PAS VALIDÉ SON ADRESSE.**
+///
+/// Le sondage part en `Handshake` — le client a ses clés, et a jeté celles
+/// d'`Initial` en envoyant son acquittement —, et il sollicite.
+///
+/// **AVANT LA CORRECTION**, la seule échéance du client était son délai
+/// d'inactivité : rien ne partait jusqu'à ce qu'il s'éteigne.
+#[test]
+fn sans_rien_en_vol_le_client_sonde_tant_que_le_serveur_n_a_pas_valide() {
+    let (mut client, mut serveur, horloge, _) =
+        client_sans_rien_en_vol("pto-sonde", 1, (&CLIENT, &LOCAL), INACTIVITE_US);
+    let echeance = client.deadline(horloge).expect("une échéance");
+    assert!(
+        echeance < horloge.saturating_add(INACTIVITE_US / 2),
+        "un sondage, et non le délai d'inactivité : {} µs",
+        echeance.saturating_sub(horloge)
+    );
+    assert!(!client.on_timeout(echeance), "la connexion vit");
+    let mut place = vec![0_u8; 1500];
+    let ecrit = client.poll_transmit(&mut place, echeance).expect("émet");
+    assert_eq!(
+        composition(&place[..ecrit]),
+        std::vec![PacketKind::Long(LongKind::Handshake)],
+        "§6.2.4 : en `Handshake`, puisqu'il en a les clés"
+    );
+    assert!(client.emis[1].has_eliciting(), "il sollicite");
+    assert!(!client.adresse_validee_par_le_pair);
+
+    // Le serveur l'acquitte en `Handshake` : l'adresse est validée, et le
+    // sondage anti-interblocage n'a plus lieu d'être.
+    let mut datagramme = place[..ecrit].to_vec();
+    serveur.on_datagram(&mut datagramme, echeance).expect("lu");
+    livrer(&mut serveur, &mut client, echeance);
+    assert!(
+        client.adresse_validee_par_le_pair,
+        "§8.1 : un `ACK` en `Handshake`"
+    );
+    assert_eq!(client.sondage_anti_interblocage(), None);
+}
+
+/// **LE SONDAGE ANTI-INTERBLOCAGE NE VIT QUE PENDANT LA POIGNÉE DE MAIN, ET
+/// CHEZ LE CLIENT.**
+///
+/// En fermeture, seul le `CONNECTION_CLOSE` part : sonder ne ferait que doubler
+/// un délai. Un serveur, lui, n'a pas de borne à se faire lever. Et la
+/// confirmation (`HANDSHAKE_DONE`) vaut validation (annexe A.6 de RFC 9002).
+#[test]
+fn le_sondage_anti_interblocage_a_ses_bornes() {
+    let (mut client, serveur, horloge, _) =
+        client_sans_rien_en_vol("pto-bornes", 1, (&CLIENT, &LOCAL), INACTIVITE_US);
+    assert!(client.sondage_anti_interblocage().is_some());
+    assert!(
+        serveur.adresse_validee_par_le_pair,
+        "un serveur n'attend rien"
+    );
+    assert_eq!(serveur.sondage_anti_interblocage(), None);
+    client.close(TransportError::NoError, horloge);
+    assert_eq!(client.sondage_anti_interblocage(), None, "en fermeture");
+
+    let confirme = atelier("pto-confirme");
+    let (client, serveur, _) = face_a_face(&confirme.0);
+    assert!(client.adresse_validee_par_le_pair, "la confirmation valide");
+    assert_eq!(client.sondage_anti_interblocage(), None);
+    assert_eq!(serveur.sondage_anti_interblocage(), None);
+}
+
+/// Un identifiant de vingt octets, le plus long que §17.2 permette, pour le
+/// client.
+const LONG_CLIENT: [u8; 20] = [0xc1; 20];
+
+/// Et pour le serveur.
+const LONG_SERVEUR: [u8; 20] = [0x5e; 20];
+
+/// **LE SCÉNARIO D'INTERBLOCAGE, DE BOUT EN BOUT** (§6.2.2.1 de RFC 9002, revue
+/// de sécurité du 2026-12-14).
+///
+/// Une grosse chaîne — l'autorité seize fois derrière la feuille — fait
+/// déborder le vol du serveur au-delà de trois fois ce que le client a envoyé :
+/// il s'arrête à sa borne d'amplification, du `CRYPTO` encore à dire. La queue
+/// de ce qu'il a pu émettre se perd, puis le `[Initial ACK, Handshake ACK]` du
+/// client. Personne n'a plus rien à dire qui sollicite, et le serveur n'a plus
+/// la place d'émettre un paquet.
+///
+/// # POURQUOI DES IDENTIFIANTS DE VINGT OCTETS
+///
+/// **AVEC CEUX DES AUTRES ESSAIS (quatre et huit octets), IL N'Y A PAS
+/// D'INTERBLOCAGE.** Chaque datagramme du serveur laisse une dizaine d'octets
+/// de marge (l'en-tête `CRYPTO` réservé au pire), si bien que son vol s'arrête
+/// toujours sur un reliquat de 56 octets — assez pour un `PING` `Handshake`
+/// d'une quarantaine d'octets. Le sondage du serveur part, la réponse
+/// `Handshake` du client valide son adresse, et tout repart : mesuré dès que
+/// la chaîne déborde la borne, de treize à trente-neuf copies. Avec des
+/// identifiants de vingt octets, l'en-tête `Handshake` en prend près de
+/// soixante-dix, le reliquat ne porte plus rien, et l'interblocage est réel —
+/// comme face à un serveur tiers qui remplit sa borne exactement.
+///
+/// **AVANT LA CORRECTION**, la connexion s'éteignait au délai d'inactivité, à
+/// dix secondes. **APRÈS**, le client sonde en `Handshake`, ce qui valide son
+/// adresse chez le serveur ; le serveur reprend aussitôt, et la poignée de main
+/// aboutit en une fraction de seconde.
+#[test]
+fn a_la_borne_d_amplification_la_poignee_de_main_aboutit_avant_l_inactivite() {
+    const DIX_SECONDES: u64 = 10_000_000;
+    let (mut client, mut serveur, mut horloge, emis) = client_sans_rien_en_vol(
+        "bout-en-bout",
+        16,
+        (&LONG_CLIENT, &LONG_SERVEUR),
+        DIX_SECONDES,
+    );
+    let debut = horloge;
+
+    // Le scénario est bien celui qu'on croit : le serveur est à sa borne,
+    // du `CRYPTO` encore à émettre, et rien ne peut partir.
+    assert!(emis >= 3, "le vol tient sur plusieurs datagrammes : {emis}");
+    assert!(!serveur.etat.address_validated());
+    assert!(
+        !serveur.sortie[1].en_attente().1.is_empty(),
+        "la chaîne déborde la borne d'amplification"
+    );
+    assert!(!serveur.un_sondage_peut_partir(), "la borne est atteinte");
+
+    let mut vus = Vec::new();
+    let abouti = sous_pertes(&mut client, &mut serveur, &mut horloge, &[], &mut vus);
+
+    assert!(abouti, "la poignée de main doit aboutir : {vus:?}");
+    let duree = horloge.saturating_sub(debut);
+    assert!(
+        duree < DIX_SECONDES / 10,
+        "bien avant le délai d'inactivité : {duree} µs ({vus:?})"
+    );
+}
+
+/// **À LA BORNE, UN RELIQUAT TROP COURT POUR UN PAQUET N'ARME PAS LE SONDAGE**
+/// (§6.2.2.1 de RFC 9002 : « If no additional data can be sent »).
+///
+/// Dix octets de budget ne portent aucun paquet. **AVANT LA CORRECTION**, seul
+/// un budget NUL désarmait le sondage : celui-ci échéait, doublait son délai, et
+/// n'émettait rien. Le budget revenu, il se réarme et échoit aussitôt.
+#[test]
+fn un_reliquat_de_budget_trop_court_n_arme_pas_le_sondage() {
+    let (_atelier, mut serveur, mut client, horloge) = apres_le_client_hello("pto-reliquat");
+    let mut place = std::vec![0_u8; 1_500];
+    while serveur.poll_transmit(&mut place, horloge).expect("émet") > 0 {}
+    let sondage = serveur.deadline(horloge).expect("un sondage est armé");
+
+    let reste = serveur.etat.send_budget().saturating_sub(10);
+    serveur
+        .etat
+        .on_packet_sent(Space::Initial, reste, false, horloge);
+    assert_eq!(serveur.etat.send_budget(), 10);
+    assert!(
+        serveur.deadline(horloge).expect("le délai d'inactivité") > sondage,
+        "le sondage n'est pas armé"
+    );
+    let sondages = serveur.sondages;
+    assert!(!serveur.on_timeout(sondage.saturating_add(1)));
+    assert_eq!(serveur.sondages, sondages, "rien n'a doublé");
+    assert!(!serveur.sonder);
+
+    // Le client parle : le budget se rouvre, le sondage se réarme et échoit
+    // tout de suite — son délai n'a pas doublé pour rien.
+    let mut datagramme = Vec::new();
+    client.poser(&mut datagramme, Space::Initial, &[0x01]);
+    datagramme.resize(1_200, 0);
+    serveur.on_datagram(&mut datagramme, horloge).expect("lu");
+    assert!(serveur.deadline(horloge).expect("armé") <= sondage);
+}
+
+/// **SOUS LE PLANCHER, C'EST UN `Handshake` QUI DOIT TENIR** : deux cents
+/// octets en portent un, et le sondage est armé ; sans clés `Handshake`, rien
+/// ne tient.
+#[test]
+fn sous_le_plancher_le_sondage_tient_s_il_tient_en_handshake() {
+    let (_atelier, mut serveur, _client, horloge) = apres_le_client_hello("pto-plancher");
+    let reste = serveur.etat.send_budget().saturating_sub(200);
+    serveur
+        .etat
+        .on_packet_sent(Space::Initial, reste, false, horloge);
+    assert!(
+        serveur.un_sondage_peut_partir(),
+        "un `PING` `Handshake` tient"
+    );
+    serveur.chiffrement[1] = None;
+    assert!(!serveur.un_sondage_peut_partir(), "sans clés, rien ne part");
 }
