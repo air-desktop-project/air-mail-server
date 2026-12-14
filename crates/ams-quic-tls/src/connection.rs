@@ -127,6 +127,16 @@ const ACQUITTEMENT_MAX_US: u64 = ACQUITTEMENT_MAX_MS.saturating_mul(1_000);
 /// Les trois espaces de numérotation, dans l'ordre de leurs rangs.
 const TOUS_LES_ESPACES: [Space; ESPACES] = [Space::Initial, Space::Handshake, Space::Application];
 
+/// Le plus de doublements que le délai de sondage s'autorise (§6.2.1 de RFC
+/// 9002).
+///
+/// **LE RECUL N'A PAS À CROÎTRE SANS FIN** (contre-revue de sécurité du
+/// 2026-12-14, M-A) : chaque sondage sans réponse double le délai suivant. Dix
+/// doublements — mille vingt-quatre fois le délai de base — dépassent de loin
+/// tout délai d'inactivité raisonnable : la connexion s'éteint bien avant que le
+/// plafond ne serve, et il ne sert qu'à borner ce qui en dépend.
+const SONDAGES_MAX: u32 = 10;
+
 /// Le délai d'acquittement que le sondage de cet espace attend en plus (annexe
 /// A.8 de RFC 9002, `GetPtoTimeAndSpace`).
 ///
@@ -850,8 +860,7 @@ impl Connection {
     pub fn close_with(&mut self, code: u64, maintenant: u64) {
         self.fermeture = Some(code);
         self.a_dire = true;
-        let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-        self.etat.close(pto, maintenant);
+        self.etat.close(self.pto_de_l_etat(), maintenant);
     }
 
     /// Un datagramme est arrivé pour cette connexion.
@@ -1283,10 +1292,16 @@ impl Connection {
         self.sonder = sonder;
         // Le sondage est fait quand quelque chose a sollicité — en `Initial`
         // pour le sondage `Initial` d'un serveur.
-        let sondage_fait = match self.sondage_initial {
-            true => initial_sollicite,
-            false => sollicite,
-        };
+        //
+        // **EN FERMETURE, IL EST TENU POUR FAIT** (contre-revue de sécurité du
+        // 2026-12-14, m-i) : seul le `CONNECTION_CLOSE` part (§10.2.1), aucun
+        // `PING` ne le portera jamais, et le garder dû ne servirait qu'à
+        // l'entretenir jusqu'à l'extinction.
+        let sondage_fait = self.fermeture.is_some()
+            || match self.sondage_initial {
+                true => initial_sollicite,
+                false => sollicite,
+            };
         (ecrit, sollicite, sondage_fait)
     }
 
@@ -1306,8 +1321,10 @@ impl Connection {
     /// Voir `sondage_anti_interblocage` (§6.2.2.1 de RFC 9002).
     #[must_use]
     pub fn deadline(&self, maintenant: u64) -> Option<u64> {
-        let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-        let mut quand = plus_tot(self.etat.deadline(pto), self.sondage_anti_interblocage());
+        let mut quand = plus_tot(
+            self.etat.deadline(self.pto_de_l_etat()),
+            self.sondage_anti_interblocage(),
+        );
         // **UN ACQUITTEMENT QU'ON N'A PAS PU ÉMETTRE NE RÉVEILLE PAS** : son
         // échéance ne s'efface qu'en l'émettant, et la rendre ferait répondre
         // `maintenant` sans fin (voir `acquittement_tu`). Le prochain datagramme
@@ -1365,8 +1382,7 @@ impl Connection {
 
     /// Le délai est échu. Rend `true` quand la connexion vient de s'éteindre.
     pub fn on_timeout(&mut self, maintenant: u64) -> bool {
-        let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-        if self.etat.on_timeout(pto, maintenant) {
+        if self.etat.on_timeout(self.pto_de_l_etat(), maintenant) {
             return true;
         }
         for rang in 0..ESPACES {
@@ -1404,7 +1420,8 @@ impl Connection {
             .sondage_anti_interblocage()
             .is_some_and(|quand| quand <= maintenant);
         if echu || interblocage {
-            self.sondages = self.sondages.saturating_add(1);
+            // Plafonné : voir `SONDAGES_MAX`.
+            self.sondages = self.sondages.saturating_add(1).min(SONDAGES_MAX);
             self.sonder = true;
             self.sondage_initial |= initial;
             self.ancre_du_sondage = maintenant;
@@ -1417,6 +1434,25 @@ impl Connection {
             self.maintenir = true;
         }
         false
+    }
+
+    /// Le délai de retransmission qui borne l'inactivité et la fermeture (§10.1
+    /// et §10.2 de RFC 9000) : SANS le recul des sondages.
+    ///
+    /// # L'INACTIVITÉ NE SUIT PAS LE RECUL
+    ///
+    /// §10.1 porte le délai d'inactivité à « at least three times the current
+    /// PTO ». **LA VERSION PRÉCÉDENTE Y METTAIT LE PTO DOUBLÉ À CHAQUE SONDAGE**
+    /// (contre-revue de sécurité du 2026-12-14, M-A). Or un pair qui se tait ne
+    /// fait plus bouger le dernier signe de vie, mais il fait échoir nos
+    /// sondages : l'échéance d'inactivité reculait d'autant à chaque sondage, et
+    /// une connexion dont le pair avait disparu, des données encore en vol, ne
+    /// s'éteignait jamais. Un pair qui ouvre des connexions puis disparaît
+    /// épuisait ainsi celles d'un serveur. Le délai de base, lui, ne bouge que
+    /// sur une mesure du trajet ; la période de fermeture (§10.2) en prend la
+    /// même valeur.
+    fn pto_de_l_etat(&self) -> u64 {
+        self.rtt.pto(ACQUITTEMENT_MAX_US, 0)
     }
 
     /// L'échéance du sondage ANTI-INTERBLOCAGE du client (§6.2.2.1 de RFC
@@ -1774,8 +1810,8 @@ impl Connection {
             },
             Frame::Ack(ref ack) => self.sur_un_acquittement(ack, niveau.space(), maintenant)?,
             Frame::ConnectionClose { .. } => {
-                let pto = self.rtt.pto(ACQUITTEMENT_MAX_US, self.sondages);
-                self.etat.on_connection_close(pto, maintenant);
+                self.etat
+                    .on_connection_close(self.pto_de_l_etat(), maintenant);
             }
             Frame::Stream {
                 stream,
@@ -2128,8 +2164,14 @@ impl Connection {
             self.rtt.sample(aller_retour, annonce, ACQUITTEMENT_MAX_US);
         }
         // §6.2.2.1 de RFC 9002, et l'annexe A.7 qui réarme le délai à chaque
-        // `ACK` : le sondage anti-interblocage repart d'ici.
-        self.ancre_du_sondage = maintenant;
+        // `ACK` : le sondage anti-interblocage repart d'ici — **SI L'`ACK` A
+        // ACQUITTÉ QUELQUE CHOSE DE NEUF** (A.7 rend la main avant le réarmement
+        // quand rien ne l'est ; contre-revue de sécurité du 2026-12-14, m-ii).
+        // Un pair qui répéterait un `ACK` déjà vu repousserait sinon le sondage
+        // à volonté.
+        if acquis.count > 0 {
+            self.ancre_du_sondage = maintenant;
+        }
         // **UN `ACK` EN `Handshake` PROUVE QUE LE SERVEUR A VALIDÉ NOTRE
         // ADRESSE** (§8.1 de RFC 9000, `PeerCompletedAddressValidation` de
         // l'annexe A.6 de RFC 9002) : il a lu un paquet `Handshake`, ce que seul
@@ -2560,7 +2602,16 @@ impl Connection {
         // **UNE SEULE TRAME POUR LES DEUX MOTIFS** : si quelque chose sollicite
         // déjà, le maintien est fait — il n'y a pas de `PING` à ajouter pour
         // tenir un chemin que le trafic tient déjà.
-        if (self.sonder || self.maintenir) && !sollicite && !retenu && pose < borne {
+        //
+        // **NI EN FERMETURE** (§10.2.1 de RFC 9000 ; contre-revue de sécurité du
+        // 2026-12-14, m-i) : seul le `CONNECTION_CLOSE` part. Un `PING` à côté le
+        // faisait solliciter, et un sondage dû se croyait fait par lui.
+        if (self.sonder || self.maintenir)
+            && !sollicite
+            && !retenu
+            && self.fermeture.is_none()
+            && pose < borne
+        {
             let place = trames.get_mut(pose..borne).unwrap_or_default();
             pose = pose.saturating_add(
                 Frame::Ping
