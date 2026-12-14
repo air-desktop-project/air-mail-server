@@ -493,6 +493,65 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > `sous_une_fenetre_fermee_le_crypto_attend` (le `CRYPTO` reste retenu hors fenêtre),
 > `sous_la_borne_d_amplification_un_acquittement_tu_ne_reveille_pas` et
 > `en_draining_l_acquittement_du_ne_reveille_pas`.
+>
+> **0.2.75 (2026-12-13) — sous pertes, une poignée de main restait bloquée
+> jusqu'au délai d'inactivité.** Deux écarts relevés par la revue de sécurité, et
+> qui se combinaient. **RFC 9000 § 12.2** : un paquet qu'on ne savait pas ouvrir
+> arrêtait le parcours du datagramme, alors que la RFC exige de « process the
+> remaining packets » ; le champ `Length` d'un en-tête long étant en clair,
+> `Incoming::packet_len` rend désormais la frontière du suivant, et un paquet sans
+> clés, en `0-RTT` ou qui ne se déchiffre pas est sauté, non plus terminal.
+> **RFC 9001 § 4.9.1** : le client jetait ses clés `Initial` au premier `Handshake`
+> *reçu* ; il les jette maintenant au premier `Handshake` *émis*, après avoir posé
+> l'acquittement `Initial` qu'il doit encore — et `poll_transmit` passe enfin
+> `Space::Handshake` à `State::on_packet_sent`, dont la branche client ne
+> s'exécutait jamais. Combinés, ils faisaient ignorer au client chaque sondage
+> `[Initial, Handshake]` du serveur. Défendu par
+> `sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage` (bout en bout, pertes
+> choisies, inactivité de 10 s : avant, rien n'aboutissait ; après, la poignée
+> aboutit au premier sondage), `le_client_garde_ses_clefs_initiales_jusqu_a_son_premier_handshake`,
+> `un_paquet_qu_on_ne_sait_pas_ouvrir_n_arrete_pas_le_parcours`,
+> `un_paquet_qui_ne_se_dechiffre_pas_n_arrete_pas_le_parcours` et
+> `la_frontiere_du_premier_paquet_se_lit_en_clair` ; chacun échoue sans la
+> correction qu'il garde. Le PTO anti-interblocage du client (RFC 9002 § 6.2.2.1)
+> n'est **pas** armé : ce scénario se débloque sans lui.
+>
+> Une seconde revue de sécurité a fait ajouter, dans la même version, trois
+> corrections. **M1**, introduit par § 4.9.1 : la congestion comptait le
+> datagramme entier, alors que l'acquittement ne rend que ce que chaque paquet a
+> enregistré ; le bourrage et les paquets d'acquittement restaient en vol à
+> jamais (≈ 1100 octets par `[Initial ACK, Handshake]` bourré du client). Le
+> bourrage est désormais rattaché au dernier paquet qui sollicite
+> (`Sent::on_padded`), et la congestion prend l'écart des octets en vol des trois
+> espaces. **M2** (RFC 9001 § 6.6) : les échecs d'authentification sont comptés,
+> et au-delà de la limite d'intégrité de la suite la connexion ferme en
+> `AEAD_LIMIT_REACHED` sans plus rien lire ; sans cela, § 12.2 offrait une
+> falsification par paquet coalescé, sans borne. **m1** (RFC 9000 § 12.2,
+> SHOULD) : un paquet dont l'identifiant de destination diffère de celui du
+> premier arrête le parcours. Défendus par
+> `la_congestion_ne_compte_que_ce_que_l_acquittement_rendra`,
+> `la_limite_d_integrite_fait_fermer` et
+> `un_autre_identifiant_de_destination_arrete_le_parcours`, qui ont chacun leur
+> contre-épreuve (une variante du code qui le fait échouer), et par l'essai
+> unitaire `le_bourrage_part_avec_le_paquet_qui_le_porte` (`ams-quic`), qui n'en a
+> pas.
+>
+> Une contre-revue a fait ajouter, toujours dans 0.2.75 : **m-a** — jeter
+> l'espace `Initial` « acquittait » ses octets en vol, ce qui faisait croître la
+> fenêtre en démarrage lent (aggravé par M1 : le bourrage passait par là) ;
+> `Congestion::on_discarded` les retire du vol sans toucher à la fenêtre
+> (RFC 9002 § 6.4, § A.11). Défendu par
+> `jeter_un_espace_vide_son_vol_sans_toucher_a_la_fenetre` et
+> `un_espace_jete_sort_du_vol_sans_toucher_a_la_fenetre` (`ams-proto-quic`) ; le
+> premier a sa contre-épreuve (retour à `on_acked`), le second non. **m-e** :
+> `un_paquet_bourre_perdu_rend_ses_octets_et_rien_de_plus` (contre-épreuve :
+> compter le datagramme entier) et
+> `un_initial_qui_ne_fait_qu_acquitter_ne_met_rien_en_vol` (contre-épreuve :
+> compter le datagramme entier sans la garde « sollicite »). **m-c** : le
+> commentaire de `HandshakeDone` affirmait que les clés `Handshake` partaient à la
+> confirmation (§ 4.9.2 de RFC 9001) ; elles ne sont jamais remises à `None`. Le
+> commentaire dit désormais ce que fait le code ; **le comportement n'est pas
+> corrigé**.
 
 **Ce qu'on jette est nommé.** Le résultat est le même — rien ne part —, mais un
 compteur par raison est la seule façon de distinguer, en exploitation, un réseau

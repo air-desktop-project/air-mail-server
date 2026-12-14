@@ -56,6 +56,12 @@ use crate::{Clefs, Error, Poignee, Reason};
 /// Combien d'espaces de numérotation une connexion tient (§12.3).
 const ESPACES: usize = 3;
 
+/// La limite d'intégrité des clés `Initial` (§6.6 de RFC 9001).
+///
+/// §5.2 les fixe en AES-128-GCM, quelle que soit la suite que la poignée de main
+/// négociera : tant qu'on n'a pas d'autres clés, c'est la limite qui vaut.
+const LIMITE_D_INTEGRITE_INITIALE: u64 = ams_quic_crypto::Suite::Aes128Gcm.integrity_limit();
+
 /// Ce qu'on annonce par flux, en octets (§18.2).
 ///
 /// # POURQUOI SEIZE KIBIOCTETS, ET NON TRENTE-DEUX
@@ -278,6 +284,9 @@ pub struct Connection {
     sortie: [Sortie; ESPACES],
     /// Ce qui est parti et attend un acquittement, par espace.
     emis: [Sent; ESPACES],
+    /// Combien de paquets reçus ne se sont pas authentifiés, sur toute la vie
+    /// de la connexion et sous toutes les clés (§6.6 de RFC 9001).
+    echecs_d_authentification: u64,
     /// Ce qui est arrivé, par espace.
     recus: [Received; ESPACES],
     /// Ce qu'on a retenu de chaque paquet émis, par espace.
@@ -514,6 +523,7 @@ impl Connection {
             poignee: Poignee::client(config, ecrits, nom)?,
             sortie: Default::default(),
             emis: [Sent::new(); ESPACES],
+            echecs_d_authentification: 0,
             recus: [Received::new(); ESPACES],
             enveloppes: Default::default(),
             chiffrement: [None, None, None],
@@ -650,6 +660,7 @@ impl Connection {
             distant_appris: true,
             sortie: Default::default(),
             emis: [Sent::new(); ESPACES],
+            echecs_d_authentification: 0,
             recus: [Received::new(); ESPACES],
             enveloppes: Default::default(),
             chiffrement: [None, None, None],
@@ -798,14 +809,30 @@ impl Connection {
 
     /// Un datagramme est arrivé pour cette connexion.
     ///
-    /// # CE QU'ON NE SAIT PAS OUVRIR ARRÊTE LE PARCOURS, ET NE CONDAMNE PAS
+    /// # CE QU'ON NE SAIT PAS OUVRIR SE JETTE, ET L'ON PASSE AU SUIVANT
     ///
     /// §12.2 : plusieurs paquets tiennent dans un datagramme, et chacun porte sa
-    /// longueur — sauf le dernier, à en-tête court. Un paquet qu'on ne sait pas
-    /// ouvrir fait donc perdre la frontière du suivant : on s'arrête là, sans
-    /// fermer. §5.2 le demande — « endpoints MUST discard packets that cannot be
-    /// authenticated » —, et fermer offrirait la connexion à qui sait envoyer un
-    /// datagramme.
+    /// longueur — sauf le dernier, à en-tête court. « If decryption fails
+    /// (because the keys are not available or for any other reason), the
+    /// receiver MAY either discard or buffer the packet for later processing and
+    /// MUST attempt to process the remaining packets. »
+    ///
+    /// **LA LONGUEUR D'UN EN-TÊTE LONG EST EN CLAIR** (§5.4 de RFC 9001 ne masque
+    /// que le numéro de paquet) : un paquet qu'on ne sait pas ouvrir — pas de
+    /// clés, `0-RTT`, échec du déchiffrement — laisse donc lire la frontière du
+    /// suivant, et l'on y passe. On ne s'arrête que là où la frontière se perd :
+    /// un en-tête illisible, un `Retry` ou une négociation de version, une
+    /// longueur qui déborde du datagramme.
+    ///
+    /// **JUSQU'À 0.2.74, ON S'ARRÊTAIT AU PREMIER PAQUET SANS CLÉS** (revue de
+    /// sécurité du 2026-12-13). Un client qui a jeté ses clés `Initial` perdait
+    /// alors le `Handshake` que le serveur coalesce derrière un `Initial`
+    /// retransmis — et, sous pertes, la poignée de main restait bloquée
+    /// jusqu'au délai d'inactivité.
+    ///
+    /// **RIEN DE CELA NE CONDAMNE** : §5.2 le demande — « endpoints MUST discard
+    /// packets that cannot be authenticated » —, et fermer offrirait la
+    /// connexion à qui sait envoyer un datagramme.
     ///
     /// # Errors
     ///
@@ -829,16 +856,27 @@ impl Connection {
         if self.fermeture.is_some() && self.etat.should_answer() {
             self.a_dire = true;
         }
+        // §6.6 de RFC 9001 : au-delà de la limite d'intégrité, « immediately
+        // close the connection […] and not process any more packets ». La
+        // connexion a fermé avec `AEAD_LIMIT_REACHED` (`sur_un_echec_d_ouverture`)
+        // ; plus rien ne se lit, et seule la fermeture se redit.
+        if self.fermeture == Some(TransportError::AeadLimitReached.value()) {
+            return Ok(());
+        }
 
+        // L'identifiant de destination du premier paquet : les suivants doivent
+        // porter le même (§12.2, voir `un_paquet`).
+        let mut premiere = None;
         let mut rang = 0_usize;
         while rang < datagramme.len() {
             let reste = datagramme.get_mut(rang..).unwrap_or_default();
-            let Some(avance) = self.un_paquet(reste, maintenant)? else {
+            let Some(avance) = self.un_paquet(reste, &mut premiere, maintenant)? else {
                 return Ok(());
             };
-            // **PAS DE GARDE SUR UN ZÉRO** : un paquet ouvert occupe au moins
-            // son en-tête, et §17 n'en connaît pas de vide. Une garde ici
-            // rendrait une branche que rien ne peut emprunter.
+            // **PAS DE GARDE SUR UN ZÉRO** : la frontière rendue, qu'on ait ouvert
+            // le paquet ou non, est au-delà de son en-tête (`Incoming`), et §17
+            // n'en connaît pas de vide. Une garde ici rendrait une branche que
+            // rien ne peut emprunter.
             rang = rang.saturating_add(avance);
             // **LA POIGNÉE AVANCE ENTRE DEUX PAQUETS DU MÊME DATAGRAMME.**
             //
@@ -928,6 +966,12 @@ impl Connection {
         // `None` à chaque espace, et l'on retombe sur le « rien à dire » plus
         // bas. Une garde ici serait une seconde façon de dire la même chose,
         // et l'une des deux ne serait jamais empruntée.
+        // Pour savoir, après coup, si ce datagramme a porté un `Handshake` : seul
+        // le scellement fait avancer ce numéro.
+        let poignee_avant = self.prochain[rang_de(Space::Handshake)];
+        // Ce que les espaces comptent en vol AVANT ce datagramme : la congestion
+        // prendra l'écart, voir plus bas.
+        let en_vol_avant = self.en_vol_des_espaces();
         let (mut ecrit, mut sollicite) = self.composer(out, place, false, maintenant);
         // ── §7 DE RFC 9002 : CE QUI NE SOLLICITE PAS PASSE OUTRE LA FENÊTRE ──
         //
@@ -963,17 +1007,42 @@ impl Connection {
         let octets = u64::try_from(ecrit).unwrap_or(0);
         // §8.1 compte TOUT ce qui part : la garde d'amplification borne les
         // octets, pas les paquets utiles.
+        //
+        // **L'ESPACE DIT SI UN `Handshake` EST PARTI** : c'est ainsi que
+        // `State` apprend qu'un client a jeté ses clés `Initial` (§4.9.1, voir
+        // plus bas). Jusqu'à 0.2.74, on passait toujours `Space::Initial`, et la
+        // branche de `State` prévue pour le client ne s'exécutait jamais (revue
+        // de sécurité du 2026-12-13). Le reste de `on_packet_sent` ne regarde
+        // pas l'espace.
+        let espace = match self.prochain[rang_de(Space::Handshake)] > poignee_avant {
+            true => Space::Handshake,
+            false => Space::Initial,
+        };
         self.etat
-            .on_packet_sent(Space::Initial, octets, sollicite, maintenant);
+            .on_packet_sent(espace, octets, sollicite, maintenant);
         // §2 de RFC 9002, en revanche : « Packets that contain only ACK frames
         // do not count toward congestion control limits. »
+        //
+        // **LA CONGESTION PREND CE QUE LES ESPACES ONT MIS EN VOL, ET RIEN
+        // D'AUTRE** (seconde revue de sécurité du 2026-12-13, M1). Jusqu'à la
+        // première version de 0.2.75, elle comptait le datagramme entier : le
+        // bourrage, qu'aucun paquet ne portait, et les paquets d'acquittement,
+        // que §2 ne met pas en vol. Or l'acquittement ne rend que ce qu'un
+        // paquet a enregistré (`Sent`) : la différence restait en vol à jamais.
+        // Le `[Initial ACK, Handshake Finished]` du client, bourré à 1200 octets
+        // depuis §4.9.1, en laissait un millier, et sous `MINIMUM_WINDOW` le
+        // débit s'effondrait. Le bourrage est désormais rattaché au dernier
+        // paquet qui sollicite (`composer`), et l'écart des espaces est
+        // exactement ce que les acquittements, les pertes et les rejets
+        // d'espace rendront.
         //
         // **LA PREMIÈRE VERSION LES COMPTAIT**, et un essai l'a fait voir : un
         // serveur qui n'a plus que des acquittements à envoyer voyait sa fenêtre
         // se remplir d'octets que personne n'acquitterait jamais — puisqu'un
         // acquittement ne s'acquitte pas —, et finissait par se taire tout seul.
         if sollicite {
-            self.congestion.on_sent(octets);
+            self.congestion
+                .on_sent(self.en_vol_des_espaces().saturating_sub(en_vol_avant));
         }
         // **LE SONDAGE N'EST FAIT QUE SI LE DATAGRAMME A SOLLICITÉ** — par
         // n'importe lequel de ses paquets : un `PING` en `Handshake` le fait
@@ -991,7 +1060,63 @@ impl Connection {
             self.etat.on_keepalive_sent(maintenant);
         }
         self.maintenir = false;
+        // ── §4.9.1 DE RFC 9001 : LE CLIENT JETTE SES CLÉS `Initial` EN ÉMETTANT ──
+        //
+        // « a client MUST discard Initial keys when it first sends a Handshake
+        // packet ». **`State` EN DÉCIDE, ET L'ON SUIT** : `on_packet_sent` vient
+        // de lui dire qu'un `Handshake` est parti, et lui seul tient le rôle.
+        // Côté serveur, les clés sont déjà parties à la réception (`un_paquet`),
+        // et `initiales_emission` est vide quand `State` les dit jetées.
+        //
+        // **ICI, APRÈS LE COMPTE DES OCTETS, ET NON DANS `composer`** : ce
+        // datagramme porte souvent un `Initial` devant son `Handshake` —
+        // l'acquittement de celui du serveur. Jeter l'espace avant que
+        // `congestion.on_sent` ait compté le datagramme rendrait des octets que
+        // la fenêtre n'a pas encore vus partir.
+        //
+        // **C'EST CE QUI LAISSE PARTIR L'ACQUITTEMENT `Initial`** : jusqu'à
+        // 0.2.74, les clés partaient à la RÉCEPTION du premier `Handshake` (revue
+        // de sécurité du 2026-12-13). L'acquittement dû ne partait jamais, le
+        // serveur retransmettait son `Initial`, et le client ne savait plus le
+        // lire.
+        if self.initiales_emission.is_some() && !self.etat.has_keys(Space::Initial) {
+            self.jeter_les_initiales();
+        }
         ecrit
+    }
+
+    /// Les octets en vol que comptent les trois espaces.
+    ///
+    /// C'est ce que les acquittements, les pertes et les rejets d'espace
+    /// rendront à la congestion : `emettre` ne lui donne que l'écart de cette
+    /// somme, et non la taille du datagramme (voir M1, dans `emettre`).
+    fn en_vol_des_espaces(&self) -> u64 {
+        self.emis.iter().fold(0_u64, |somme, espace| {
+            somme.saturating_add(espace.in_flight())
+        })
+    }
+
+    /// Jette les clés `Initial` et ce que l'espace tenait (§4.9.1 de RFC 9001).
+    ///
+    /// Ce qui restait en vol ne sera jamais acquitté : le garder figerait le
+    /// sondage de cet espace, et le compter en vol rétrécirait la fenêtre pour
+    /// toujours.
+    ///
+    /// **RETIRÉ DU VOL, ET NON ACQUITTÉ** (§6.4 et §A.11 de RFC 9002) : la
+    /// version précédente appelait `on_acked`, ce qui faisait croître la fenêtre
+    /// en démarrage lent d'octets que personne n'a reçus — un millier de plus
+    /// par `Initial` jeté depuis que le bourrage est rattaché à son paquet
+    /// (contre-revue de sécurité du 2026-12-13, m-a).
+    ///
+    /// **`recus[0]` N'EST PAS VIDÉ** : c'est un défaut connu, hors de cette
+    /// correction (m2 de la revue).
+    fn jeter_les_initiales(&mut self) {
+        self.initiales_emission = None;
+        self.initiales_reception = None;
+        let rendus = self.emis[rang_de(Space::Initial)].discard();
+        self.congestion.on_discarded(rendus);
+        self.sortie[rang_de(Space::Initial)] = Sortie::default();
+        self.enveloppes[rang_de(Space::Initial)].clear();
     }
 
     /// Compose un datagramme dans `out`, sur `place` octets au plus.
@@ -1012,6 +1137,10 @@ impl Connection {
         let mut porte_un_initial = false;
         let mut sollicite = false;
         let mut a_bourrer = false;
+        // Le rang du dernier paquet qui sollicite : c'est lui qui portera le
+        // bourrage (voir plus bas). Le `1-RTT` n'en est jamais, puisqu'il ne
+        // part pas dans un datagramme à bourrer.
+        let mut dernier = None;
         // §12.2 : « Coalescing packets in order of increasing encryption levels
         // […] makes it more likely that the receiver will be able to process all
         // the packets in a single pass. »
@@ -1042,6 +1171,7 @@ impl Connection {
             porte_un_initial |= espace == Space::Initial;
             sollicite |= elicite;
             ecrit = ecrit.saturating_add(avance);
+            dernier = elicite.then_some(rang_de(espace)).or(dernier);
         }
         // §14.1, décidé plus haut (`a_bourrer`), avant le `1-RTT`.
         //
@@ -1060,11 +1190,21 @@ impl Connection {
         // atteint 1200 : le bourrage borné à `place` atteint donc le plancher
         // quand §14.1 l'exige. Quand seul le `Handshake` sollicite à côté d'un
         // `Initial` qui acquitte, sous le plancher, c'est `place` qui borne.
+        //
+        // **LE BOURRAGE APPARTIENT AU DERNIER PAQUET QUI SOLLICITE** (seconde
+        // revue de sécurité du 2026-12-13, M1) : il part avec lui — acquitté,
+        // perdu ou jeté —, et la congestion qui l'a compté le voit revenir. Sans
+        // paquet qui sollicite, rien n'est en vol, et le bourrage pas davantage.
         if a_bourrer && ecrit < INITIAL_DATAGRAM_OCTETS_MIN {
             let cible = min(INITIAL_DATAGRAM_OCTETS_MIN, place);
             out.get_mut(ecrit.min(cible)..cible)
                 .unwrap_or_default()
                 .fill(0);
+            let bourrage = cible.saturating_sub(ecrit);
+            if let Some(rang) = dernier {
+                let numero = self.prochain[rang].saturating_sub(1);
+                self.emis[rang].on_padded(numero, u64::try_from(bourrage).unwrap_or(0));
+            }
             ecrit = ecrit.max(cible);
         }
         (ecrit, sollicite)
@@ -1156,19 +1296,42 @@ impl Connection {
 
     /// Ouvre un paquet et traite ses trames. Rend ce qu'il occupait.
     ///
-    /// `None` veut dire « on ne sait pas lire la suite » — et non « c'est une
-    /// faute ».
-    fn un_paquet(&mut self, reste: &mut [u8], maintenant: u64) -> Result<Option<usize>, Error> {
+    /// `None` veut dire « on ne sait pas où commence la suite » — et non « c'est
+    /// une faute ». Un paquet qu'on ne sait pas ouvrir mais dont la frontière se
+    /// lit rend cette frontière, et le parcours continue (§12.2, voir
+    /// `on_datagram`).
+    fn un_paquet(
+        &mut self,
+        reste: &mut [u8],
+        premiere: &mut Option<ConnectionId>,
+        maintenant: u64,
+    ) -> Result<Option<usize>, Error> {
         let Ok(arrivee) = Incoming::read(reste, self.local.len()) else {
             return Ok(None);
         };
+        // §12.2 : « Senders MUST NOT coalesce QUIC packets with different
+        // connection IDs into a single UDP datagram. Receivers SHOULD ignore any
+        // subsequent packets with a different Destination Connection ID than the
+        // first packet in the datagram. »
+        //
+        // **LE PARCOURS S'ARRÊTE LÀ** (seconde revue de sécurité du 2026-12-13,
+        // m1) : un pair honnête n'écrit jamais cela, et ce qui suit n'est donc
+        // pas à nous. Le premier paquet fixe l'identifiant ; il se compare ainsi
+        // à lui-même, sans branche à part.
+        let destination = arrivee.destination();
+        if *premiere.get_or_insert(destination) != destination {
+            return Ok(None);
+        }
+        // §12.2 : où commence le paquet suivant, lu AVANT toute tentative
+        // d'ouverture — c'est ce qui permet de passer outre celui-ci.
+        let suivant = arrivee.packet_len();
         let Some(niveau) = arrivee.kind().and_then(Level::of) else {
             return Ok(None);
         };
         // §8.3 de RFC 9001 : le `0-RTT` ne se sert pas, et nous ne l'offrons
-        // pas (C6).
+        // pas (C6). Il se jette, et le suivant se lit (§12.2).
         if niveau == Level::ZeroRtt {
-            return Ok(None);
+            return Ok(suivant);
         }
         // ── §7.2 : LE CLIENT APPREND L'IDENTIFIANT DU SERVEUR ───────────────
         //
@@ -1198,20 +1361,24 @@ impl Connection {
         let rang = rang_de(espace);
         let plus_grand = self.recus[rang].largest();
 
-        // **LES CLÉS D'ABORD, LE DÉCHIFFREMENT ENSUITE.** Un espace dont on n'a
-        // pas encore les clés fait s'arrêter le parcours : §5.7 de RFC 9001
+        // **LES CLÉS D'ABORD, LE DÉCHIFFREMENT ENSUITE.** Un paquet d'un espace
+        // dont on n'a pas — ou plus — les clés se jette : §5.7 de RFC 9001
         // permet de retenir ces paquets, mais retenir est de la mémoire offerte
-        // à qui en demande, et le pair réémettra.
+        // à qui en demande, et le pair réémettra. **LE SUIVANT SE LIT** (§12.2) :
+        // c'est typiquement le `Handshake` qu'un serveur coalesce derrière un
+        // `Initial` retransmis, quand le client a déjà jeté ses clés `Initial`.
+        // Un paquet qui ne se déchiffre pas se jette de même.
         let ouvert = match (rang, self.initiales_reception.as_ref()) {
             (0, Some(clefs)) => open_packet(reste, clefs, plus_grand, self.local.len()),
-            (0, None) => return Ok(None),
+            (0, None) => return Ok(suivant),
             _ => match self.dechiffrement[rang].as_ref() {
                 Some(clefs) => open_packet(reste, clefs, plus_grand, self.local.len()),
-                None => return Ok(None),
+                None => return Ok(suivant),
             },
         };
-        let Ok(ouvert) = ouvert else {
-            return Ok(None);
+        let ouvert = match ouvert {
+            Ok(ouvert) => ouvert,
+            Err(faute) => return self.sur_un_echec_d_ouverture(faute, suivant, maintenant),
         };
 
         // §12.4 : un paquet doit porter au moins une trame. Un paquet vide n'est
@@ -1248,19 +1415,76 @@ impl Connection {
         // en prend acte sans fermer : le pair réémettra, et les trous se
         // combleront.
         let _ = self.recus[rang].on_received(ouvert.number, sollicite, maintenant);
-        // §4.9.1 de RFC 9001 : un serveur jette ses clés `Initial` dès qu'il
-        // traite un paquet `Handshake` avec succès. Les garder laisserait
-        // ouverte une porte que personne n'a plus de raison d'emprunter.
-        if ouvert.kind == PacketKind::Long(LongKind::Handshake) {
-            self.initiales_emission = None;
-            self.initiales_reception = None;
-            let rendus = self.emis[rang_de(Space::Initial)].discard();
-            self.congestion.on_acked(rendus, maintenant);
-            self.sortie[rang_de(Space::Initial)] = Sortie::default();
-            self.enveloppes[rang_de(Space::Initial)].clear();
+        // §4.9.1 de RFC 9001 : « a server MUST discard Initial keys when it
+        // first successfully processes a Handshake packet ». Les garder
+        // laisserait ouverte une porte que personne n'a plus de raison
+        // d'emprunter.
+        //
+        // **LE SERVEUR SEULEMENT** — corrigé en 0.2.75 après la revue de
+        // sécurité du 2026-12-13. Le client, lui, les jette quand il ÉMET son
+        // premier `Handshake` (« a client MUST discard Initial keys when it first
+        // sends a Handshake packet », voir `emettre`). Les jeter ici, à la
+        // réception, lui faisait perdre l'acquittement `Initial` qu'il devait
+        // encore au serveur : celui-ci gardait son `Initial` en vol, le
+        // retransmettait, et le client ne pouvait plus le lire.
+        if matches!(self.role, Role::Server) && ouvert.kind == PacketKind::Long(LongKind::Handshake)
+        {
+            self.jeter_les_initiales();
         }
         self.etat.on_packet_processed(espace, maintenant);
         Ok(Some(ouvert.total))
+    }
+
+    /// Un paquet ne s'est pas ouvert : on le jette, et l'on compte (§6.6 de
+    /// RFC 9001).
+    ///
+    /// « If the total number of received packets that fail authentication
+    /// within the connection, across all keys, exceeds the integrity limit for
+    /// the selected AEAD, the endpoint MUST immediately close the connection
+    /// with a connection error of type AEAD_LIMIT_REACHED and not process any
+    /// more packets. »
+    ///
+    /// **AJOUTÉ PAR LA SECONDE REVUE DE SÉCURITÉ DU 2026-12-13 (M2).** Jusque-là,
+    /// un échec de déchiffrement se jetait sans être compté. Depuis §12.2, le
+    /// parcours continue après un tel paquet : un tiers pouvait donc soumettre
+    /// une falsification par paquet coalescé, et non plus une par datagramme,
+    /// sans que rien ne borne leur nombre.
+    ///
+    /// **SEUL UN ÉCHEC D'AUTHENTIFICATION COMPTE** : un paquet trop court pour
+    /// être échantillonné, ou au numéro illisible, n'a soumis aucune
+    /// falsification à l'AEAD. Au-delà de la limite, la connexion ferme
+    /// elle-même et rend l'erreur ; `on_datagram` ne traite plus rien ensuite.
+    ///
+    /// **EN DEÇÀ DE LA LIMITE, ON PASSE AU SUIVANT** (§12.2) : `suivant` est la
+    /// frontière que l'en-tête laisse lire en clair.
+    fn sur_un_echec_d_ouverture(
+        &mut self,
+        faute: ams_quic::Error,
+        suivant: Option<usize>,
+        maintenant: u64,
+    ) -> Result<Option<usize>, Error> {
+        if faute.reason() == ams_quic::Reason::NotAuthentic {
+            self.echecs_d_authentification = self.echecs_d_authentification.saturating_add(1);
+        }
+        if self.echecs_d_authentification > self.limite_d_integrite() {
+            // **LA CONNEXION FERME ELLE-MÊME**, sans attendre l'appelant : §6.6
+            // dit « immediately », et un appelant qui ignorerait l'erreur ne
+            // doit pas pouvoir faire traiter un paquet de plus.
+            self.close(TransportError::AeadLimitReached, maintenant);
+            return Err(Error::new(Reason::LimiteAeadAtteinte));
+        }
+        Ok(suivant)
+    }
+
+    /// La limite d'intégrité de l'AEAD en vigueur (§6.6 de RFC 9001).
+    ///
+    /// Celle de la suite négociée dès qu'on a des clés de réception venues de
+    /// la poignée de main ; avant, celle des clés `Initial`.
+    fn limite_d_integrite(&self) -> u64 {
+        self.dechiffrement[rang_de(Space::Application)]
+            .as_ref()
+            .or(self.dechiffrement[rang_de(Space::Handshake)].as_ref())
+            .map_or(LIMITE_D_INTEGRITE_INITIALE, Clefs::limite_d_integrite)
     }
 
     /// Traite les trames d'un paquet. Rend `true` si l'une sollicite un
@@ -1310,10 +1534,15 @@ impl Connection {
             // §19.20 : « A server MUST treat receipt of a HANDSHAKE_DONE frame
             // as a connection error of type PROTOCOL_VIOLATION. »
             //
-            // **ET POUR UN CLIENT, C'EST LA CONFIRMATION** (§4.1.2). Les clés
-            // `Handshake` partent avec elle (§4.9.2) : les garder laisserait une
-            // protection plus faible utilisable après qu'une plus forte est
-            // disponible.
+            // **ET POUR UN CLIENT, C'EST LA CONFIRMATION** (§4.1.2).
+            //
+            // **LES CLÉS `Handshake` NE SONT PAS JETÉES ICI, ET C'EST UN ÉCART
+            // CONNU** (contre-revue de sécurité du 2026-12-13, m-c). §4.9.2 de
+            // RFC 9001 demande de les jeter à la confirmation : « An endpoint
+            // MUST discard its Handshake keys when the TLS handshake is
+            // confirmed ». Ce commentaire affirmait qu'elles partaient ; le code
+            // ne les remet jamais à `None` — ni ici, ni côté serveur —, et
+            // l'espace `Handshake` garde ce qu'il avait en vol. Non corrigé.
             Frame::HandshakeDone => match self.role {
                 Role::Server => {
                     return Err(Error::new(Reason::Quic(ams_quic::Reason::FrameNotAllowed)));

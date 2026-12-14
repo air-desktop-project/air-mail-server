@@ -328,8 +328,15 @@ impl Client {
         self.a_pose_un_initial |= matches!(espace, Space::Initial);
         let rang = Self::rang(espace);
         let plan = match espace {
+            // §7.2 : le client adopte l'identifiant du serveur dès son premier
+            // `Initial` reçu. **C'EST CE QUI REND LA COALESCENCE HONNÊTE** :
+            // §12.2 veut une même destination pour tous les paquets d'un
+            // datagramme, et le serveur ignore ce qui suit un changement.
             Space::Initial => Plan::Initial {
-                destination: identifiant(&ORIGINE),
+                destination: match self.plus_grand[0] {
+                    Some(_) => identifiant(&LOCAL),
+                    None => identifiant(&ORIGINE),
+                },
                 source: identifiant(&CLIENT),
                 token: &[],
             },
@@ -4514,4 +4521,614 @@ fn sous_une_fenetre_fermee_le_crypto_attend() {
     assert_eq!(serveur.emis[0].in_flight(), 0);
     assert_eq!(serveur.emis[1].in_flight(), 0);
     assert_eq!(serveur.congestion.available(), 0);
+}
+
+// ── §12.2 ET §4.9.1 : COALESCENCE ET CLÉS `Initial` (0.2.75) ────────────────
+//
+// Revue de sécurité du 2026-12-13. Deux écarts qui, ensemble, bloquaient une
+// poignée de main sous pertes jusqu'au délai d'inactivité :
+//
+// - §12.2 de RFC 9000 : un paquet qu'on ne savait pas ouvrir arrêtait le
+//   parcours du datagramme, et les paquets suivants étaient perdus, même
+//   déchiffrables ;
+// - §4.9.1 de RFC 9001 : le client jetait ses clés `Initial` au premier
+//   `Handshake` REÇU, au lieu du premier ÉMIS — il n'acquittait donc jamais
+//   l'`Initial` du serveur, qui le retransmettait en tête de ses sondages.
+
+/// Le sens d'un datagramme, pour choisir ceux qu'on perd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sens {
+    /// Du client vers le serveur.
+    VersLeServeur,
+    /// Du serveur vers le client.
+    VersLeClient,
+}
+
+/// Ce que porte un datagramme : le type de chacun de ses paquets, lu en clair.
+fn composition(datagramme: &[u8]) -> Vec<PacketKind> {
+    let mut types = Vec::new();
+    let mut rang = 0_usize;
+    while let Some(reste) = datagramme.get(rang..) {
+        let Ok(arrivee) = Incoming::read(reste, CLIENT.len()) else {
+            break;
+        };
+        let (Some(kind), Some(avance)) = (arrivee.kind(), arrivee.packet_len()) else {
+            break;
+        };
+        types.push(kind);
+        rang = rang.saturating_add(avance);
+    }
+    types
+}
+
+/// Un datagramme vu passer : son sens, son rang dans ce sens, s'il s'est perdu,
+/// et ce qu'il portait.
+type Vu = (Sens, u32, bool, Vec<PacketKind>);
+
+/// Mène les deux bouts sous pertes choisies, d'échéance en échéance.
+///
+/// `perdus` liste les datagrammes qui se perdent, par sens et par rang dans ce
+/// sens — le `ClientHello`, déjà livré, est le premier du client. Rend `true`
+/// quand les deux bouts sont établis, `false` quand l'un s'est éteint ; ce qui
+/// est passé s'ajoute à `vus`.
+fn sous_pertes(
+    client: &mut Connection,
+    serveur: &mut Connection,
+    horloge: &mut u64,
+    perdus: &[(Sens, u32)],
+    vus: &mut Vec<Vu>,
+) -> bool {
+    let mut place = vec![0_u8; 1500];
+    let mut rangs = [1_u32, 0_u32];
+    for _ in 0..512_u32 {
+        for sens in [Sens::VersLeServeur, Sens::VersLeClient] {
+            let (de, vers, rang) = match sens {
+                Sens::VersLeServeur => (&mut *client, &mut *serveur, &mut rangs[0]),
+                Sens::VersLeClient => (&mut *serveur, &mut *client, &mut rangs[1]),
+            };
+            loop {
+                let ecrit = de.poll_transmit(&mut place, *horloge).expect("émet");
+                if ecrit == 0 {
+                    break;
+                }
+                *rang = rang.saturating_add(1);
+                let mut datagramme = place[..ecrit].to_vec();
+                let perdu = perdus.contains(&(sens, *rang));
+                vus.push((sens, *rang, perdu, composition(&datagramme)));
+                if !perdu {
+                    vers.on_datagram(&mut datagramme, *horloge).expect("lu");
+                }
+            }
+        }
+        if client.is_established() && serveur.is_established() {
+            return true;
+        }
+        let prochain = client
+            .deadline(*horloge)
+            .into_iter()
+            .chain(serveur.deadline(*horloge))
+            .min()
+            .expect("une échéance au moins : le délai d'inactivité");
+        *horloge = prochain.max(horloge.saturating_add(1));
+        if client.on_timeout(*horloge) || serveur.on_timeout(*horloge) {
+            return false;
+        }
+    }
+    panic!("la poignée de main tourne en rond");
+}
+
+/// Monte un client et un serveur au délai d'inactivité donné ; le
+/// `ClientHello` est livré.
+///
+/// **LE SERVEUR SERT SA CHAÎNE ENTIÈRE** — feuille et autorité — pour que son
+/// vol `Handshake` déborde sur un troisième datagramme : c'est ce qui permet au
+/// client de n'en recevoir qu'une partie.
+///
+/// **EN BOÎTE** : deux connexions sur la pile d'un essai en mode debug la font
+/// déborder.
+fn premier_vol(
+    atelier: &std::path::Path,
+    inactivite: u64,
+) -> (
+    std::boxed::Box<Connection>,
+    std::boxed::Box<Connection>,
+    u64,
+) {
+    let (autorite, mut cert, cle) = materiel(atelier).expect(SANS_OPENSSL);
+    cert.extend_from_slice(&autorite);
+    let horloge = 1_000_000_u64;
+    let mut client = std::boxed::Box::new(
+        Connection::connect(
+            config_client(&autorite, air_tls::alpn_h3()),
+            rustls::pki_types::ServerName::try_from("localhost").expect("un nom"),
+            identifiant(&CLIENT),
+            identifiant(&ORIGINE),
+            inactivite,
+            horloge,
+        )
+        .expect("le client se monte"),
+    );
+    let mut place = vec![0_u8; 1500];
+    let ecrit = client
+        .poll_transmit(&mut place, horloge)
+        .expect("le client parle le premier");
+    let mut premier = place[..ecrit].to_vec();
+    let arrivee = Incoming::read(&premier, 0).expect("un premier paquet lisible");
+    let mut serveur = std::boxed::Box::new(
+        Connection::accept(
+            config_serveur(&cert, &cle),
+            &arrivee,
+            identifiant(&LOCAL),
+            arrivee.source(),
+            inactivite,
+            horloge,
+        )
+        .expect("le serveur accepte"),
+    );
+    serveur
+        .on_datagram(&mut premier, horloge)
+        .expect("le serveur lit le ClientHello");
+    (client, serveur, horloge)
+}
+
+/// **LE SCÉNARIO DE BLOCAGE, DE BOUT EN BOUT : LA POIGNÉE DE MAIN ABOUTIT.**
+///
+/// Pertes choisies : le troisième datagramme du serveur — la queue de son vol
+/// `Handshake` — et le troisième du client — son acquittement `Initial` et
+/// `Handshake`. Le client n'a alors rien qui sollicite en vol, et attend le
+/// sondage du serveur, qui part en `[Initial, Handshake]` : l'`Initial` n'est
+/// toujours pas acquitté.
+///
+/// **JUSQU'À 0.2.74**, le client avait jeté ses clés `Initial` à la réception,
+/// ne savait plus ouvrir l'`Initial` de tête, et abandonnait tout le
+/// datagramme — `Handshake` compris. Chaque sondage subissait le même sort, et
+/// la connexion s'éteignait au délai d'inactivité. **DEPUIS 0.2.75**, il saute
+/// l'`Initial`, lit le `Handshake`, et l'acquitte : la poignée aboutit au
+/// premier sondage.
+#[test]
+fn sous_pertes_la_poignee_de_main_aboutit_au_premier_sondage() {
+    const DIX_SECONDES: u64 = 10_000_000;
+    let atelier = atelier("sous-pertes");
+    let (mut client, mut serveur, mut horloge) = premier_vol(&atelier.0, DIX_SECONDES);
+    let debut = horloge;
+    let mut vus = Vec::new();
+    let perdus = [(Sens::VersLeClient, 3), (Sens::VersLeServeur, 3)];
+
+    let abouti = sous_pertes(&mut client, &mut serveur, &mut horloge, &perdus, &mut vus);
+
+    // Le scénario est bien celui qu'on croit : le vol du serveur tient sur trois
+    // datagrammes, le troisième est perdu, et son premier sondage — le
+    // quatrième — coalesce un `Initial` devant un `Handshake`.
+    let initial = PacketKind::Long(LongKind::Initial);
+    let poignee = PacketKind::Long(LongKind::Handshake);
+    assert!(
+        vus.contains(&(Sens::VersLeClient, 3, true, std::vec![poignee])),
+        "{vus:?}"
+    );
+    assert!(
+        vus.contains(&(Sens::VersLeClient, 4, false, std::vec![initial, poignee])),
+        "{vus:?}"
+    );
+    assert!(abouti, "la poignée de main doit aboutir : {vus:?}");
+    assert!(
+        horloge.saturating_sub(debut) < 2 * 1_000_000 + 100_000,
+        "au premier sondage, bien avant le délai d'inactivité : {} µs",
+        horloge.saturating_sub(debut)
+    );
+}
+
+/// **§4.9.1 : LE CLIENT JETTE SES CLÉS `Initial` EN ÉMETTANT, PAS EN RECEVANT.**
+///
+/// « a client MUST discard Initial keys when it first sends a Handshake
+/// packet ». Entre les deux, il doit encore acquitter l'`Initial` du serveur —
+/// et c'est ce que l'ancien comportement l'empêchait de faire. `State` en est
+/// informé par `on_packet_sent`, dont la branche client ne s'exécutait jamais.
+#[test]
+fn le_client_garde_ses_clefs_initiales_jusqu_a_son_premier_handshake() {
+    let atelier = atelier("clefs-initiales");
+    let (mut client, mut serveur, horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    // Le `ClientHello` peut tenir sur deux datagrammes : le reste part d'abord.
+    livrer(&mut client, &mut serveur, horloge);
+    livrer(&mut serveur, &mut client, horloge);
+
+    // Le vol du serveur est lu, `Handshake` compris : les clés restent.
+    assert!(client.recus[1].largest().is_some());
+    assert!(client.initiales_emission.is_some(), "§4.9.1 : pas encore");
+    assert!(client.initiales_reception.is_some(), "§4.9.1 : pas encore");
+    assert!(client.etat.has_keys(Space::Initial), "`State` est d'accord");
+    assert!(client.recus[0].owes_ack(), "l'`Initial` est dû");
+
+    // Le premier `Handshake` part, l'acquittement `Initial` devant lui.
+    let mut place = vec![0_u8; 1500];
+    let ecrit = client.poll_transmit(&mut place, horloge).expect("émet");
+    let mut datagramme = place[..ecrit].to_vec();
+    assert_eq!(
+        composition(&datagramme),
+        std::vec![
+            PacketKind::Long(LongKind::Initial),
+            PacketKind::Long(LongKind::Handshake)
+        ]
+    );
+    assert!(client.initiales_emission.is_none(), "§4.9.1 : jetées");
+    assert!(client.initiales_reception.is_none(), "§4.9.1 : jetées");
+    assert!(
+        !client.etat.has_keys(Space::Initial),
+        "`State` l'a appris de `on_packet_sent` (`Space::Handshake`)"
+    );
+
+    // Le serveur, lui, jette les siennes au premier `Handshake` traité.
+    assert!(serveur.initiales_reception.is_some());
+    serveur.on_datagram(&mut datagramme, horloge).expect("lu");
+    assert!(serveur.initiales_emission.is_none());
+    assert!(serveur.initiales_reception.is_none());
+}
+
+/// Un paquet `0-RTT` à l'en-tête lisible et à la charge quelconque.
+fn un_zero_rtt() -> Vec<u8> {
+    let mut paquet = std::vec![0xd1_u8, 0, 0, 0, 1];
+    paquet.push(u8::try_from(LOCAL.len()).expect("huit"));
+    paquet.extend_from_slice(&LOCAL);
+    paquet.push(u8::try_from(CLIENT.len()).expect("quatre"));
+    paquet.extend_from_slice(&CLIENT);
+    // La longueur, en varint d'un octet : vingt octets de numéro et de charge.
+    paquet.push(20);
+    paquet.extend_from_slice(&[0x5a_u8; 20]);
+    paquet
+}
+
+/// Fabrique le paquet qui précède, dans le datagramme, le `1-RTT` à lire.
+type Devant = fn(&mut Client) -> Vec<u8>;
+
+/// **§12.2 : UN PAQUET QU'ON NE SAIT PAS OUVRIR N'ARRÊTE PAS LE PARCOURS.**
+///
+/// « If decryption fails (because the keys are not available or for any other
+/// reason), the receiver MAY either discard or buffer the packet for later
+/// processing and MUST attempt to process the remaining packets. »
+///
+/// Deux raisons de ne pas ouvrir le premier paquet d'un serveur établi — clés
+/// `Initial` jetées, `0-RTT` qu'on ne sert pas —, et chaque fois un `1-RTT`
+/// derrière, qui doit être lu. La troisième, l'échec du déchiffrement, a son
+/// essai : voir plus bas.
+#[test]
+fn un_paquet_qu_on_ne_sait_pas_ouvrir_n_arrete_pas_le_parcours() {
+    // Un `PING`, bourré de `PADDING` pour que le datagramme dépasse 1200 octets.
+    let mut ping = std::vec![0_u8; 1_200];
+    Frame::Ping.write(&mut ping).expect("écrivable");
+
+    let devant: [(&str, &str, Devant); 2] = [
+        ("clés `Initial` jetées", "coalescence-initial", |client| {
+            let mut paquet = Vec::new();
+            client.poser(&mut paquet, Space::Initial, &[0x01]);
+            paquet
+        }),
+        ("`0-RTT`", "coalescence-zero-rtt", |_| un_zero_rtt()),
+    ];
+    for (raison, nom, premier_paquet) in devant {
+        let (_atelier, mut serveur, mut client, horloge) = etabli(nom);
+        let avant = serveur.recus[2].largest();
+        let mut datagramme = premier_paquet(&mut client);
+        client.poser(&mut datagramme, Space::Application, &ping);
+
+        serveur
+            .on_datagram(&mut datagramme, horloge)
+            .expect("jeté, et non fatal");
+
+        assert!(!serveur.is_closed(), "{raison}");
+        assert_ne!(
+            serveur.recus[2].largest(),
+            avant,
+            "{raison} : le `1-RTT` qui suit doit être lu (§12.2)"
+        );
+    }
+}
+
+/// **§12.2 : UN PAQUET QUI NE SE DÉCHIFFRE PAS N'ARRÊTE PAS LE PARCOURS.**
+///
+/// Juste après le `ClientHello`, le serveur a ses clés `Initial` : un `Initial`
+/// corrompu échoue au déchiffrement, et l'`Initial` intact qui le suit doit
+/// être lu.
+#[test]
+fn un_paquet_qui_ne_se_dechiffre_pas_n_arrete_pas_le_parcours() {
+    let (_atelier, mut serveur, mut client, horloge) = apres_le_client_hello("corrompu");
+    let avant = serveur.recus[0].largest();
+    let mut datagramme = Vec::new();
+    client.poser(&mut datagramme, Space::Initial, &[0x01]);
+    let dernier = datagramme.last_mut().expect("non vide");
+    *dernier ^= 0xff;
+    let corrompu = datagramme.len();
+    client.poser(&mut datagramme, Space::Initial, &[0x01]);
+    assert!(datagramme.len() > corrompu, "un second paquet suit");
+    datagramme.resize(1_200, 0);
+
+    serveur
+        .on_datagram(&mut datagramme, horloge)
+        .expect("jeté, et non fatal");
+
+    assert!(!serveur.is_closed());
+    assert_eq!(serveur.echecs_d_authentification, 1, "§6.6 : compté");
+    assert_ne!(
+        serveur.recus[0].largest(),
+        avant,
+        "l'`Initial` intact qui suit doit être lu (§12.2)"
+    );
+}
+
+/// Les octets en vol que comptent les trois espaces de ce bout.
+fn en_vol_des_espaces(bout: &Connection) -> u64 {
+    bout.emis
+        .iter()
+        .map(ams_quic::Sent::in_flight)
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// **LA CONGESTION NE COMPTE QUE CE QUE L'ACQUITTEMENT RENDRA** (§2 et §A.5 de
+/// RFC 9002).
+///
+/// Après chaque datagramme émis, les octets en vol de la congestion égalent la
+/// somme de ceux des trois espaces ; une fois tout acquitté, ils tombent à zéro.
+///
+/// **AVANT LA CORRECTION** (seconde revue de sécurité du 2026-12-13, M1), la
+/// congestion comptait le datagramme entier, bourrage et paquets
+/// d'acquittement compris, alors que chaque paquet n'enregistrait que sa
+/// taille et que l'acquittement ne rendait que celle-là. Le `[Initial ACK,
+/// Handshake Finished]` du client, bourré à 1200 octets par §4.9.1, laissait
+/// ainsi un millier d'octets fantômes en vol — de même que le `ClientHello` et
+/// ses retransmissions —, et une fenêtre réduite à `MINIMUM_WINDOW` ne se
+/// rouvrait plus.
+#[test]
+fn la_congestion_ne_compte_que_ce_que_l_acquittement_rendra() {
+    let atelier = atelier("congestion-en-vol");
+    let (mut client, mut serveur, mut horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    // Le premier datagramme du `ClientHello` : 1200 octets, dont quelques-uns
+    // de bourrage. **LE BOURRAGE COMPTE EN VOL** — c'est de la place prise sur
+    // le chemin —, rattaché au paquet qui le précède.
+    assert_eq!(en_vol_des_espaces(&client), 1_200, "bourrage compris");
+    assert_eq!(client.congestion.in_flight(), en_vol_des_espaces(&client));
+    let mut place = vec![0_u8; 1500];
+    for _ in 0..40_u32 {
+        for vers_le_serveur in [true, false] {
+            let (de, vers) = match vers_le_serveur {
+                true => (&mut *client, &mut *serveur),
+                false => (&mut *serveur, &mut *client),
+            };
+            loop {
+                let ecrit = de.poll_transmit(&mut place, horloge).expect("émet");
+                if ecrit == 0 {
+                    break;
+                }
+                assert_eq!(
+                    de.congestion.in_flight(),
+                    en_vol_des_espaces(de),
+                    "après {ecrit} octets émis (client : {vers_le_serveur})"
+                );
+                let mut datagramme = place[..ecrit].to_vec();
+                vers.on_datagram(&mut datagramme, horloge).expect("lu");
+            }
+        }
+        horloge = horloge.saturating_add(30_000);
+        assert!(!client.on_timeout(horloge));
+        assert!(!serveur.on_timeout(horloge));
+    }
+    assert!(client.is_established() && serveur.is_established());
+    for bout in [&*client, &*serveur] {
+        assert_eq!(en_vol_des_espaces(bout), 0, "tout est acquitté");
+        assert_eq!(bout.congestion.in_flight(), 0, "rien de fantôme");
+    }
+}
+
+/// **M2 — §6.6 DE RFC 9001 : TROP DE PAQUETS QUI NE S'AUTHENTIFIENT PAS FONT
+/// FERMER.**
+///
+/// Seconde revue de sécurité du 2026-12-13 : depuis §12.2, le parcours continue
+/// après un paquet qui ne s'authentifie pas, et un tiers pouvait soumettre une
+/// falsification par paquet coalescé sans que rien n'en borne le nombre. Seuls
+/// les échecs d'authentification comptent : un paquet trop court pour être
+/// échantillonné n'a rien soumis à l'AEAD.
+#[test]
+fn la_limite_d_integrite_fait_fermer() {
+    let (_atelier, mut serveur, mut client, horloge) = etabli("limite-integrite");
+    let limite = serveur.limite_d_integrite();
+    assert_eq!(limite, 1 << 52, "AES-128-GCM négocié par défaut");
+
+    let mut abime = un_paquet_du_client(&mut client, &[0x01]);
+    let dernier = abime.len() - 1;
+    abime[dernier] ^= 0x01;
+    serveur.on_datagram(&mut abime, horloge).expect("jeté");
+    assert_eq!(serveur.echecs_d_authentification, 1);
+
+    // Trop court pour un échantillon : jeté, mais pas compté.
+    let mut court = std::vec![0x40_u8];
+    court.extend_from_slice(&LOCAL);
+    court.extend_from_slice(&[0, 0, 0]);
+    serveur.on_datagram(&mut court, horloge).expect("jeté");
+    assert_eq!(serveur.echecs_d_authentification, 1);
+
+    serveur.echecs_d_authentification = limite;
+    let mut abime = un_paquet_du_client(&mut client, &[0x01]);
+    let dernier = abime.len() - 1;
+    abime[dernier] ^= 0x01;
+    let faute = serveur
+        .on_datagram(&mut abime, horloge)
+        .expect_err("§6.6 : la limite d'intégrité est franchie");
+    assert_eq!(faute.reason(), Reason::LimiteAeadAtteinte);
+    assert_eq!(faute.close_code(), 0x0f, "AEAD_LIMIT_REACHED");
+
+    // §6.6 : « immediately close the connection […] and not process any more
+    // packets ». La connexion a fermé d'elle-même, et un paquet valide n'est
+    // plus lu.
+    assert_eq!(serveur.etat(), ams_quic::State::Closing);
+    assert_eq!(serveur.fermeture, Some(0x0f));
+    let avant = serveur.recus[2].largest();
+    let mut valide = un_paquet_du_client(&mut client, &[0x01]);
+    serveur
+        .on_datagram(&mut valide, horloge)
+        .expect("en fermeture, rien ne se lit");
+    assert_eq!(serveur.recus[2].largest(), avant, "non lu");
+}
+
+/// **§12.2 : UN AUTRE IDENTIFIANT DE DESTINATION ARRÊTE LE PARCOURS** (seconde
+/// revue de sécurité du 2026-12-13, m1).
+///
+/// « Receivers SHOULD ignore any subsequent packets with a different
+/// Destination Connection ID than the first packet in the datagram. » Un
+/// `0-RTT` adressé ailleurs ouvre le datagramme ; le `1-RTT` authentique qui le
+/// suit est ignoré. Le même `1-RTT` derrière un `0-RTT` qui nous est adressé
+/// est lu : c'est bien l'identifiant qui arrête, et non le `0-RTT`.
+#[test]
+fn un_autre_identifiant_de_destination_arrete_le_parcours() {
+    for (destination, lu) in [(&ORIGINE, false), (&LOCAL, true)] {
+        let (_atelier, mut serveur, mut client, horloge) = etabli("autre-identifiant");
+        let avant = serveur.recus[2].largest();
+        let mut datagramme = std::vec![0xd1_u8, 0, 0, 0, 1];
+        datagramme.push(u8::try_from(destination.len()).expect("huit"));
+        datagramme.extend_from_slice(destination);
+        datagramme.push(u8::try_from(CLIENT.len()).expect("quatre"));
+        datagramme.extend_from_slice(&CLIENT);
+        datagramme.push(20);
+        datagramme.extend_from_slice(&[0x5a_u8; 20]);
+        client.poser(&mut datagramme, Space::Application, &[0x01]);
+
+        serveur
+            .on_datagram(&mut datagramme, horloge)
+            .expect("ignoré, et non fatal");
+
+        assert!(!serveur.is_closed());
+        assert_eq!(serveur.echecs_d_authentification, 0);
+        assert_eq!(
+            serveur.recus[2].largest() != avant,
+            lu,
+            "derrière un `0-RTT` vers {destination:02x?}"
+        );
+    }
+}
+
+/// **m-a — JETER UN ESPACE NE TOUCHE PAS À LA FENÊTRE** (§6.4 et §A.11 de
+/// RFC 9002 ; contre-revue de sécurité du 2026-12-13).
+///
+/// Le client a son `ClientHello` en vol dans l'espace `Initial`. Jeter l'espace
+/// retire ces octets du vol, et la fenêtre reste ce qu'elle était. La version
+/// précédente les « acquittait » : en démarrage lent, la fenêtre grandissait
+/// d'autant, pour des octets que personne n'a reçus.
+#[test]
+fn jeter_un_espace_vide_son_vol_sans_toucher_a_la_fenetre() {
+    let atelier = atelier("jeter-un-espace");
+    let (mut client, _serveur, _horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    let fenetre = client.congestion.window();
+    let en_vol = client.emis[0].in_flight();
+    assert!(en_vol >= 1_200, "le `ClientHello` est en vol : {en_vol}");
+    assert_eq!(client.congestion.in_flight(), en_vol);
+
+    client.jeter_les_initiales();
+
+    assert_eq!(client.emis[0].in_flight(), 0, "l'espace est vide");
+    assert_eq!(client.congestion.in_flight(), 0, "sorti du vol");
+    assert_eq!(
+        client.congestion.window(),
+        fenetre,
+        "la fenêtre n'a pas bougé"
+    );
+}
+
+/// Vérifie qu'un bout compte en vol exactement ce que ses espaces retiennent.
+fn vol_exact(bout: &Connection, quand: &str) {
+    assert_eq!(
+        bout.congestion.in_flight(),
+        en_vol_des_espaces(bout),
+        "{quand}"
+    );
+}
+
+/// **m-e — UN PAQUET BOURRÉ DÉCLARÉ PERDU REND SES OCTETS, ET RIEN DE PLUS**
+/// (contre-revue de sécurité du 2026-12-13).
+///
+/// Le troisième datagramme du client — `[Initial ACK, Handshake Finished]`,
+/// bourré à 1200 octets, le bourrage rattaché au `Handshake` — se perd. Le
+/// client le sonde, le serveur acquitte la sonde, et le `Handshake` d'origine
+/// est déclaré perdu. À chaque étape — émission, réception, échéance —, les
+/// octets en vol de la congestion égalent la somme exacte de ce que retiennent
+/// les espaces ; à la fin, zéro.
+#[test]
+fn un_paquet_bourre_perdu_rend_ses_octets_et_rien_de_plus() {
+    let atelier = atelier("bourre-perdu");
+    let (mut client, mut serveur, mut horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    let mut place = vec![0_u8; 1500];
+    // Le `ClientHello` est le premier datagramme du client.
+    let mut rangs = [1_u32, 0_u32];
+    let mut perte_constatee = false;
+    let mut fini = false;
+    for _ in 0..200_u32 {
+        for vers_le_serveur in [true, false] {
+            let (de, vers, rang) = match vers_le_serveur {
+                true => (&mut *client, &mut *serveur, &mut rangs[0]),
+                false => (&mut *serveur, &mut *client, &mut rangs[1]),
+            };
+            loop {
+                let ecrit = de.poll_transmit(&mut place, horloge).expect("émet");
+                if ecrit == 0 {
+                    break;
+                }
+                vol_exact(de, "après émission");
+                *rang = rang.saturating_add(1);
+                if vers_le_serveur && *rang == 3 {
+                    assert_eq!(ecrit, 1_200, "le datagramme perdu est bourré");
+                    continue;
+                }
+                let mut datagramme = place[..ecrit].to_vec();
+                vers.on_datagram(&mut datagramme, horloge).expect("lu");
+                vol_exact(vers, "après réception");
+            }
+        }
+        perte_constatee |= !client.congestion.in_slow_start();
+        fini = client.is_established()
+            && serveur.is_established()
+            && en_vol_des_espaces(&client) == 0
+            && en_vol_des_espaces(&serveur) == 0;
+        if fini {
+            break;
+        }
+        let prochain = client
+            .deadline(horloge)
+            .into_iter()
+            .chain(serveur.deadline(horloge))
+            .min()
+            .expect("une échéance");
+        horloge = prochain.max(horloge.saturating_add(1));
+        assert!(!client.on_timeout(horloge));
+        assert!(!serveur.on_timeout(horloge));
+        vol_exact(&client, "après échéance");
+        vol_exact(&serveur, "après échéance");
+    }
+    assert!(perte_constatee, "le client a déclaré une perte (§7.3.2)");
+    assert!(fini, "tout est acquitté");
+    assert_eq!(client.congestion.in_flight(), 0);
+    assert_eq!(serveur.congestion.in_flight(), 0);
+}
+
+/// **m-e — UN `Initial` QUI NE FAIT QU'ACQUITTER, BOURRÉ, NE MET RIEN EN VOL**
+/// (contre-revue de sécurité du 2026-12-13).
+///
+/// §14.1 bourre tout datagramme du client portant un `Initial`, même celui qui
+/// ne fait qu'acquitter. Aucun paquet n'y sollicite : le bourrage n'a pas de
+/// paquet où se rattacher (`composer`, `dernier` vide), et rien n'entre en vol.
+#[test]
+fn un_initial_qui_ne_fait_qu_acquitter_ne_met_rien_en_vol() {
+    let atelier = atelier("initial-acquitte");
+    let (mut client, mut serveur, horloge) = premier_vol(&atelier.0, INACTIVITE_US);
+    livrer(&mut client, &mut serveur, horloge);
+    let mut place = vec![0_u8; 1500];
+    let ecrit = serveur.poll_transmit(&mut place, horloge).expect("émet");
+    let mut seul = seul_l_initial(&place[..ecrit]);
+    client.on_datagram(&mut seul, horloge).expect("lu");
+    assert!(client.recus[0].owes_ack());
+    let avant = client.congestion.in_flight();
+
+    let ecrit = client.poll_transmit(&mut place, horloge).expect("émet");
+
+    assert_eq!(ecrit, 1_200, "bourré (§14.1)");
+    assert_eq!(
+        composition(&place[..ecrit]),
+        std::vec![PacketKind::Long(LongKind::Initial)]
+    );
+    assert_eq!(client.congestion.in_flight(), avant, "rien de neuf en vol");
+    vol_exact(&client, "après l'acquittement seul");
 }
