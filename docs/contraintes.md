@@ -653,6 +653,32 @@ datagramme, autant de fois qu'il veut. La garde elle-même vit dans
 > `CONNECTION_CLOSE` (période de vidange), et l'horloge monotone de M-B, qui
 > n'a pas d'essai — rien ne simule un recul de l'heure murale sous la boucle.
 >
+> **Quatrième passe, après la revue de la troisième** (« apte avec réserves ») :
+>
+> - **attente active au plafond**, introduite par `SONDAGES_MAX` : `deadline()`
+>   armait le sondage aussi en `Closing` et en `Draining`, et, au plafond,
+>   l'échéance d'un espace où le sondage n'émettait rien (fermeture, ou sondage
+>   parti en `Initial` pendant que du `1-RTT` attendait) restait dans le passé —
+>   `deadline()` rendait `maintenant` sans fin. Le sondage n'est plus armé hors
+>   de `Handshaking` et `Confirmed`, et son échéance part du plus tard de l'envoi
+>   et du dernier sondage échu (`echeance_du_sondage`). Essais servis à l'instant
+>   EXACT de `deadline()` : `au_plafond_une_fermeture_ne_reveille_pas_a_vide`,
+>   `au_plafond_un_sondage_parti_ailleurs_ne_reveille_pas_a_vide` ;
+> - `SONDAGES_MAX` est documenté comme un **écart assumé** à RFC 9002 § 6.2.1 ;
+>   son commentaire affirmait à tort que le plafond ne servait jamais (26 ms ×
+>   1024 ≈ 26,6 s, moins que 30 s d'inactivité) ;
+> - M-A côté serveur (`un_serveur_face_a_un_client_muet_s_eteint_a_l_inactivite`)
+>   et pair muet sans rien en vol (`un_pair_muet_sans_rien_en_vol_s_eteint…`) ;
+> - `close_with` remet `a_confirmer` à faux : un `HANDSHAKE_DONE` dû partait à
+>   côté du `CONNECTION_CLOSE` (`en_fermeture_le_handshake_done_ne_part_plus`).
+>
+> Contre-épreuves : sans la garde d'état, le premier essai d'attente active
+> échoue ; sans le départ au dernier sondage échu, le second ; sans les deux,
+> les deux ; le recul réintroduit fait échouer l'essai du serveur muet ; sans la
+> remise de `a_confirmer`, l'essai du `HANDSHAKE_DONE`. **Sans contre-épreuve** :
+> l'essai du pair muet sans rien en vol (aucun correctif ne touche ce chemin).
+> Le plafond y est posé directement, non atteint en servant les échéances.
+>
 > **Restent non faits** : le `max_ack_delay` annoncé par le pair n'est pas lu (le
 > PTO `Application` et le plafond du délai annoncé prennent notre constante de
 > 25 ms) ; pas de garde « limité par l'application » ni de plafond de fenêtre, pas
