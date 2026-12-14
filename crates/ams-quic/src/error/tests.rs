@@ -105,6 +105,12 @@ fn jeter_et_ne_pas_avoir_de_code_sont_la_meme_chose() {
             Some(TransportError::InternalError),
             "réemployer un numéro",
         ),
+        // §13.1 de RFC 9000 : acquitter ce qui n'est jamais parti.
+        (
+            Reason::AckOfUnsentPacket,
+            Some(TransportError::ProtocolViolation),
+            "jamais émis",
+        ),
     ];
     for (raison, code, morceau) in cas {
         let faute = Error::new(raison);
