@@ -629,3 +629,90 @@ async fn un_avis_de_retard_perdu_se_compte() {
     // Le message, lui, attend toujours : la perte porte sur l'AVIS.
     assert_eq!(compte.deferred, 1, "{compte:?}");
 }
+
+// ── LA LIGNE DE JOURNAL DE LA REMISE (0.2.77) ───────────────────────────────
+
+/// Un journal de remise qui RETIENT ses lignes, pour qu'un essai les lise.
+fn recueil() -> (ams_loop_tokio::JournalDeRemise, Arc<Mutex<Vec<String>>>) {
+    let lignes: Arc<Mutex<Vec<String>>> = Arc::default();
+    let siennes = Arc::clone(&lignes);
+    let journal = ams_loop_tokio::JournalDeRemise::new(move |ligne| {
+        siennes.lock().expect("verrou").push(String::from(ligne));
+    });
+    (journal, lignes)
+}
+
+/// **UNE REMISE QUI ÉCHOUE LAISSE SA LIGNE, ET SON RÉESSAI AUSSI.**
+///
+/// C'est la contre-épreuve de la décision du 2026-12-17 : sans l'appel au
+/// journal dans `Spool::remettre_a`, le recueil reste vide et cet essai échoue.
+/// Il a été vu échouer ainsi avant d'être vu passer.
+#[tokio::test(flavor = "multi_thread")]
+async fn chaque_essai_de_remise_laisse_une_ligne_sans_rien_du_message() {
+    let reprise = Backoff {
+        first: Duration::from_secs(100),
+        ceiling: Duration::from_secs(1_000),
+        expiry: Duration::from_secs(100_000),
+        warning: Duration::from_secs(10_000),
+    };
+    let (spool, dossier) = file(reprise);
+    let (journal, lignes) = recueil();
+    let spool = spool.with_journal(journal);
+    spool
+        .deposer(
+            "jean@nous.test",
+            &[
+                String::from("marie@ailleurs.test"),
+                String::from("paul@ailleurs.test"),
+            ],
+            &[],
+            "",
+            MESSAGE,
+            1_000,
+        )
+        .expect("déposé");
+    let identifiant = noms(dossier.chemin())
+        .iter()
+        .find_map(|nom| nom.strip_suffix(".enveloppe").map(String::from))
+        .expect("une enveloppe");
+
+    let cahier = Cahier::default();
+    assert_eq!(
+        spool.parcourir(&remetteur(), &cahier, 1_000).await.deferred,
+        1
+    );
+    // **LE RÉESSAI DEPUIS LA FILE** écrit sa propre ligne, au numéro suivant.
+    assert_eq!(
+        spool.parcourir(&remetteur(), &cahier, 1_100).await.deferred,
+        1
+    );
+
+    let lignes = lignes.lock().expect("verrou").clone();
+    assert_eq!(
+        lignes.len(),
+        4,
+        "deux destinataires, deux essais : {lignes:?}"
+    );
+    for (numero, ligne) in lignes.iter().enumerate() {
+        let essai = numero / 2 + 1;
+        let rang = numero % 2 + 1;
+        let tete =
+            format!("REMISE {identifiant} essai {essai}, destinataire {rang}/2 @ailleurs.test — ");
+        assert!(ligne.starts_with(&tete), "{tete} manque : {ligne}");
+        // Le résolveur ne mène nulle part : aucun `MX`, aucun hôte.
+        assert!(
+            ligne.contains(
+                "MX (aucun hôte retenu), sans connexion, ni DANE ni MTA-STS, sans code, \
+                 injoignable (ajourné), "
+            ),
+            "{ligne}"
+        );
+        assert!(ligne.ends_with(" ms"), "{ligne}");
+        for interdit in ["bonjour", "un corps", "Subject", "jean", "marie", "paul"] {
+            assert!(
+                !ligne.contains(interdit),
+                "`{interdit}` est au journal : {ligne}"
+            );
+        }
+    }
+}

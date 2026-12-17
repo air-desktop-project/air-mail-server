@@ -139,6 +139,49 @@ pub trait Bounced {
     fn deliver(&self, recipient: &str, message: &[u8]) -> bool;
 }
 
+/// Où vont les lignes de remise sortante (0.2.77).
+///
+/// **PAR DÉFAUT, LA SORTIE D'ERREUR**, préfixée comme toutes les lignes du
+/// serveur : c'est elle que `systemd` verse dans `journald`. Un autre écrivain
+/// ne sert qu'aux essais, qui doivent LIRE la ligne pour pouvoir échouer quand
+/// elle manque.
+#[derive(Clone)]
+pub struct JournalDeRemise(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl JournalDeRemise {
+    /// Un journal qui confie chaque ligne à `ecrire`.
+    #[must_use]
+    pub fn new(ecrire: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(ecrire))
+    }
+
+    fn ecrire(&self, ligne: &str) {
+        (self.0)(ligne);
+    }
+}
+
+impl Default for JournalDeRemise {
+    fn default() -> Self {
+        Self::new(|ligne| std::eprintln!("air-mail-server : {ligne}"))
+    }
+}
+
+impl core::fmt::Debug for JournalDeRemise {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("JournalDeRemise")
+    }
+}
+
+/// Où en est une entrée quand on remet à l'un de ses destinataires : de quoi
+/// situer la ligne de journal.
+#[derive(Debug, Clone, Copy)]
+struct Repere<'a> {
+    identifiant: &'a str,
+    essai: u32,
+    rang: usize,
+    total: usize,
+}
+
 /// La file, et ce qu'elle décide de ses entrées.
 #[derive(Debug, Clone)]
 pub struct Spool {
@@ -150,6 +193,8 @@ pub struct Spool {
     postmaster: String,
     /// Ce qui distingue deux dépôts de la même nanoseconde.
     suite: Arc<AtomicU64>,
+    /// Où s'écrit la ligne de chaque remise (0.2.77).
+    journal: JournalDeRemise,
 }
 
 impl Spool {
@@ -162,7 +207,16 @@ impl Spool {
             mta,
             postmaster,
             suite: Arc::new(AtomicU64::new(0)),
+            journal: JournalDeRemise::default(),
         }
+    }
+
+    /// Change l'écrivain des lignes de remise. **Réservé aux essais** : en
+    /// production, c'est la sortie d'erreur.
+    #[must_use]
+    pub fn with_journal(mut self, journal: JournalDeRemise) -> Self {
+        self.journal = journal;
+        self
     }
 
     /// Le dossier de la file.
@@ -330,6 +384,7 @@ impl Spool {
         // pourraient tomber de part et d'autre du seuil, et le même message
         // serait tantôt en retard, tantôt non, pour deux destinataires voisins.
         let en_retard = self.reprise.is_late(depot, now);
+        let total = enveloppe.recipients.len();
         for (rang, adresse) in enveloppe.recipients.iter().enumerate() {
             // **CE QUE CE DESTINATAIRE-LÀ A DEMANDÉ**, et non ce que le premier
             // a demandé pour tout le monde (RFC 3461 §4.1).
@@ -346,6 +401,12 @@ impl Spool {
                     adresse,
                     &message,
                     demande_a_passer(enveloppe.envelope_id, &a_passer),
+                    Repere {
+                        identifiant,
+                        essai: essais.saturating_add(1),
+                        rang: rang.saturating_add(1),
+                        total,
+                    },
                 )
                 .await
             {
@@ -551,6 +612,13 @@ impl Spool {
     /// `dsn` est ce que CE destinataire-là avait demandé (RFC 3461 §4.1) : la
     /// demande est par destinataire, et en passer une seule pour toute la
     /// transaction ferait honorer celle du dernier pour tout le monde.
+    ///
+    /// # ET ELLE LAISSE UNE LIGNE AU JOURNAL, QUOI QU'IL ARRIVE (0.2.77)
+    ///
+    /// Une par destinataire et par essai, réussie ou non : voir
+    /// [`crate::journal::RemiseSortante`]. Jusque-là, une remise ne laissait
+    /// AUCUNE trace — ni succès, ni code — : la session qui avait accepté le
+    /// message disait « 1 message accepté », et c'était tout.
     async fn remettre_a(
         &self,
         relay: &Relay,
@@ -558,8 +626,23 @@ impl Spool {
         adresse: &str,
         message: &[u8],
         dsn: Option<ClientDsn<'_>>,
+        repere: Repere<'_>,
     ) -> Issue {
+        let debut = std::time::Instant::now();
         let Some((_, domaine)) = adresse.rsplit_once('@') else {
+            self.journal.ecrire(
+                &crate::journal::RemiseSortante {
+                    identifiant: repere.identifiant,
+                    essai: repere.essai,
+                    rang: repere.rang,
+                    total: repere.total,
+                    domaine: "",
+                    tentative: &crate::journal::Tentative::default(),
+                    issue: None,
+                    duree: debut.elapsed(),
+                }
+                .to_string(),
+            );
             // Une adresse sans domaine n'a pas de serveur : rien ne l'arrangera.
             return Issue::Definitif(
                 String::from("5.1.3"),
@@ -569,8 +652,8 @@ impl Spool {
             );
         };
         let destinataires = std::vec![String::from(adresse)];
-        let issue = relay
-            .send(
+        let (issue, tentative) = relay
+            .send_rapporte(
                 domaine,
                 &Outgoing {
                     sender: retour,
@@ -580,6 +663,21 @@ impl Spool {
                 },
             )
             .await;
+        // **LA LIGNE PART QUAND L'ISSUE EST SUE**, avant tout classement : ce
+        // qui suit décide de la reprise, et ne change rien à ce qui s'est passé.
+        self.journal.ecrire(
+            &crate::journal::RemiseSortante {
+                identifiant: repere.identifiant,
+                essai: repere.essai,
+                rang: repere.rang,
+                total: repere.total,
+                domaine,
+                tentative: &tentative,
+                issue: Some(&issue),
+                duree: debut.elapsed(),
+            }
+            .to_string(),
+        );
         match issue {
             // `refused` ne peut valoir que zéro : il n'y avait qu'un destinataire,
             // et un refus l'aurait rendu par `Rejected`.

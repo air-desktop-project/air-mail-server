@@ -144,7 +144,7 @@ pub use privileges::{is_root, masque_trop_large, refuse_root, restreindre_le_mas
 pub(crate) static SOCKETS_EXCLUSIFS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub use push::{PushFault, PushResponse, PushTransport, RESPONSE_BODY_MAX, is_public};
-pub use queue::{Bounced, QueueTally, Spool};
+pub use queue::{Bounced, JournalDeRemise, QueueTally, Spool};
 pub use quic::{Application, QuicStats, SansApplication, serve_quic};
 pub use relay::{Outgoing, Relay, RelayOutcome, Relayhost, SMTP_PORT};
 pub use reports::{

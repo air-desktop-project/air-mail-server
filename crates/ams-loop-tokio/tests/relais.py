@@ -1,5 +1,8 @@
 """Un faux relais de sortie : TLS implicite, AUTH PLAIN exigé.
 
+Les modes `refuse-rcpt` et `ajourne` refusent le destinataire, en `550` et en
+`451`.
+
 Le mode `xabout` annonce en plus XABOUT (0.2.45), se présente comme un
 air-mail-server, et imprime ce que le client lui a dit."""
 import base64, socket, ssl, sys, threading
@@ -31,7 +34,12 @@ def servir(flux):
         elif haut.startswith("MAIL FROM"):
             dire("250 2.1.0 Ok" if authentifie else "530 5.7.0 Authentication required")
         elif haut.startswith("RCPT TO"):
-            dire("250 2.1.5 Ok" if authentifie else "530 5.7.0 Authentication required")
+            # `refuse-rcpt` et `ajourne` CITENT L'ADRESSE, comme les vrais
+            # relais : le journal de la remise ne doit pas la recopier.
+            if not authentifie: dire("530 5.7.0 Authentication required")
+            elif mode == "refuse-rcpt": dire("550 5.1.1 " + cmd[8:].strip() + ": Recipient address rejected")
+            elif mode == "ajourne": dire("451 4.3.0 " + cmd[8:].strip() + ": try again later")
+            else: dire("250 2.1.5 Ok")
         elif haut.startswith("DATA"):
             dire("354 End data with <CR><LF>.<CR><LF>")
             corps = b""

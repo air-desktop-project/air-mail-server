@@ -591,7 +591,7 @@ async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
                 Subject: essai MTA-STS\r\n\r\nBonjour.\r\n",
         dsn: None,
     };
-    let issue = remetteur.send("eux.test", &message).await;
+    let (issue, tentative) = remetteur.send_rapporte("eux.test", &message).await;
 
     assert!(
         matches!(
@@ -605,6 +605,32 @@ async fn enforce_un_mx_au_certificat_refuse_cede_au_suivant() {
     );
     assert!(recu1.vide(), "`mx1` a reçu malgré un certificat refusé");
     assert!(!recu2.vide(), "`mx2` n'a rien reçu");
+
+    // **ET LA LIGNE DE JOURNAL (0.2.77) NOMME L'HÔTE QUI A REÇU**, sous
+    // MTA-STS validé, après deux candidats — sans l'objet ni le corps.
+    let ligne = ams_loop_tokio::journal::RemiseSortante {
+        identifiant: "sts",
+        essai: 1,
+        rang: 1,
+        total: 1,
+        domaine: "eux.test",
+        tentative: &tentative,
+        issue: Some(&issue),
+        duree: Duration::from_millis(9),
+    }
+    .to_string();
+    let attendu = std::format!("— MX mx2.eux.test [127.0.0.1:{port}] (2 candidats), TLS1.3 (");
+    assert!(ligne.contains(&attendu), "{ligne}");
+    assert!(
+        ligne.ends_with("), MTA-STS valide, code 250, remis, 9 ms"),
+        "{ligne}"
+    );
+    for interdit in ["essai MTA-STS", "Bonjour", "Subject", "marie", "nous@"] {
+        assert!(
+            !ligne.contains(interdit),
+            "`{interdit}` est au journal : {ligne}"
+        );
+    }
 }
 
 /// **CINQ SERVEURS ÉCARTÉS SANS ESSAI ÉPUISENT LA BORNE** : le sixième, sain,

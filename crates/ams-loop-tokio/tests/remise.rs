@@ -1003,3 +1003,55 @@ async fn un_pair_qui_ignore_le_dsn_le_dit() {
         }
     );
 }
+
+// ── LA LIGNE DE JOURNAL DE LA REMISE (0.2.77) ───────────────────────────────
+
+/// **UN REFUS DU MX SE DIT PAR SON CODE**, et le texte du pair — qui cite
+/// souvent l'adresse — reste hors du journal.
+#[tokio::test]
+async fn un_refus_du_mx_laisse_son_code_au_journal() {
+    const TABLE: &[(&str, Enregistrement)] = &[
+        ("eux.test", Enregistrement::Mx(10, "mx.eux.test")),
+        ("mx.eux.test", Enregistrement::A([127, 0, 0, 1])),
+    ];
+    let dns = resolveur_courrier(TABLE).await;
+    let (adresse, _) = serveur(None).await;
+    // `NotreDomaine` n'accepte que `example.com` : celui-ci est refusé.
+    let destinataires = std::vec![std::string::String::from("jean@ailleurs.test")];
+    let (issue, tentative) = remetteur_resolvant(dns, adresse.port())
+        .send_rapporte("eux.test", &message(&destinataires))
+        .await;
+    assert!(matches!(issue, RelayOutcome::Rejected(_)), "{issue:?}");
+    let ligne = ams_loop_tokio::journal::RemiseSortante {
+        identifiant: "mx",
+        essai: 3,
+        rang: 1,
+        total: 1,
+        domaine: "ailleurs.test",
+        tentative: &tentative,
+        issue: Some(&issue),
+        duree: Duration::from_millis(5),
+    }
+    .to_string();
+    assert_eq!(
+        ligne,
+        std::format!(
+            "REMISE mx essai 3, destinataire 1/1 @ailleurs.test — MX mx.eux.test \
+             [127.0.0.1:{}], EN CLAIR, ni DANE ni MTA-STS, code 550 5.7.1, \
+             refusé (définitif), 5 ms",
+            adresse.port()
+        )
+    );
+    for interdit in [
+        "Relay access denied",
+        "jean",
+        "Subject",
+        "essai\r",
+        "Bonjour",
+    ] {
+        assert!(
+            !ligne.contains(interdit),
+            "`{interdit}` est au journal : {ligne}"
+        );
+    }
+}

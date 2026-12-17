@@ -3396,6 +3396,41 @@ Les trois étages y sont, comme partout (C1). L'étage 1 lit les réponses
 lire une réponse n'est pas en écrire une, et les faire dériver d'un même code
 ferait qu'un jour, en corrigeant l'un, on casserait l'autre.
 
+> **0.2.77 (2026-12-17) — chaque remise sortante laisse une ligne au journal.**
+> Décision du BDFL du 2026-12-17, après une remise de production par le relais
+> `smtp.resend.com:465` qui n'avait laissé que la ligne de session « 1 message
+> accepté ». `Spool::remettre_a` écrit désormais, pour chaque destinataire et
+> chaque essai, réussi ou non, une ligne `REMISE` : identifiant de file, essai,
+> rang et domaine du destinataire, hôte joint (relais ou `MX`) et son adresse,
+> version TLS, résultat DANE ou MTA-STS, code SMTP, issue, durée. Le format et
+> ce qu'il tait sont dans `docs/installation.md` (« Le journal : une ligne par
+> remise sortante »). `Relay::send_rapporte` rend l'issue et ce qu'on a appris
+> de l'hôte retenu (`journal::Tentative`) ; `Relay::send` en est la première
+> moitié, inchangée.
+>
+> **Aucune adresse d'enveloppe** : la règle du journal (`journal.rs`,
+> `docs/installation.md`) s'applique aussi ici, et la ligne porte le DOMAINE du
+> destinataire, pas son adresse. **Ni objet, ni corps, ni texte du pair.** Le
+> commentaire de `dire_la_presentation` (`relay.rs`) disait depuis 0.2.45 que
+> « la remise se dit déjà ailleurs » ; ce n'était pas vrai jusqu'à cette
+> version.
+>
+> Défendu par les essais unitaires de `journal.rs` (format, assainissement,
+> chaque issue), et de bout en bout par `relayhost.rs` (remise, `550`, `451`,
+> `535`, relais injoignable, et la file jusqu'au relais), `dane.rs` (DANE
+> valide, en échec, en panne), `mtasts.rs` (MTA-STS valide, deux candidats),
+> `remise.rs` (`550` d'un `MX`) et `file.rs` (deux destinataires, deux essais).
+> Chacun vérifie que ni l'objet ni le corps ni les adresses n'apparaissent.
+> **Contre-épreuve** : l'appel au journal retiré de `remettre_a`,
+> `chaque_essai_de_remise_laisse_une_ligne_sans_rien_du_message` et
+> `la_file_ecrit_une_ligne_par_remise_au_relais` échouent.
+>
+> **Ce qui n'est pas couvert** : la ligne n'est pas reliée à la ligne de la
+> session qui a accepté le message (pas d'identifiant commun) ; le mode
+> MTA-STS `testing` n'y figure pas (il est déjà dit par sa propre ligne) ; et
+> les lignes « RAPPORT … PERDU » de la file écrivent toujours le chemin de
+> retour en clair, contrairement à la règle du journal.
+
 ### TROIS REFUS QUI SE RESSEMBLENT ET QUI NE SONT PAS LE MÊME
 
 `4yz` : réessayer plus tard a un sens, et jeter ici perd du courrier qui serait
