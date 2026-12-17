@@ -51,7 +51,34 @@ pub fn decoded_max(octets: usize) -> usize {
 /// # Errors
 ///
 /// [`Error::BufferTooSmall`] si `out` ne suffit pas — voir [`decoded_max`].
+///
+/// # LE COÛT EST LINÉAIRE, ET C'EST ÉPROUVÉ (0.2.78)
+///
+/// Jusqu'à 0.2.77, chaque `=?` relançait la recherche de `?=` jusqu'au bout de
+/// la valeur : `=?a?B?x` répété sur les 256 Kio d'un champ coûtait près de trois
+/// secondes de calcul par lecture (revue de sécurité du 2026-12-17, défaut M6),
+/// et le `SEARCH` d'IMAP, le nom d'affichage et les paramètres passent tous ici.
+/// Le texte d'un mot encodé s'arrête désormais au PREMIER `?` ou au premier
+/// blanc — §2 de RFC 2047 n'en admet aucun dedans. Une tentative ne lit donc
+/// que jusqu'au troisième `?` qui suit son `=?`, et chaque `=?` en porte un :
+/// un octet n'est lu que par un petit nombre borné de tentatives.
 pub fn decode_encoded_words(valeur: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let mut examines = 0_usize;
+    decoder_les_mots(valeur, out, &mut examines)
+}
+
+/// [`decode_encoded_words`], qui compte en plus dans `examines` les octets que
+/// la recherche des mots encodés a lus — la boucle principale, elle, avance
+/// d'un octet au moins par tour, et ne se compte pas.
+///
+/// **LE COMPTE SERT À ÉPROUVER LA LINÉARITÉ SANS CHRONOMÈTRE** : un essai double
+/// la taille d'une entrée hostile et vérifie que le compte ne fait que doubler.
+/// Un chronomètre, lui, dirait la charge de la machine de CI.
+pub(crate) fn decoder_les_mots(
+    valeur: &[u8],
+    out: &mut [u8],
+    examines: &mut usize,
+) -> Result<usize, Error> {
     let mut plume = Sortie::neuve(out);
     let mut i = 0_usize;
     // Le blanc qu'on a mis de côté, en attendant de savoir ce qui le suit.
@@ -67,7 +94,7 @@ pub fn decode_encoded_words(valeur: &[u8], out: &mut [u8]) -> Result<usize, Erro
             i = i.saturating_add(1);
             continue;
         }
-        let mot = mot_encode(valeur, i);
+        let mot = mot_encode(valeur, i, examines);
         // Le blanc se rend, SAUF entre deux mots encodés.
         if blanc.0 != blanc.1 && !(precedent_encode && mot.is_some()) {
             plume.pousser(valeur.get(blanc.0..blanc.1).unwrap_or_default())?;
@@ -94,16 +121,24 @@ pub fn decode_encoded_words(valeur: &[u8], out: &mut [u8]) -> Result<usize, Erro
 
 /// Un mot encodé commençant en `debut` : sa fin, son jeu, son encodage, son
 /// texte.
-fn mot_encode(valeur: &[u8], debut: usize) -> Option<(usize, &[u8], u8, &[u8])> {
-    // QUATRE REFUS, ET QUATRE SEULEMENT : pas d'ouverture, pas de fin de jeu,
-    // pas d'encodage, pas de fermeture. Tout le reste se découpe à des rangs que
-    // la recherche vient de rendre — un `?` de plus y serait une garde
-    // qu'aucune valeur ne pourrait faire céder.
+///
+/// `examines` reçoit ce que les deux recherches ont lu (voir
+/// [`decoder_les_mots`]).
+fn mot_encode<'v>(
+    valeur: &'v [u8],
+    debut: usize,
+    examines: &mut usize,
+) -> Option<(usize, &'v [u8], u8, &'v [u8])> {
+    // CINQ REFUS, ET CINQ SEULEMENT : pas d'ouverture, pas de fin de jeu, pas
+    // d'encodage, pas de fin de texte, une fin de texte qui n'est pas `?=`.
+    // Tout le reste se découpe à des rangs que la recherche vient de rendre —
+    // un `?` de plus y serait une garde qu'aucune valeur ne pourrait faire
+    // céder.
     let apres = valeur
         .get(debut..)
         .unwrap_or_default()
         .strip_prefix(b"=?")?;
-    let fin_jeu = apres.iter().position(|octet| *octet == b'?')?;
+    let fin_jeu = chercher(apres, examines, |octet| octet == b'?')?;
     let charset = apres.get(..fin_jeu).unwrap_or_default();
     // `*langue` est admis après le jeu (RFC 2231 §5) : il ne change pas le
     // décodage, et l'ignorer vaut mieux que de refuser le mot entier.
@@ -117,16 +152,27 @@ fn mot_encode(valeur: &[u8], debut: usize) -> Option<(usize, &[u8], u8, &[u8])> 
         return None;
     }
     let corps = reste.get(2..).unwrap_or_default();
-    let fin_texte = corps.windows(2).position(|fenetre| fenetre == b"?=")?;
-    let texte = corps.get(..fin_texte).unwrap_or_default();
-    // UN MOT ENCODÉ NE PORTE NI BLANC NI FIN DE LIGNE (§2) : ce qui en porte
-    // n'en est pas un, et se recopie comme du texte ordinaire.
-    if texte
-        .iter()
-        .any(|octet| matches!(*octet, b' ' | b'\t' | b'\r' | b'\n'))
+    // LE TEXTE S'ARRÊTE AU PREMIER `?` OU AU PREMIER BLANC (§2 : `encoded-text`
+    // n'admet ni l'un ni l'autre). Un `?` qui n'ouvre pas `?=`, ou un blanc,
+    // font du mot du texte ordinaire.
+    //
+    // **C'EST CE QUI REND LE COÛT LINÉAIRE.** Chercher `?=` plus loin —
+    // jusqu'au bout de la valeur, à chaque `=?` — était quadratique (M6). Sur
+    // une entrée valide, rien ne change : le premier `?` de son texte est
+    // celui de `?=`. Sur une entrée invalide, un seul cas change : un texte qui
+    // porte un `?` nu, comme `=?utf-8?Q?a?b?=`, n'est plus décodé — §6.3 veut
+    // alors qu'on le rende tel quel.
+    let fin_texte = chercher(corps, examines, |octet| {
+        matches!(octet, b'?' | b' ' | b'\t' | b'\r' | b'\n')
+    })?;
+    if !corps
+        .get(fin_texte..)
+        .unwrap_or_default()
+        .starts_with(b"?=")
     {
         return None;
     }
+    let texte = corps.get(..fin_texte).unwrap_or_default();
     // `=?` + jeu + `?` + encodage + `?` + texte + `?=`
     let longueur = 2_usize
         .saturating_add(fin_jeu)
@@ -134,6 +180,15 @@ fn mot_encode(valeur: &[u8], debut: usize) -> Option<(usize, &[u8], u8, &[u8])> 
         .saturating_add(fin_texte)
         .saturating_add(2);
     Some((debut.saturating_add(longueur), charset, encodage, texte))
+}
+
+/// Le rang du premier octet que `cible` retient, en comptant dans `examines`
+/// ce que la recherche a lu.
+fn chercher(tranche: &[u8], examines: &mut usize, cible: impl Fn(u8) -> bool) -> Option<usize> {
+    let rang = tranche.iter().position(|octet| cible(*octet));
+    let lus = rang.map_or(tranche.len(), |rang| rang.saturating_add(1));
+    *examines = examines.saturating_add(lus);
+    rang
 }
 
 /// Écrit le texte d'un mot encodé, converti en UTF-8 quand on sait le faire.
@@ -522,3 +577,7 @@ impl<'a> Sortie<'a> {
 #[cfg(test)]
 #[path = "decode/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "decode/tests_lineaire.rs"]
+mod tests_lineaire;

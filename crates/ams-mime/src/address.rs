@@ -22,6 +22,23 @@
 //! saute — parenthèses imbriquées comprises — mais s'il COUPE le domaine, on
 //! refuse : recoller les morceaux demanderait un tampon, et cette crate n'alloue
 //! pas.
+//!
+//! # UNE SEULE FONCTION DÉLIMITE L'ADRESSE, POUR TOUS SES LECTEURS (0.2.78)
+//!
+//! [`author_domain`] (DMARC), [`named_addresses`] (le JSON des clients HTTP) et
+//! l'`ENVELOPE` d'IMAP lisaient l'adresse d'un élément chacun à sa façon :
+//! `sole_address` prenait le PREMIER `<` et le DERNIER `>`, les deux autres
+//! s'arrêtaient au PREMIER `>`. Sur `From: <victime@banque.test>pirate@attaquant.test>`,
+//! DMARC évaluait `attaquant.test` pendant que le client affichait
+//! `victime@banque.test` — revue de sécurité du 2026-12-17, défaut M1.
+//!
+//! Les trois passent désormais par `delimiter_adresse`, qui REFUSE ce qu'il ne
+//! sait pas délimiter sans ambiguïté : un chevron jamais fermé, un `<` dans
+//! l'adresse, un `>` ou une `)` égarés, autre chose que du blanc ou un
+//! commentaire après le `>`, deux arobases hors chaîne et hors commentaire, une
+//! chaîne ou un commentaire jamais fermés. DMARC tient ce refus pour un `From:`
+//! inutilisable ; l'affichage, lui, rend l'élément ENTIER comme adresse, sans
+//! nom — il ne montre donc jamais, nette, une adresse que DMARC n'a pas jugée.
 
 use crate::Error;
 use crate::decode::decode_encoded_words;
@@ -104,63 +121,146 @@ fn sans_commentaires_est_vide(morceau: &[u8]) -> bool {
 /// choisi par celui qui écrit et ne prouve rien ; l'adresse est la seule partie
 /// qu'un lecteur peut recouper avec ce qu'il connaît.
 ///
+/// # LA MÊME ADRESSE QUE CELLE QU'ON AFFICHE, OU RIEN
+///
+/// La délimitation est celle de [`named_addresses`] et de l'`ENVELOPE` : une
+/// seule fonction pour les trois. Ce qu'elle ne sait pas délimiter sans
+/// ambiguïté — `<victime@banque.test>pirate@attaquant.test>` en est le modèle —
+/// est REFUSÉ ici, au lieu d'en tirer une adresse que l'affichage ne montrerait
+/// pas.
+///
 /// # Errors
 ///
-/// [`Error::NoAddress`] s'il n'y a pas d'adresse lisible,
+/// [`Error::NoAddress`] s'il n'y a pas d'adresse lisible — ou si elle est
+/// ambiguë, ou si la valeur est un groupe (§3.6.2 : un `From:` est une liste de
+/// boîtes, pas de groupes) ;
 /// [`Error::MultipleAddresses`] s'il y en a plusieurs — §3.6.2 de RFC 5322
 /// l'admet pour un `From:`, et en choisir une désignerait alors un auteur que le
 /// message ne désigne pas.
 pub fn sole_address(value: &[u8]) -> Result<&[u8], Error> {
-    let mut profondeur = 0_u32;
-    let mut entre_guillemets = false;
-    let mut echappe = false;
-    let mut debut_chevron: Option<usize> = None;
-    let mut fin_chevron: Option<usize> = None;
-    let mut virgules = 0_u32;
-    let mut chevrons = 0_u32;
+    // LE MÊME DÉCOUPAGE QUE LES LISTES : une virgule, un `:` ou un `;` entre
+    // guillemets, dans un commentaire ou entre chevrons n'en est pas un.
+    let (element, separateur, _) = decouper(value);
+    match separateur {
+        // UNE VIRGULE HORS GUILLEMETS ET HORS COMMENTAIRE SÉPARE DEUX
+        // ADRESSES. Avec deux auteurs, il y a deux domaines, deux politiques,
+        // et rien pour dire laquelle s'applique.
+        Some(b',') => Err(Error::MultipleAddresses),
+        // UN GROUPE N'EST L'AUTEUR DE RIEN : son nom n'est pas une adresse, et
+        // ses membres en seraient plusieurs — ou aucun.
+        Some(_) => Err(Error::NoAddress),
+        None => delimiter_adresse(element).map(|une| une.address),
+    }
+}
 
-    for (rang, octet) in value.iter().enumerate() {
-        if echappe {
-            echappe = false;
-            continue;
-        }
-        match octet {
-            b'\\' if entre_guillemets || profondeur > 0 => echappe = true,
-            b'"' if profondeur == 0 => entre_guillemets = !entre_guillemets,
-            _ if entre_guillemets => {}
-            b'(' => profondeur = profondeur.saturating_add(1),
-            b')' => profondeur = profondeur.saturating_sub(1),
-            _ if profondeur > 0 => {}
-            b'<' => {
-                chevrons = chevrons.saturating_add(1);
-                debut_chevron.get_or_insert(rang);
+/// Le nom et l'adresse d'UN élément, ou le refus s'ils ne se délimitent pas
+/// sans ambiguïté.
+///
+/// **C'EST LA SEULE FONCTION QUI DIT OÙ EST L'ADRESSE.** [`sole_address`] (donc
+/// [`author_domain`] et [`bare_address`]), [`named_addresses`] et l'`ENVELOPE`
+/// d'IMAP la consultent toutes ; deux règles finiraient par désigner deux
+/// adresses, et c'est ce qui s'est produit (défaut M1, 2026-12-17).
+///
+/// Un élément sans chevron est son adresse tout entier. Avec un chevron, ce qui
+/// le précède est le nom, ce qu'il enferme l'adresse, et ce qui suit le `>` ne
+/// peut être que du blanc et des commentaires.
+///
+/// # Errors
+///
+/// [`Error::MultipleAddresses`] si un second `<` suit l'adresse fermée ;
+/// [`Error::NoAddress`] pour tout le reste de ce qui est ambigu : chaîne ou
+/// commentaire jamais fermés, `>` ou `)` égarés, chevron jamais fermé, `<` dans
+/// l'adresse, texte après le `>`, plus d'une arobase hors chaîne et hors
+/// commentaire.
+pub(crate) fn delimiter_adresse(element: &[u8]) -> Result<NamedAddress<'_>, Error> {
+    // ── AVANT LE CHEVRON : le nom, ou l'adresse entière s'il n'y en a pas ───
+    let mut arobases = 0_usize;
+    let mut i = 0_usize;
+    let ouvrant = loop {
+        match prochain_nu(element, i)? {
+            None => {
+                return une_arobase_au_plus(arobases).map(|()| NamedAddress {
+                    name: &[],
+                    address: element,
+                });
             }
-            b'>' => fin_chevron = Some(rang),
-            // UNE VIRGULE HORS GUILLEMETS ET HORS COMMENTAIRE SÉPARE DEUX
-            // ADRESSES. Avec deux auteurs, il y a deux domaines, deux
-            // politiques, et rien pour dire laquelle s'applique.
-            b',' => virgules = virgules.saturating_add(1),
-            _ => {}
+            Some((rang, b'<')) => break rang,
+            Some((_, b'>' | b')')) => return Err(Error::NoAddress),
+            Some((rang, octet)) => {
+                arobases = arobases.saturating_add(usize::from(octet == b'@'));
+                i = rang.saturating_add(1);
+            }
+        }
+    };
+    // ── ENTRE LES CHEVRONS : l'adresse, jusqu'au PREMIER `>` nu ─────────────
+    //
+    // Un `>` entre guillemets ou dans un commentaire n'en est pas un — c'est
+    // aussi la règle de `fin_d_angle`, qui découpe les listes.
+    let mut arobases = 0_usize;
+    let mut i = ouvrant.saturating_add(1);
+    let fermant = loop {
+        match prochain_nu(element, i)? {
+            Some((rang, b'>')) => break rang,
+            // Un chevron jamais fermé, ou un chevron DANS l'adresse : il n'y a
+            // plus une seule lecture possible.
+            None | Some((_, b'<' | b')')) => return Err(Error::NoAddress),
+            Some((rang, octet)) => {
+                arobases = arobases.saturating_add(usize::from(octet == b'@'));
+                i = rang.saturating_add(1);
+            }
+        }
+    };
+    une_arobase_au_plus(arobases)?;
+    // ── APRÈS LE `>` : du blanc et des commentaires, RIEN D'AUTRE ───────────
+    //
+    // `<victime@banque.test>pirate@attaquant.test>` : un lecteur s'arrête au
+    // premier `>`, un autre au dernier. Refuser est la seule lecture que
+    // personne ne peut retourner.
+    let mut i = fermant.saturating_add(1);
+    while let Some((rang, octet)) = prochain_nu(element, i)? {
+        match octet {
+            b' ' | b'\t' | b'\r' | b'\n' => i = rang.saturating_add(1),
+            b'<' => return Err(Error::MultipleAddresses),
+            _ => return Err(Error::NoAddress),
         }
     }
+    Ok(NamedAddress {
+        name: element.get(..ouvrant).unwrap_or_default(),
+        address: element
+            .get(ouvrant.saturating_add(1)..fermant)
+            .unwrap_or_default(),
+    })
+}
 
-    if entre_guillemets || profondeur > 0 {
+/// Une adresse porte une arobase hors chaîne et hors commentaire — au plus.
+///
+/// `pirate@attaquant.test victime@banque.test` en porte deux : le domaine
+/// serait celui de la DERNIÈRE, et ce qu'un client affiche commencerait par la
+/// première.
+fn une_arobase_au_plus(arobases: usize) -> Result<(), Error> {
+    if arobases > 1 {
         return Err(Error::NoAddress);
     }
-    if virgules > 0 || chevrons > 1 {
-        return Err(Error::MultipleAddresses);
-    }
+    Ok(())
+}
 
-    match (debut_chevron, fin_chevron) {
-        (Some(debut), Some(fin)) if fin > debut => value
-            .get(debut.saturating_add(1)..fin)
-            .ok_or(Error::NoAddress),
-        // Un chevron ouvert et jamais fermé n'est pas une adresse.
-        (Some(_), _) => Err(Error::NoAddress),
-        // Sans chevrons, c'est la valeur entière — commentaires compris, que le
-        // découpage du domaine écartera.
-        (None, _) => Ok(value),
+/// Le prochain octet NU — hors chaîne citée et hors commentaire — à partir de
+/// `depuis`, avec son rang.
+///
+/// # Errors
+///
+/// [`Error::NoAddress`] si une chaîne ou un commentaire s'ouvre et ne se ferme
+/// pas : ce qui suit n'a plus de sens, et mieux vaut le dire que deviner.
+fn prochain_nu(texte: &[u8], depuis: usize) -> Result<Option<(usize, u8)>, Error> {
+    let mut i = depuis;
+    while let Some(octet) = texte.get(i).copied() {
+        i = match octet {
+            b'"' => chaine_fermee(texte, i).ok_or(Error::NoAddress)?,
+            b'(' => commentaire_ferme(texte, i).ok_or(Error::NoAddress)?,
+            _ => return Ok(Some((i, octet))),
+        };
     }
+    Ok(None)
 }
 
 /// Le rang du dernier `@` hors guillemets et hors commentaire.
@@ -194,6 +294,9 @@ fn dernier_arobase(adresse: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_usurpation;
 
 /// L'adresse d'un champ, **nue** — sans le blanc, ni ce qui l'entoure.
 ///
@@ -309,9 +412,11 @@ fn decouper(valeur: &[u8]) -> (&[u8], Option<u8>, &[u8]) {
 /// valent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamedAddress<'a> {
-    /// Ce qui précède le chevron ouvrant ; vide sans chevron.
+    /// Ce qui précède le chevron ouvrant ; vide sans chevron, et vide quand
+    /// l'élément ne se délimite pas sans ambiguïté.
     pub name: &'a [u8],
-    /// Ce qui est entre les chevrons, ou l'élément entier sans eux.
+    /// Ce qui est entre les chevrons ; l'élément entier sans eux, ou quand il
+    /// ne se délimite pas sans ambiguïté (voir [`sole_address`]).
     pub address: &'a [u8],
 }
 
@@ -349,46 +454,25 @@ impl<'a> Iterator for NamedAddresses<'a> {
             if separateur == Some(b':') || nu.is_empty() {
                 continue;
             }
-            return Some(scinder(nu));
+            return Some(lire_element(nu));
         }
     }
 }
 
-/// Sépare le nom de l'adresse.
-fn scinder(element: &[u8]) -> NamedAddress<'_> {
-    let Some(ouvrant) = debut_d_angle(element) else {
-        return NamedAddress {
-            name: &[],
-            address: element,
-        };
-    };
-    let fin = fin_d_angle(element, ouvrant);
-    // UN CHEVRON QUE RIEN NE FERME garde tout ce qui suit : couper le dernier
-    // octet ferait d'une adresse une autre.
-    let fin = match fin.checked_sub(1) {
-        Some(ferme) if element.get(ferme) == Some(&b'>') && ferme > ouvrant => ferme,
-        _ => fin,
-    };
-    NamedAddress {
-        name: element.get(..ouvrant).unwrap_or_default(),
-        address: element
-            .get(ouvrant.saturating_add(1)..fin)
-            .unwrap_or_default(),
-    }
-}
-
-/// Le rang du chevron ouvrant, hors chaîne et hors commentaire.
-pub(crate) fn debut_d_angle(texte: &[u8]) -> Option<usize> {
-    let mut i = 0_usize;
-    while i < texte.len() {
-        match texte.get(i).copied().unwrap_or(0) {
-            b'"' => i = fin_de_chaine(texte, i),
-            b'(' => i = fin_de_commentaire(texte, i),
-            b'<' => return Some(i),
-            _ => i = i.saturating_add(1),
-        }
-    }
-    None
+/// Sépare le nom de l'adresse, pour l'AFFICHER.
+///
+/// # CE QUI NE SE DÉLIMITE PAS SE REND ENTIER, SANS NOM
+///
+/// La délimitation est celle de [`sole_address`], donc de DMARC. Quand elle
+/// refuse, l'élément entier devient l'adresse : un client montre alors
+/// `<victime@banque.test>pirate@attaquant.test>` tel quel, et non
+/// `victime@banque.test` — une adresse nette que DMARC n'aurait pas jugée.
+/// Le jeter serait taire un auteur que le message nomme.
+pub(crate) fn lire_element(element: &[u8]) -> NamedAddress<'_> {
+    delimiter_adresse(element).unwrap_or(NamedAddress {
+        name: &[],
+        address: element,
+    })
 }
 
 /// Écrit ce qu'un nom d'affichage VAUT, et rend ce qu'il occupe.
@@ -522,20 +606,30 @@ pub fn write_addr_spec(address: &[u8], out: &mut [u8]) -> Result<usize, Error> {
 /// qui est délicat, pas la façon de le parcourir.
 /// Le rang qui suit la chaîne citée commençant en `debut`.
 pub(crate) fn fin_de_chaine(texte: &[u8], debut: usize) -> usize {
+    chaine_fermee(texte, debut).unwrap_or(texte.len())
+}
+
+/// Le rang qui suit la chaîne citée commençant en `debut`, si elle se ferme.
+fn chaine_fermee(texte: &[u8], debut: usize) -> Option<usize> {
     let mut i = debut.saturating_add(1);
     while i < texte.len() {
         match texte.get(i).copied().unwrap_or(0) {
             b'\\' => i = i.saturating_add(2),
-            b'"' => return i.saturating_add(1),
+            b'"' => return Some(i.saturating_add(1)),
             _ => i = i.saturating_add(1),
         }
     }
-    texte.len()
+    None
 }
 
 /// Le rang qui suit le commentaire commençant en `debut`, imbrications
 /// comprises.
 pub(crate) fn fin_de_commentaire(texte: &[u8], debut: usize) -> usize {
+    commentaire_ferme(texte, debut).unwrap_or(texte.len())
+}
+
+/// Le rang qui suit le commentaire commençant en `debut`, s'il se ferme.
+fn commentaire_ferme(texte: &[u8], debut: usize) -> Option<usize> {
     let mut profondeur = 0_usize;
     let mut i = debut;
     while i < texte.len() {
@@ -549,21 +643,27 @@ pub(crate) fn fin_de_commentaire(texte: &[u8], debut: usize) -> usize {
                 profondeur = profondeur.saturating_sub(1);
                 i = i.saturating_add(1);
                 if profondeur == 0 {
-                    return i;
+                    return Some(i);
                 }
             }
             _ => i = i.saturating_add(1),
         }
     }
-    texte.len()
+    None
 }
 
 /// Le rang qui suit l'adresse entre chevrons commençant en `debut`.
+///
+/// **Le PREMIER `>` hors chaîne ET HORS COMMENTAIRE** : c'est la règle de
+/// `delimiter_adresse`, et deux règles feraient lire deux adresses. Jusqu'à
+/// 0.2.77, un `>` dans un commentaire fermait ici l'adresse, et pas dans
+/// `sole_address`.
 pub(crate) fn fin_d_angle(texte: &[u8], debut: usize) -> usize {
     let mut i = debut.saturating_add(1);
     while i < texte.len() {
         match texte.get(i).copied().unwrap_or(0) {
             b'"' => i = fin_de_chaine(texte, i),
+            b'(' => i = fin_de_commentaire(texte, i),
             b'>' => return i.saturating_add(1),
             _ => i = i.saturating_add(1),
         }

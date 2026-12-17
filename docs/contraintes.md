@@ -1978,6 +1978,36 @@ endroit ne sert personne. Éprouvé jusqu'au binaire : un message dont le `From:
 dit `banque.test` et dont rien ne s'aligne reçoit son 550 et n'est pas remis ;
 le message aligné qui suit passe.
 
+> **0.2.78 (2026-12-17) — un `From:` ambigu n'est plus jugé sur un autre domaine
+> que celui affiché (revue de sécurité, défaut M1).** Sur
+> `From: <victime@banque.test>pirate@attaquant.test>`, `sole_address` prenait le
+> premier `<` et le dernier `>` : DMARC évaluait `attaquant.test` — qu'un
+> attaquant peut signer et aligner —, pendant que l'`ENVELOPE` d'IMAP et le JSON
+> des clients, qui s'arrêtaient au premier `>`, montraient `victime@banque.test`.
+> Une seule fonction délimite désormais l'adresse pour les trois lecteurs
+> (`address::delimiter_adresse`) ; elle REFUSE ce qu'elle ne sait pas délimiter
+> sans ambiguïté — texte après le `>`, second chevron, `<` dans l'adresse, `>` ou
+> `)` égarés, chevron, chaîne ou commentaire jamais fermés, deux arobases hors
+> chaîne, groupe. DMARC tient ce refus pour un `From:` inutilisable : jamais
+> `pass`, aucune politique appliquée, et — c'est nouveau — l'en-tête
+> `Authentication-Results` écrit `dmarc=permerror` sans `header.from`, au lieu de
+> se taire. L'affichage rend alors l'élément ENTIER comme adresse, sans nom.
+> **Ce qui ne change pas, et reste une décision à prendre** : un `From:`
+> inutilisable est REMIS, comme l'était déjà un `From:` à plusieurs auteurs ; la
+> politique du domaine affiché (`p=reject` de la banque) ne s'y applique pas.
+> §6.6.1 de RFC 7489 permettrait de le refuser.
+>
+> **Même version, défaut M6** : `decode_encoded_words` relançait à chaque `=?` la
+> recherche de `?=` jusqu'au bout de la valeur — `=?a?B?x` répété sur les 256 Kio
+> d'un champ coûtait 2,8 s par lecture (mesuré en `release` sur carbon, machine
+> au repos), au `SEARCH` d'IMAP comme à l'affichage d'un nom. Le texte d'un mot
+> encodé s'arrête maintenant au premier `?` ou au premier blanc (§2 de RFC 2047
+> n'en admet aucun) : le coût est linéaire — de 1,6 à 2,3 ms sur la même entrée,
+> sous une charge de 3 —, et un essai le vérifie en comptant les octets lus, non
+> au chronomètre. Le résultat est identique sur toute entrée valide ; seul change
+> un texte qui porte un `?` nu, comme `=?utf-8?Q?a?b?=`, désormais rendu tel quel
+> (§6.3).
+
 ### La quarantaine, depuis le 2026-09-02
 
 `p=quarantine` demande de traiter le message comme suspect. Il a maintenant un

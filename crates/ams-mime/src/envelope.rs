@@ -42,7 +42,7 @@
 //! - **Les commentaires** se traversent et ne se recopient pas : ils ne font
 //!   partie ni du nom ni de l'adresse.
 
-use crate::address::{debut_d_angle, fin_d_angle, fin_de_chaine, fin_de_commentaire};
+use crate::address::{fin_d_angle, fin_de_chaine, fin_de_commentaire, lire_element};
 use crate::error::Error;
 use crate::limits::Limits;
 use crate::message::Message;
@@ -213,16 +213,14 @@ fn ecrire_groupe(plume: &mut Plume<'_>, nom: &[u8]) -> Result<(), Error> {
 }
 
 /// Écrit une structure d'adresse : `(nom adl boîte hôte)`.
+///
+/// **LA DÉLIMITATION EST CELLE DE DMARC** (`address::lire_element`) : un élément
+/// ambigu — `<victime@banque.test>pirate@attaquant.test>` — se rend ENTIER comme
+/// adresse, sans nom, et jamais comme `victime@banque.test`, que DMARC n'a pas
+/// jugée.
 fn ecrire_adresse(plume: &mut Plume<'_>, element: &[u8]) -> Result<(), Error> {
-    let (nom, adresse) = match debut_d_angle(element) {
-        Some(rang) => (
-            element.get(..rang).unwrap_or_default(),
-            element
-                .get(rang.saturating_add(1)..fin_d_angle(element, rang).saturating_sub(1))
-                .unwrap_or_default(),
-        ),
-        None => (&b""[..], element),
-    };
+    let une = lire_element(element);
+    let (nom, adresse) = (une.name, une.address);
     plume.pousser(b"(")?;
     ecrire_texte_cite(plume, nom)?;
     // Les routes source ont disparu de la RFC 5322 : `adl` est toujours `NIL`.

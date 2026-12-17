@@ -297,10 +297,12 @@ fn chaque_adresse_rend_son_nom_et_son_adresse() {
             paire("", "marie@example.test"),
         ]
     );
-    // Un chevron que rien ne ferme garde tout ce qui suit.
+    // UN CHEVRON QUE RIEN NE FERME ne se délimite pas : l'élément se rend
+    // entier, sans nom. Jusqu'à 0.2.77, on rendait `jean@example.test` pendant
+    // que `author_domain` refusait le même champ (M1).
     assert_eq!(
         nommees("Jean <jean@example.test"),
-        [paire("Jean ", "jean@example.test")]
+        [paire("", "Jean <jean@example.test")]
     );
     // Un chevron vide reste vide.
     assert_eq!(nommees("Jean <>"), [paire("Jean ", "")]);
