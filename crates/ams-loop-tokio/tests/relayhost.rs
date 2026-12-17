@@ -24,6 +24,7 @@ use ams_loop_tokio::{Outgoing, Relay, RelayOutcome, Relayhost, Resolver};
 use commun::{Enregistrement, resolveur_courrier_signe};
 use core::time::Duration;
 use std::process::Command;
+use std::string::String;
 use std::sync::Arc;
 
 const CORPS: &[u8] = b"From: jean@nous.test\r\n\
@@ -371,5 +372,247 @@ async fn un_remetteur_se_presente_a_qui_l_annonce() {
         if !presente {
             assert!(!dit.contains("XABOUT"), "{dit}");
         }
+    }
+}
+
+// ── LA LIGNE DE JOURNAL DE LA REMISE (0.2.77) ───────────────────────────────
+//
+// Sur onyx, le 2026-12-17, une remise par `smtp.resend.com:465` n'a laissé que
+// la ligne de session « 1 message accepté » : ni succès, ni code. Ces essais
+// lisent la ligne que la remise laisse désormais, et vérifient qu'elle ne
+// recopie ni l'objet, ni le corps, ni une adresse.
+
+/// La ligne que la file écrirait pour cette remise.
+fn ligne_de(issue: &RelayOutcome, tentative: &ams_loop_tokio::journal::Tentative) -> String {
+    ams_loop_tokio::journal::RemiseSortante {
+        identifiant: "essai",
+        essai: 1,
+        rang: 1,
+        total: 1,
+        domaine: "ailleurs.test",
+        tentative,
+        issue: Some(issue),
+        duree: Duration::from_millis(7),
+    }
+    .to_string()
+}
+
+/// Ni l'objet, ni le corps, ni une adresse d'enveloppe.
+fn rien_du_message(ligne: &str) {
+    // `secret` est le mot de passe au relais, `jean` l'identité du compte.
+    for interdit in [
+        "par le relais",
+        "Bonjour",
+        "Subject",
+        "marie",
+        "jean",
+        "secret",
+    ] {
+        assert!(
+            !ligne.contains(interdit),
+            "`{interdit}` est au journal : {ligne}"
+        );
+    }
+}
+
+/// Monte le relais, et rend ce qu'en dit la remise.
+async fn remettre_par(
+    mode: &str,
+) -> Option<(RelayOutcome, ams_loop_tokio::journal::Tentative, u16)> {
+    // **SOUS LINUX, UN PRÉREQUIS QUI MANQUE FAIT ÉCHOUER** au lieu de sauter
+    // l'essai en silence (`commun::prerequis`).
+    let atelier = commun::prerequis(
+        materiel(&std::format!("ligne-{mode}"), "relais.essai.test"),
+        "`openssl` n'a pas su fabriquer le certificat du relais",
+    )?;
+    let (port, mut enfant) = commun::prerequis(
+        relais(&atelier, mode),
+        "le relais d'épreuve (`python3`) n'a pas démarré",
+    )?;
+    let dns = resolveur_courrier_signe(zone(), false).await;
+    let remetteur = remetteur(dns).with_relayhost(hote(&atelier, port, "secret"));
+    let destinataires = std::vec![std::string::String::from("marie@ailleurs.test")];
+    let (issue, tentative) = remetteur
+        .send_rapporte("ailleurs.test", &message(&destinataires))
+        .await;
+    let _ = enfant.kill();
+    let _ = enfant.wait();
+    Some((issue, tentative, port))
+}
+
+#[tokio::test]
+async fn une_remise_par_le_relais_dit_son_hote_son_tls_et_son_code() {
+    let Some((issue, tentative, port)) = remettre_par("ok").await else {
+        eprintln!("SAUTÉ : le relais d'épreuve n'a pas démarré.");
+        return;
+    };
+    assert!(matches!(issue, RelayOutcome::Delivered { .. }), "{issue:?}");
+    let ligne = ligne_de(&issue, &tentative);
+    let attendu = std::format!(
+        "REMISE essai essai 1, destinataire 1/1 @ailleurs.test — relais relais.essai.test \
+         [127.0.0.1:{port}], TLS1.3 ("
+    );
+    assert!(ligne.starts_with(&attendu), "{ligne}");
+    assert!(
+        ligne.ends_with("DANE et MTA-STS sans objet (relais), code 250, remis, 7 ms"),
+        "{ligne}"
+    );
+    rien_du_message(&ligne);
+}
+
+#[tokio::test]
+async fn un_destinataire_refuse_par_le_relais_dit_son_code_sans_son_adresse() {
+    let Some((issue, tentative, _)) = remettre_par("refuse-rcpt").await else {
+        return;
+    };
+    assert!(matches!(issue, RelayOutcome::Rejected(_)), "{issue:?}");
+    let ligne = ligne_de(&issue, &tentative);
+    assert!(
+        ligne.contains(", code 550 5.1.1, refusé (définitif),"),
+        "{ligne}"
+    );
+    assert!(ligne.contains("TLS1.3"), "{ligne}");
+    // Le relais a écrit `<marie@ailleurs.test>: Recipient address rejected`.
+    assert!(!ligne.contains("Recipient"), "{ligne}");
+    rien_du_message(&ligne);
+}
+
+#[tokio::test]
+async fn un_ajournement_du_relais_dit_son_code() {
+    let Some((issue, tentative, _)) = remettre_par("ajourne").await else {
+        return;
+    };
+    assert!(matches!(issue, RelayOutcome::Deferred(_)), "{issue:?}");
+    let ligne = ligne_de(&issue, &tentative);
+    assert!(
+        ligne.contains(", code 451 4.3.0, refusé temporairement (ajourné),"),
+        "{ligne}"
+    );
+    rien_du_message(&ligne);
+}
+
+#[tokio::test]
+async fn un_mot_de_passe_refuse_laisse_le_code_qui_a_tout_arrete() {
+    let Some((issue, tentative, _)) = remettre_par("refuse").await else {
+        return;
+    };
+    assert_eq!(issue, RelayOutcome::RelayAuth);
+    let ligne = ligne_de(&issue, &tentative);
+    assert!(
+        ligne.contains(", code 535, authentification au relais refusée (ajourné),"),
+        "{ligne}"
+    );
+    rien_du_message(&ligne);
+}
+
+/// **UN RELAIS QUI NE RÉPOND PAS EST NOMMÉ** : c'est lui qu'on cherchait.
+#[tokio::test]
+async fn un_relais_injoignable_laisse_sa_ligne() {
+    let Some(atelier) = commun::prerequis(
+        materiel("ligne-loin", "relais.essai.test"),
+        "`openssl` n'a pas su fabriquer le certificat du relais",
+    ) else {
+        return;
+    };
+    // Un port qu'on vient de libérer : personne n'y écoute.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|ecoute| ecoute.local_addr())
+        .map(|adresse| adresse.port())
+        .expect("port");
+    let dns = resolveur_courrier_signe(zone(), false).await;
+    let remetteur = remetteur(dns).with_relayhost(hote(&atelier, port, "secret"));
+    let destinataires = std::vec![std::string::String::from("marie@ailleurs.test")];
+    let (issue, tentative) = remetteur
+        .send_rapporte("ailleurs.test", &message(&destinataires))
+        .await;
+    assert_eq!(issue, RelayOutcome::Unreachable);
+    let ligne = ligne_de(&issue, &tentative);
+    assert!(
+        ligne.contains(&std::format!(
+            "— relais relais.essai.test [127.0.0.1:{port}], sans connexion,"
+        )),
+        "{ligne}"
+    );
+    assert!(
+        ligne.contains(", sans code, injoignable (ajourné),"),
+        "{ligne}"
+    );
+    rien_du_message(&ligne);
+}
+
+/// **LA RÉÉMISSION ÉCRIT LA LIGNE**, et c'est la contre-épreuve : sans
+/// l'appel au journal dans `Spool::remettre_a`, rien n'est recueilli et cet
+/// essai échoue.
+///
+/// C'est le chemin d'onyx — soumis, déposé en file, remis par le relais — en
+/// entier, de la file au relais.
+#[tokio::test]
+async fn la_file_ecrit_une_ligne_par_remise_au_relais() {
+    let Some(atelier) = commun::prerequis(
+        materiel("ligne-file", "relais.essai.test"),
+        "`openssl` n'a pas su fabriquer le certificat du relais",
+    ) else {
+        return;
+    };
+    let Some((port, mut enfant)) = commun::prerequis(
+        relais(&atelier, "ok"),
+        "le relais d'épreuve (`python3`) n'a pas démarré",
+    ) else {
+        return;
+    };
+    let dns = resolveur_courrier_signe(zone(), false).await;
+    let remetteur = remetteur(dns).with_relayhost(hote(&atelier, port, "secret"));
+
+    let dossier = atelier.repertoire.join("file");
+    std::fs::create_dir_all(&dossier).expect("dossier");
+    let recueil: Arc<std::sync::Mutex<std::vec::Vec<String>>> = Arc::default();
+    let sien = Arc::clone(&recueil);
+    let spool = ams_loop_tokio::Spool::new(
+        dossier.clone(),
+        ams_queue::Backoff::DEFAULT,
+        String::from("mail.nous.test"),
+        String::from("postmaster@mail.nous.test"),
+    )
+    .with_journal(ams_loop_tokio::JournalDeRemise::new(move |ligne| {
+        sien.lock().expect("verrou").push(String::from(ligne));
+    }));
+    let destinataires = std::vec![
+        String::from("marie@ailleurs.test"),
+        String::from("paul@ailleurs.test"),
+    ];
+    spool
+        .deposer("jean@nous.test", &destinataires, &[], "", CORPS, 1_000)
+        .expect("dépôt");
+    let compte = spool.parcourir(&remetteur, &PasDeRapport, 1_000).await;
+    let _ = enfant.kill();
+    let _ = enfant.wait();
+    assert_eq!(compte.sent, 1, "{compte:?}");
+
+    let lignes = recueil.lock().expect("verrou").clone();
+    assert_eq!(lignes.len(), 2, "une ligne par destinataire : {lignes:?}");
+    for (rang, ligne) in lignes.iter().enumerate() {
+        assert!(ligne.starts_with("REMISE "), "{ligne}");
+        assert!(
+            ligne.contains(&std::format!(
+                " essai 1, destinataire {}/2 @ailleurs.test",
+                rang + 1
+            )),
+            "{ligne}"
+        );
+        assert!(ligne.contains("relais relais.essai.test"), "{ligne}");
+        assert!(ligne.contains("TLS1.3"), "{ligne}");
+        assert!(ligne.contains(", code 250, remis, "), "{ligne}");
+        assert!(ligne.ends_with(" ms"), "{ligne}");
+        rien_du_message(ligne);
+        assert!(!ligne.contains("paul"), "{ligne}");
+    }
+}
+
+/// Un rendu d'avis qui n'en attend aucun : rien n'est demandé ici.
+struct PasDeRapport;
+
+impl ams_loop_tokio::Bounced for PasDeRapport {
+    fn deliver(&self, _recipient: &str, _message: &[u8]) -> bool {
+        true
     }
 }

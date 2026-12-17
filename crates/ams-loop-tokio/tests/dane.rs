@@ -37,6 +37,7 @@ use commun::{
 };
 use core::time::Duration;
 use std::process::Command;
+use std::string::String;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -1204,4 +1205,148 @@ async fn un_mx_a_six_adresses_ne_tente_pas_la_sixieme() {
             assert!(rien_recu(&recu), "rang {rang} : sixième adresse tentée");
         }
     }
+}
+
+// ── LA LIGNE DE JOURNAL DE LA REMISE (0.2.77) ───────────────────────────────
+//
+// La remise directe dit ce que DANE a donné : valide, en échec, ou en panne.
+// Ces essais lisent la ligne que la file écrirait, sans l'objet ni le corps.
+
+fn ligne_de(issue: &RelayOutcome, tentative: &ams_loop_tokio::journal::Tentative) -> String {
+    ams_loop_tokio::journal::RemiseSortante {
+        identifiant: "dane",
+        essai: 1,
+        rang: 1,
+        total: 1,
+        domaine: "eux.test",
+        tentative,
+        issue: Some(issue),
+        duree: Duration::from_millis(3),
+    }
+    .to_string()
+}
+
+fn rien_du_message(ligne: &str) {
+    for interdit in ["essai DANE", "Bonjour", "Subject", "marie", "nous@"] {
+        assert!(
+            !ligne.contains(interdit),
+            "`{interdit}` est au journal : {ligne}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn une_remise_sous_dane_se_dit_valide() {
+    let Some(atelier) = materiel("dane-ligne-juste") else {
+        return;
+    };
+    let Some(tlsa) = tlsa_du_certificat(&atelier) else {
+        return;
+    };
+    let (adresse, _) = serveur(Arc::clone(&atelier.tls)).await;
+    let dns = resolveur_courrier_signe(zone(Some(tlsa)), true).await;
+    let destinataires = std::vec![String::from("marie@example.com")];
+    let (issue, tentative) = remetteur(dns, adresse.port())
+        .send_rapporte("eux.test", &message(&destinataires))
+        .await;
+    assert!(
+        matches!(
+            issue,
+            RelayOutcome::Delivered {
+                authenticated: true,
+                ..
+            }
+        ),
+        "{issue:?}"
+    );
+    let ligne = ligne_de(&issue, &tentative);
+    let attendu = std::format!("— MX mx.eux.test [127.0.0.1:{}], TLS1.3 (", adresse.port());
+    assert!(ligne.contains(&attendu), "{ligne}");
+    assert!(
+        ligne.contains("), DANE valide, code 250, remis, 3 ms"),
+        "{ligne}"
+    );
+    rien_du_message(&ligne);
+}
+
+#[tokio::test]
+async fn un_tlsa_qui_ne_correspond_pas_se_dit_en_echec() {
+    let Some(atelier) = materiel("dane-ligne-faux") else {
+        return;
+    };
+    let (adresse, _) = serveur(Arc::clone(&atelier.tls)).await;
+    let dns = resolveur_courrier_signe(zone(Some(tlsa_qui_ne_correspond_a_rien())), true).await;
+    let destinataires = std::vec![String::from("marie@example.com")];
+    let (issue, tentative) = remetteur(dns, adresse.port())
+        .send_rapporte("eux.test", &message(&destinataires))
+        .await;
+    assert_eq!(issue, RelayOutcome::NoEncryption);
+    let ligne = ligne_de(&issue, &tentative);
+    assert!(
+        ligne.ends_with(", DANE en échec, sans code, chiffrement impossible (ajourné), 3 ms"),
+        "{ligne}"
+    );
+    assert!(ligne.contains("— MX mx.eux.test [127.0.0.1:"), "{ligne}");
+    rien_du_message(&ligne);
+}
+
+#[tokio::test]
+async fn une_panne_tlsa_se_dit_par_son_type() {
+    let (adresse, _) = serveur_sans_starttls().await;
+    let dns = resolveur_courrier_signe(zone_avec(Enregistrement::TlsaEnPanne), true).await;
+    let destinataires = std::vec![String::from("marie@example.com")];
+    let (issue, tentative) = remetteur(dns, adresse.port())
+        .send_rapporte("eux.test", &message(&destinataires))
+        .await;
+    assert_eq!(issue, RelayOutcome::Unreachable);
+    let ligne = ligne_de(&issue, &tentative);
+    assert_eq!(
+        ligne,
+        "REMISE dane essai 1, destinataire 1/1 @eux.test — MX mx.eux.test, sans connexion, \
+         DANE en panne (dnssec-invalid), sans code, injoignable (ajourné), 3 ms"
+    );
+}
+
+/// **`(N candidats)` EST LE TOTAL DE LA TOURNÉE, ET NON LE RANG DE L'HÔTE
+/// NOMMÉ.** `mx1` refuse de chiffrer (son `TLSA` ne correspond à rien), puis
+/// `mx2` est en panne `TLSA`. L'issue rendue est celle de `mx1`, la plus
+/// parlante, et la ligne le nomme — mais la tournée a compté deux candidats.
+///
+/// Contre-épreuve : sans le total posé par `send_rapporte`, la tentative de
+/// `mx1` garde son rang, 1, et la ligne ne dit aucun candidat.
+#[tokio::test]
+async fn la_ligne_compte_tous_les_candidats_et_non_le_rang_du_retenu() {
+    let Some(atelier) = materiel("dane-ligne-total") else {
+        return;
+    };
+    let Some((port, _, _)) = deux_serveurs(
+        Some(Arc::clone(&atelier.tls)),
+        Some(Arc::clone(&atelier.tls)),
+    )
+    .await
+    else {
+        return;
+    };
+    let dns = resolveur_courrier_signe(
+        zone_deux_mx(
+            Some(Enregistrement::Tlsa(tlsa_qui_ne_correspond_a_rien())),
+            Some(Enregistrement::TlsaEnPanne),
+        ),
+        true,
+    )
+    .await;
+    let destinataires = std::vec![String::from("marie@example.com")];
+    let (issue, tentative) = remetteur(dns, port)
+        .send_rapporte("eux.test", &message(&destinataires))
+        .await;
+    assert_eq!(issue, RelayOutcome::NoEncryption);
+    let ligne = ligne_de(&issue, &tentative);
+    assert!(
+        ligne.contains(&std::format!(
+            "— MX mx1.eux.test [127.0.0.2:{port}] (2 candidats), "
+        )),
+        "{ligne}"
+    );
+    assert!(ligne.contains(", DANE en échec, "), "{ligne}");
+    rien_du_message(&ligne);
 }

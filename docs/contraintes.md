@@ -3396,6 +3396,74 @@ Les trois étages y sont, comme partout (C1). L'étage 1 lit les réponses
 lire une réponse n'est pas en écrire une, et les faire dériver d'un même code
 ferait qu'un jour, en corrigeant l'un, on casserait l'autre.
 
+> **0.2.77 (2026-12-17) — chaque remise sortante laisse une ligne au journal.**
+> Décision du BDFL du 2026-12-17, après une remise de production par le relais
+> `smtp.resend.com:465` qui n'avait laissé que la ligne de session « 1 message
+> accepté ». `Spool::remettre_a` écrit désormais, pour chaque destinataire et
+> chaque essai, réussi ou non, une ligne `REMISE` : identifiant de file, essai,
+> rang et domaine du destinataire, hôte joint (relais ou `MX`) et son adresse,
+> version TLS, résultat DANE ou MTA-STS, code SMTP, issue, durée. Le format et
+> ce qu'il tait sont dans `docs/installation.md` (« Le journal : une ligne par
+> remise sortante »). `Relay::send_rapporte` rend l'issue et ce qu'on a appris
+> de l'hôte retenu (`journal::Tentative`) ; `Relay::send` en est la première
+> moitié, inchangée.
+>
+> **Aucune adresse d'enveloppe** : la règle du journal (`journal.rs`,
+> `docs/installation.md`) s'applique aussi ici, et la ligne porte le DOMAINE du
+> destinataire, pas son adresse. **Ni objet, ni corps, ni texte du pair.** Le
+> commentaire de `dire_la_presentation` (`relay.rs`) disait depuis 0.2.45 que
+> « la remise se dit déjà ailleurs » ; ce n'était pas vrai jusqu'à cette
+> version.
+>
+> Défendu par les essais unitaires de `journal.rs` (format, assainissement,
+> chaque issue) et de `relay.rs` (`la_politique_dite_est_l_exigence_appliquee`),
+> et de bout en bout par `relayhost.rs` (remise, `550`, `451`, `535`, relais
+> injoignable, et la file jusqu'au relais), `dane.rs` (DANE valide, en échec,
+> en panne, et le total des candidats), `mtasts.rs` (MTA-STS valide, deux
+> candidats), `remise.rs` (`550` d'un `MX`) et `file.rs` (deux destinataires,
+> deux essais ; une adresse sans domaine). Chacun de ces essais de bout en bout
+> vérifie que la ligne ne porte ni l'objet, ni le corps, ni une adresse — par
+> une liste de chaînes interdites, ou par l'égalité exacte de la ligne
+> (`une_panne_tlsa_se_dit_par_son_type`). Ceux du relais interdisent en plus
+> son mot de passe et l'identité du compte. Les six essais de la ligne dans
+> `relayhost.rs` (0.2.77) passent par `commun::prerequis` : sous Linux, un
+> `openssl` ou un `python3` absent les fait échouer au lieu de les sauter. Les
+> cinq essais plus anciens du même fichier (authentification, certificat,
+> `XABOUT`) se sautent encore en silence ; ils n'ont pas été touchés ici.
+>
+> **Contre-épreuves**, chacune vue échouer puis passer :
+> - l'appel au journal retiré de `remettre_a` :
+>   `chaque_essai_de_remise_laisse_une_ligne_sans_rien_du_message` et
+>   `la_file_ecrit_une_ligne_par_remise_au_relais` échouent ;
+> - celui de la branche « adresse sans domaine » retiré :
+>   `une_adresse_sans_domaine_laisse_sa_ligne` échoue ;
+> - le total des candidats non posé par `send_rapporte` :
+>   `la_ligne_compte_tous_les_candidats_et_non_le_rang_du_retenu` échoue ;
+> - un `TLSA` inutilisable dit à la place de MTA-STS `enforce` :
+>   `la_politique_dite_est_l_exigence_appliquee` échoue.
+>
+> **Revue du 2026-12-17, dans la même version.**
+> - `(N candidats)` donnait le RANG de l'hôte retenu, et non le total de la
+>   tournée. `send_rapporte` pose désormais le total sur ce qu'il rend.
+> - La ligne disait `DANE : TLSA inutilisable` quand MTA-STS `enforce`
+>   gouvernait la poignée de main. Elle dit désormais l'exigence appliquée
+>   (`politique_de`).
+> - La ligne et les trois « … PERDU » s'écrivaient par `eprintln!`, qui panique
+>   si la sortie d'erreur est fermée — APRÈS que le pair avait accepté le
+>   message, ce qui l'aurait laissé en file pour une seconde remise. Elles
+>   passent désormais par `writeln!` sur `stderr`, dont l'échec est ignoré. Même
+>   correction pour les deux lignes de `relay.rs` (présentation `XABOUT`,
+>   MTA-STS `testing`).
+> - La règle « rien que le pair ait écrit » ne nommait que le nom du compte
+>   comme exception. Elle nomme désormais aussi le domaine du destinataire et le
+>   nom du `MX`, tous deux assainis.
+>
+> **Ce qui n'est pas couvert** : la ligne n'est pas reliée à la ligne de la
+> session qui a accepté le message (pas d'identifiant commun) ; le mode
+> MTA-STS `testing` n'y figure pas (il est déjà dit par sa propre ligne) ; et
+> les lignes « RAPPORT … PERDU » de la file écrivent toujours le chemin de
+> retour en clair, contrairement à la règle du journal.
+
 ### TROIS REFUS QUI SE RESSEMBLENT ET QUI NE SONT PAS LE MÊME
 
 `4yz` : réessayer plus tard a un sens, et jeter ici perd du courrier qui serait

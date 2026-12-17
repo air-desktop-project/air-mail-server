@@ -30,6 +30,7 @@
 //! exactement le levier d'une attaque par déclassement.
 
 use core::time::Duration;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::string::{String, ToString as _};
 use std::sync::Arc;
@@ -48,6 +49,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::connection::lire;
+use crate::journal::{Politique, Tentative};
 use crate::resolver::{Mx, Resolver};
 
 /// Un relais de sortie : tout ce qui part passe par lui.
@@ -370,13 +372,27 @@ impl Relay {
     ///
     /// Un relais de service porte souvent plusieurs `A` et `AAAA`, et une seule
     /// injoignable ne doit pas retenir le courrier.
-    async fn envoyer_au_relais(&self, relais: &Relayhost, message: &Outgoing<'_>) -> RelayOutcome {
+    async fn envoyer_au_relais(
+        &self,
+        relais: &Relayhost,
+        message: &Outgoing<'_>,
+    ) -> (RelayOutcome, Tentative) {
+        // **LE RELAIS EST NOMMÉ MÊME QUAND IL NE RÉPOND PAS** : c'est lui
+        // qu'on cherchait, et le journal doit dire qui a manqué.
+        let neuve = || Tentative {
+            relais: true,
+            hote: Some(relais.host.clone()),
+            politique: Politique::SansObjet,
+            ..Tentative::default()
+        };
         let adresses = self.resolveur.addresses(relais.host.as_bytes()).await;
-        if adresses.is_empty() {
-            return RelayOutcome::Unreachable;
-        }
+        let mut retenue = neuve();
         let mut issue = RelayOutcome::Unreachable;
+        let mut candidats: usize = 0;
         for adresse in adresses {
+            candidats = candidats.saturating_add(1);
+            let mut tentative = neuve();
+            tentative.candidats = candidats;
             issue = self
                 .send_to_complet(
                     &relais.host,
@@ -388,15 +404,19 @@ impl Relay {
                     // `monter` avant toute autre.
                     Exigence::Chiffrement,
                     relais.implicit_tls,
+                    &mut tentative,
                 )
                 .await;
+            retenue = tentative;
             // **UN REFUS ARRÊTE LA TOURNÉE.** Le relais qui dit non à une
             // adresse dira non à l'autre : ce sont les mêmes machines.
             if !matches!(issue, RelayOutcome::Unreachable) {
                 break;
             }
         }
-        issue
+        // **LE TOTAL DES ADRESSES ESSAYÉES**, posé sur ce qu'on rend.
+        retenue.candidats = candidats;
+        (issue, retenue)
     }
 
     /// Les identifiants à présenter, s'il y a un relais.
@@ -429,6 +449,20 @@ impl Relay {
     /// passer au suivant (voir `passe_au_suivant`), dans la limite de
     /// `CANDIDATS_MAX` candidats et de `SESSIONS_MAX` sessions par tournée.
     pub async fn send(&self, domaine: &str, message: &Outgoing<'_>) -> RelayOutcome {
+        self.send_rapporte(domaine, message).await.0
+    }
+
+    /// Comme [`Relay::send`], et rend en plus ce qu'on a appris de l'hôte
+    /// retenu — de quoi écrire la ligne de journal de la remise (0.2.77,
+    /// voir [`crate::journal::RemiseSortante`]).
+    ///
+    /// **L'issue est exactement celle de [`Relay::send`]** : cette fonction en
+    /// est le corps, et `send` n'en garde que la première moitié.
+    pub async fn send_rapporte(
+        &self,
+        domaine: &str,
+        message: &Outgoing<'_>,
+    ) -> (RelayOutcome, Tentative) {
         // **UN RELAIS DE SORTIE COURT-CIRCUITE TOUT CE QUI SUIT.**
         //
         // Ni `MX`, ni `TLSA`, ni politique MTA-STS : ce n'est plus nous qui
@@ -438,6 +472,7 @@ impl Relay {
         if let Some(relais) = self.relais.as_ref() {
             return self.envoyer_au_relais(relais, message).await;
         }
+        let mut retenue = Tentative::default();
         let (serveurs, mx_authentique): (Vec<String>, bool) =
             match self.resolveur.mx(domaine.as_bytes()).await {
                 Mx::Trouves {
@@ -458,8 +493,8 @@ impl Relay {
                 // dit pas de quoi il parle. Retomber sur l'opportuniste est le
                 // seul refus honnête — on ne prétend pas ce qu'on n'a pas.
                 Mx::Absent => (std::vec![domaine.to_string()], false),
-                Mx::Nul => return RelayOutcome::NullMx,
-                Mx::Panne => return RelayOutcome::Unreachable,
+                Mx::Nul => return (RelayOutcome::NullMx, retenue),
+                Mx::Panne => return (RelayOutcome::Unreachable, retenue),
             };
 
         // **MTA-STS SE CHERCHE PAR DOMAINE, ET UNE SEULE FOIS** (§3.1 de
@@ -479,6 +514,12 @@ impl Relay {
             if candidats >= CANDIDATS_MAX {
                 break;
             }
+            let pour_cet_hote = |politique: Politique, candidats: usize| Tentative {
+                hote: Some(hote.clone()),
+                politique,
+                candidats,
+                ..Tentative::default()
+            };
             // **LE `TLSA` SE CHERCHE PAR SERVEUR, PAS PAR DOMAINE** (§3.1 de
             // RFC 7672) : c'est le nom du `MX` qui publie, et deux serveurs d'un
             // même domaine peuvent porter deux certificats. **CHAQUE SERVEUR
@@ -494,7 +535,12 @@ impl Relay {
                 Dane::Panne(echec) => {
                     candidats = candidats.saturating_add(1);
                     self.consigner_panne_tlsa(domaine, hote, echec);
-                    issue = plus_parlante(issue, RelayOutcome::Unreachable);
+                    retenir(
+                        &mut issue,
+                        &mut retenue,
+                        RelayOutcome::Unreachable,
+                        pour_cet_hote(Politique::DanePanne(echec.name()), candidats),
+                    );
                     continue;
                 }
                 Dane::Opportuniste => (None, false),
@@ -508,6 +554,7 @@ impl Relay {
                 Some(_) => Consigne::Aucune,
                 None => self.consigne(politique.as_deref(), hote),
             };
+            let politique_de_l_hote = politique_de(dane.is_some(), chiffrement, sts);
             if sts == Consigne::Interdit {
                 // **CE SERVEUR N'EST PAS DANS LA POLITIQUE.** On n'y remet pas,
                 // et l'on essaie le suivant : le domaine a peut-être publié une
@@ -522,7 +569,12 @@ impl Relay {
                     politique.as_deref(),
                     &RelayOutcome::PolicyMismatch,
                 );
-                issue = plus_parlante(issue, RelayOutcome::PolicyMismatch);
+                retenir(
+                    &mut issue,
+                    &mut retenue,
+                    RelayOutcome::PolicyMismatch,
+                    pour_cet_hote(politique_de_l_hote, candidats),
+                );
                 continue;
             }
             // MTA-STS en `enforce` vérifie le certificat, ce qui contient le
@@ -535,20 +587,30 @@ impl Relay {
             let adresses = self.resolveur.addresses(hote.as_bytes()).await;
             if adresses.is_empty() {
                 candidats = candidats.saturating_add(1);
+                retenir(
+                    &mut issue,
+                    &mut retenue,
+                    RelayOutcome::Unreachable,
+                    pour_cet_hote(politique_de_l_hote, candidats),
+                );
                 continue;
             }
             for adresse in adresses {
                 if candidats >= CANDIDATS_MAX {
-                    return issue;
+                    retenue.candidats = candidats;
+                    return (issue, retenue);
                 }
                 candidats = candidats.saturating_add(1);
+                let mut tentative = pour_cet_hote(politique_de_l_hote, candidats);
                 let essai = self
-                    .send_to_avec(
+                    .send_to_complet(
                         hote,
                         SocketAddr::new(adresse, self.port),
                         message,
                         dane.as_ref(),
                         exigence,
+                        false,
+                        &mut tentative,
                     )
                     .await;
                 // **ON CONSIGNE CHAQUE ESSAI, RÉUSSI COMME MANQUÉ.** §4.2 exige
@@ -556,18 +618,26 @@ impl Relay {
                 // permettrait pas de savoir s'ils sont l'exception ou la règle.
                 self.consigner(domaine, hote, dane.is_some(), politique.as_deref(), &essai);
                 if !passe_au_suivant(&essai) {
-                    return essai;
+                    let mut tentative = tentative;
+                    tentative.candidats = candidats;
+                    return (essai, tentative);
                 }
                 if essai == RelayOutcome::NoEncryption {
                     sessions = sessions.saturating_add(1);
                 }
-                issue = plus_parlante(issue, essai);
+                retenir(&mut issue, &mut retenue, essai, tentative);
                 if sessions >= SESSIONS_MAX {
-                    return issue;
+                    retenue.candidats = candidats;
+                    return (issue, retenue);
                 }
             }
         }
-        issue
+        // **LE TOTAL, ET NON LE RANG DE L'HÔTE RETENU.** `retenir` garde l'hôte
+        // dont l'issue est rendue ; un `MX1` qui refuse de chiffrer suivi d'un
+        // `MX2` injoignable nomme `MX1`, et la ligne doit dire que la tournée en
+        // a compté deux.
+        retenue.candidats = candidats;
+        (issue, retenue)
     }
 
     /// Consigne une panne de la question `TLSA` d'un serveur, pour le rapport
@@ -666,7 +736,8 @@ impl Relay {
             (ams_mtasts::Mode::Enforce, false) => Consigne::Interdit,
             (ams_mtasts::Mode::Testing, permis) => {
                 if !permis {
-                    std::eprintln!(
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
                         "air-mail-server : MTA-STS en `testing` — `{hote}` n'est pas dans la \
                          politique de ce domaine, et la remise SERAIT REFUSÉE si elle passait \
                          en `enforce`. On remet tout de même."
@@ -767,8 +838,17 @@ impl Relay {
         dane: Option<&Arc<rustls::ClientConfig>>,
         exigence: Exigence,
     ) -> RelayOutcome {
-        self.send_to_complet(hote, adresse, message, dane, exigence, false)
-            .await
+        let mut tentative = Tentative::default();
+        self.send_to_complet(
+            hote,
+            adresse,
+            message,
+            dane,
+            exigence,
+            false,
+            &mut tentative,
+        )
+        .await
     }
 
     /// Le corps de [`Relay::send_to_avec`], avec le TLS implicite en plus.
@@ -776,6 +856,15 @@ impl Relay {
     /// `implicite` monte la poignée de main AVANT la bannière (RFC 8314 §3) : il
     /// n'y a alors pas de `STARTTLS` à demander, et en attendre un ferait
     /// attendre pour rien. C'est le 465 d'un relais de sortie.
+    ///
+    /// `tentative` reçoit ce qu'on apprend en chemin — adresse, connexion,
+    /// version TLS, dernier code —, pour la ligne de journal de la remise.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "la tentative est ce que l'essai apprend, et non ce qu'il \
+                  décide : la ranger avec l'exigence et l'option DANE ferait \
+                  passer un compte rendu pour une consigne"
+    )]
     async fn send_to_complet(
         &self,
         hote: &str,
@@ -784,7 +873,9 @@ impl Relay {
         dane: Option<&Arc<rustls::ClientConfig>>,
         exigence: Exigence,
         implicite: bool,
+        tentative: &mut Tentative,
     ) -> RelayOutcome {
+        tentative.adresse = Some(adresse);
         let Some(corps) = farcir(message.body) else {
             return RelayOutcome::Unsendable;
         };
@@ -816,6 +907,7 @@ impl Relay {
         let Ok(Ok(mut flux)) = timeout(self.delai, TcpStream::connect(adresse)).await else {
             return RelayOutcome::Unreachable;
         };
+        tentative.connecte = true;
         // **LE TLS IMPLICITE MONTE AVANT LA BANNIÈRE**, et la conversation
         // entière se tient alors sur le flux chiffré — bannière comprise.
         if implicite {
@@ -837,9 +929,11 @@ impl Relay {
                 // d'un déclassement.
                 return RelayOutcome::NoEncryption;
             };
+            tentative.tls = true;
+            tentative.chiffrement = crate::journal::chiffrement_de(chiffre.get_ref().1);
             let mut tampon = Vec::new();
             let issue = match self
-                .dialoguer(&mut chiffre, &mut client, &corps, &mut tampon)
+                .dialoguer(&mut chiffre, &mut client, &corps, &mut tampon, tentative)
                 .await
             {
                 Suite::Fini(issue) => issue,
@@ -854,13 +948,22 @@ impl Relay {
         }
         let mut tampon = Vec::new();
         let issue = match self
-            .dialoguer(&mut flux, &mut client, &corps, &mut tampon)
+            .dialoguer(&mut flux, &mut client, &corps, &mut tampon, tentative)
             .await
         {
             Suite::Fini(issue) => issue,
             Suite::Monter => {
-                self.monter(flux, hote, &mut client, &corps, tampon, dane, exigence)
-                    .await
+                self.monter(
+                    flux,
+                    hote,
+                    &mut client,
+                    &corps,
+                    tampon,
+                    dane,
+                    exigence,
+                    tentative,
+                )
+                .await
             }
         };
         dire_la_presentation(hote, &client);
@@ -907,6 +1010,7 @@ impl Relay {
         mut tampon: Vec<u8>,
         dane: Option<&Arc<rustls::ClientConfig>>,
         exigence: Exigence,
+        tentative: &mut Tentative,
     ) -> RelayOutcome {
         let Ok(nom) = ServerName::try_from(hote.to_string()) else {
             // Un `MX` qui n'est pas un nom de domaine ne se joint pas en TLS, et
@@ -953,6 +1057,8 @@ impl Relay {
             // §2.2 de RFC 7672 demande, et il n'y a rien pour l'affaiblir.
             return RelayOutcome::NoEncryption;
         };
+        tentative.tls = true;
+        tentative.chiffrement = crate::journal::chiffrement_de(chiffre.get_ref().1);
 
         let mut sortie = [0_u8; CLIENT_COMMAND_MAX];
         let geste = match client.on_secured(&mut sortie) {
@@ -972,7 +1078,7 @@ impl Relay {
         }
 
         match self
-            .dialoguer(&mut chiffre, client, corps, &mut tampon)
+            .dialoguer(&mut chiffre, client, corps, &mut tampon, tentative)
             .await
         {
             Suite::Fini(issue) => issue,
@@ -989,6 +1095,7 @@ impl Relay {
         client: &mut SmtpClient<'_>,
         corps: &[u8],
         tampon: &mut Vec<u8>,
+        tentative: &mut Tentative,
     ) -> Suite {
         let mut lecture = std::vec![0_u8; 4096];
         loop {
@@ -1003,6 +1110,9 @@ impl Relay {
                 else {
                     return Suite::Fini(RelayOutcome::Protocol);
                 };
+                // **LE DERNIER CODE LU**, quel qu'il soit : c'est la ligne de
+                // journal qui décide s'il est le résultat de la remise.
+                tentative.dernier_code = Some(reponse.code().value());
                 match client.on_reply(&reponse, &mut sortie) {
                     Ok(geste) => geste,
                     Err(_) => return Suite::Fini(RelayOutcome::Protocol),
@@ -1150,6 +1260,42 @@ fn plus_parlante(jusqu_ici: RelayOutcome, nouvelle: RelayOutcome) -> RelayOutcom
     }
 }
 
+/// Ce que la ligne de journal dira de DANE et de MTA-STS pour un hôte.
+///
+/// **L'ORDRE EST CELUI DE L'EXIGENCE APPLIQUÉE** (voir `Exigence` dans
+/// `send_rapporte`) : un `TLSA` utilisable l'emporte sur tout ; sinon MTA-STS
+/// en `enforce` l'emporte sur un jeu `TLSA` inutilisable, parce que c'est sa
+/// vérification WebPKI qui gouverne alors la poignée de main.
+fn politique_de(dane: bool, tlsa_inutilisable: bool, sts: Consigne) -> Politique {
+    match (dane, sts, tlsa_inutilisable) {
+        (true, _, _) => Politique::Dane,
+        (false, Consigne::Exige, _) => Politique::MtaSts,
+        (false, Consigne::Interdit, _) => Politique::MtaStsHorsPolitique,
+        (false, Consigne::Aucune, true) => Politique::DaneInutilisable,
+        (false, Consigne::Aucune, false) => Politique::Aucune,
+    }
+}
+
+/// Fait de `nouvelle` l'issue courante si elle est plus parlante, et garde
+/// l'hôte qui va avec.
+///
+/// **À RANG ÉGAL, L'ISSUE RESTE ET L'HÔTE CHANGE** : l'issue ne change alors pas
+/// de nature (deux injoignables, deux refus de chiffrer), et le journal nomme le
+/// dernier hôte essayé. **`candidats` n'est PAS recopié ici** : la tentative
+/// porte son rang, et c'est `send_rapporte` qui pose le total sur ce qu'il rend.
+fn retenir(
+    issue: &mut RelayOutcome,
+    retenue: &mut Tentative,
+    nouvelle: RelayOutcome,
+    tentative: Tentative,
+) {
+    if rang(&nouvelle) >= rang(issue) {
+        *retenue = tentative;
+    }
+    let jusqu_ici = core::mem::replace(issue, RelayOutcome::Unreachable);
+    *issue = plus_parlante(jusqu_ici, nouvelle);
+}
+
 /// Le rang d'une issue d'échec pour [`plus_parlante`]. Seules les trois
 /// premières y parviennent ; les autres arrêtent la tournée avant.
 fn rang(issue: &RelayOutcome) -> u8 {
@@ -1282,12 +1428,47 @@ async fn ecrire<S: AsyncWrite + Unpin>(flux: &mut S, octets: &[u8]) -> std::io::
 
 /// Dit au journal qu'un pair s'est présenté par `XABOUT` (0.2.45) — un des
 /// nôtres, d'ordinaire. Rien ne s'écrit pour qui ne s'est pas présenté : la
-/// remise, elle, se dit déjà ailleurs.
+/// remise, elle, se dit dans sa propre ligne, écrite par la file
+/// (`Spool::remettre_a`, 0.2.77).
+///
+/// *(Jusqu'à 0.2.76, cette phrase disait déjà « la remise se dit ailleurs » ; ce
+/// n'était pas vrai : aucune ligne ne disait l'issue d'une remise sortante.)*
 fn dire_la_presentation(hote: &str, client: &SmtpClient<'_>) {
     if let Some(presentation) = client.peer_about() {
-        std::eprintln!(
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "air-mail-server : remise à {hote} — le pair se présente : {}",
             String::from_utf8_lossy(presentation)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Consigne, politique_de};
+    use crate::journal::Politique;
+
+    /// **MTA-STS EN `enforce` L'EMPORTE SUR UN `TLSA` INUTILISABLE** : c'est
+    /// lui qui gouverne la poignée de main (`Exigence::MtaSts`), et la ligne
+    /// doit le dire, avec son résultat.
+    #[test]
+    fn la_politique_dite_est_l_exigence_appliquee() {
+        assert_eq!(politique_de(true, true, Consigne::Exige), Politique::Dane);
+        assert_eq!(
+            politique_de(false, true, Consigne::Exige),
+            Politique::MtaSts
+        );
+        assert_eq!(
+            politique_de(false, true, Consigne::Interdit),
+            Politique::MtaStsHorsPolitique
+        );
+        assert_eq!(
+            politique_de(false, true, Consigne::Aucune),
+            Politique::DaneInutilisable
+        );
+        assert_eq!(
+            politique_de(false, false, Consigne::Aucune),
+            Politique::Aucune
         );
     }
 }

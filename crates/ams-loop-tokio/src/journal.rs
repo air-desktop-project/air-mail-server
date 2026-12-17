@@ -24,9 +24,16 @@
 //!   d'exploitation dit QUI s'est connecté et CE QU'IL A OBTENU ; il n'est pas
 //!   une copie du courrier, et le laisser le devenir ferait des sauvegardes de
 //!   `journald` un second magasin de messages que personne n'a décidé.
-//! - **Rien que le pair ait écrit**, à une exception près : le nom du compte,
-//!   et seulement APRÈS que la politique l'a reconnu et canonisé. Recopier au
-//!   journal ce qu'un inconnu a tapé y laisserait écrire n'importe quoi.
+//! - **Rien que le pair ait écrit**, à trois exceptions près, toutes
+//!   ASSAINIES à l'ASCII imprimable avant d'être écrites :
+//!   - le nom du compte, et seulement APRÈS que la politique l'a reconnu et
+//!     canonisé ;
+//!   - le DOMAINE du destinataire d'une remise sortante (0.2.77), écrit par le
+//!     déposant dans l'enveloppe — le domaine seul, jamais l'adresse ;
+//!   - le nom du `MX` joint (0.2.77), qui vient du DNS, donc d'un tiers.
+//!
+//!   Recopier au journal ce qu'un inconnu a tapé, sans l'assainir, y laisserait
+//!   écrire n'importe quoi.
 //!
 //! # LE NOM DU COMPTE EST ASSAINI AVANT D'ÊTRE ÉCRIT
 //!
@@ -36,6 +43,8 @@
 
 use core::fmt;
 use core::time::Duration;
+use std::net::SocketAddr;
+use std::string::String;
 
 use ams_session::Mecanisme;
 use rustls::ProtocolVersion;
@@ -67,7 +76,11 @@ impl fmt::Display for Chiffrement {
 /// abouti sans que la version ou la suite soient lisibles. L'appelant sait par
 /// ailleurs si la connexion était chiffrée, et les deux ne se déduisent pas
 /// l'une de l'autre.
-pub(crate) fn chiffrement_de(connexion: &rustls::ServerConnection) -> Option<Chiffrement> {
+///
+/// Elle prend l'état COMMUN aux deux côtés (0.2.77) : la remise sortante, qui
+/// est cliente, écrit sa version TLS avec les mêmes mots que les sessions
+/// servies.
+pub(crate) fn chiffrement_de(connexion: &rustls::CommonState) -> Option<Chiffrement> {
     let version = match connexion.protocol_version()? {
         ProtocolVersion::TLSv1_3 => "TLS1.3",
         ProtocolVersion::TLSv1_2 => "TLS1.2",
@@ -213,13 +226,224 @@ impl fmt::Display for Trace<'_> {
     }
 }
 
+/// Ce que DANE ou MTA-STS a décidé pour l'hôte retenu d'une remise sortante.
+///
+/// **Ce n'est que la DÉCISION** : ce qu'elle a donné se lit en la croisant avec
+/// la poignée de main (voir [`RemiseSortante`]). Une politique `Dane` dont la
+/// poignée de main a réussi est un pair AUTHENTIFIÉ ; la même, poignée de main
+/// ratée, est un échec de DANE.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Politique {
+    /// Remise directe, et le domaine ne publie ni `TLSA` authentique ni
+    /// politique MTA-STS en `enforce` (ou on ne l'évalue pas).
+    #[default]
+    Aucune,
+    /// Remise par le relais de sortie : DANE et MTA-STS ne s'appliquent pas,
+    /// puisque ce n'est pas nous qui joignons le destinataire.
+    SansObjet,
+    /// Un jeu `TLSA` authentique et utilisable : la poignée de main l'EXIGE.
+    Dane,
+    /// Un jeu `TLSA` authentique dont aucun enregistrement n'est utilisable :
+    /// chiffrement exigé, sans authentification (§2.2 de RFC 7672).
+    DaneInutilisable,
+    /// La question `TLSA` a échoué, ou son jeu est refusé : on ne remet pas à
+    /// cet hôte. Le mot est le type de résultat de RFC 8460.
+    DanePanne(&'static str),
+    /// MTA-STS en `enforce`, et l'hôte figure dans la politique : la poignée de
+    /// main vérifie le certificat contre la WebPKI.
+    MtaSts,
+    /// MTA-STS en `enforce`, et l'hôte n'y figure PAS : on n'y remet pas.
+    MtaStsHorsPolitique,
+}
+
+/// Ce qu'un essai de remise sortante a appris de l'hôte qu'il a joint.
+///
+/// [`crate::Relay::send_rapporte`] la remplit. Quand une tournée essaie plusieurs
+/// hôtes, c'est celui dont l'issue est RENDUE qui est retenu — à rang égal
+/// d'issue, le dernier essayé. `candidats` est alors le TOTAL de la tournée, et
+/// non le rang de l'hôte retenu : `send_rapporte` le pose sur ce qu'il rend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tentative {
+    /// La remise est-elle partie par le relais de sortie ?
+    pub relais: bool,
+    /// Le nom de l'hôte joint (relais ou `MX`), `None` si on n'en a retenu
+    /// aucun — `MX` nul, panne de résolution, adresse sans domaine.
+    ///
+    /// **Il vient du DNS**, donc d'un tiers : il est assaini à l'écriture.
+    pub hote: Option<String>,
+    /// L'adresse où l'on a frappé, si l'on a frappé.
+    pub adresse: Option<SocketAddr>,
+    /// La connexion TCP a-t-elle abouti ?
+    pub connecte: bool,
+    /// La poignée de main TLS a-t-elle abouti ? **Indépendant de `chiffrement`**,
+    /// pour la même raison que dans [`Trace`].
+    pub tls: bool,
+    /// Ce que TLS a négocié, si `rustls` l'a dit.
+    pub chiffrement: Option<Chiffrement>,
+    /// Ce que DANE ou MTA-STS a décidé pour cet hôte.
+    pub politique: Politique,
+    /// Le code de la DERNIÈRE réponse lue de cet hôte, quelle qu'elle soit.
+    pub dernier_code: Option<u16>,
+    /// Combien de candidats la tournée a comptés en tout (voir `CANDIDATS_MAX`),
+    /// et non le rang de l'hôte retenu. Pendant la tournée, une tentative y
+    /// porte son rang ; `send_rapporte` y pose le total avant de la rendre.
+    pub candidats: usize,
+}
+
+/// La ligne qu'une remise sortante laisse au journal : une par destinataire,
+/// réussie ou non (décision du 2026-12-17, 0.2.77).
+///
+/// # CE QU'ELLE PORTE
+///
+/// L'identifiant de l'entrée de file, le numéro de l'essai, le rang du
+/// destinataire et son DOMAINE, l'hôte joint et son adresse, la version TLS,
+/// ce que DANE ou MTA-STS a donné, le code SMTP, l'issue, et la durée.
+///
+/// # CE QU'ELLE NE PORTE PAS, ET C'EST LA RÈGLE DE [`Trace`]
+///
+/// - **Aucune adresse d'enveloppe** : ni l'expéditeur, ni la partie locale du
+///   destinataire. Le domaine suffit à dire OÙ l'on remettait — il est d'ailleurs
+///   lisible dans le nom du `MX` —, et le rang distingue deux destinataires d'un
+///   même message. Les adresses vivent dans le registre de réception, qui est
+///   gardé comme une donnée personnelle ; le journal ne l'est pas.
+/// - **Ni objet, ni corps, ni texte du pair.** Le texte d'un refus cite
+///   souvent l'adresse refusée (« `<marie@…>`: user unknown ») : le code et
+///   l'état étendu disent la cause sans la recopier.
+pub struct RemiseSortante<'a> {
+    /// L'identifiant de l'entrée de file.
+    pub identifiant: &'a str,
+    /// Le numéro de cet essai, à partir de 1.
+    pub essai: u32,
+    /// Le rang du destinataire dans l'enveloppe, à partir de 1.
+    pub rang: usize,
+    /// Le nombre de destinataires de l'enveloppe.
+    pub total: usize,
+    /// Le domaine du destinataire. **Écrit par le déposant**, donc assaini.
+    pub domaine: &'a str,
+    /// Ce que l'essai a appris de l'hôte.
+    pub tentative: &'a Tentative,
+    /// L'issue, ou `None` quand l'adresse n'avait pas de domaine et que rien
+    /// n'a été tenté.
+    pub issue: Option<&'a crate::relay::RelayOutcome>,
+    /// Combien de temps cette remise a pris, résolution comprise.
+    pub duree: Duration,
+}
+
+/// Écrit `texte` en n'en laissant passer que l'ASCII imprimable, comme
+/// [`Compte`] : un octet de contrôle couperait la ligne en deux.
+fn assaini(f: &mut fmt::Formatter<'_>, texte: &str) -> fmt::Result {
+    for caractere in texte.chars() {
+        let propre = if caractere.is_ascii_graphic() {
+            caractere
+        } else {
+            '?'
+        };
+        write!(f, "{propre}")?;
+    }
+    Ok(())
+}
+
+impl fmt::Display for RemiseSortante<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::relay::RelayOutcome;
+        let tentative = self.tentative;
+        write!(
+            f,
+            "REMISE {} essai {}, destinataire {}/{} @",
+            self.identifiant, self.essai, self.rang, self.total
+        )?;
+        assaini(f, self.domaine)?;
+        f.write_str(" — ")?;
+        // ── L'hôte ──────────────────────────────────────────────────────────
+        f.write_str(if tentative.relais { "relais " } else { "MX " })?;
+        match tentative.hote.as_deref() {
+            Some(hote) => assaini(f, hote)?,
+            None => f.write_str("(aucun hôte retenu)")?,
+        }
+        if let Some(adresse) = tentative.adresse {
+            write!(f, " [{adresse}]")?;
+        }
+        if tentative.candidats > 1 {
+            write!(f, " ({} candidats)", tentative.candidats)?;
+        }
+        // ── Le chiffrement ──────────────────────────────────────────────────
+        match (tentative.chiffrement, tentative.tls, tentative.connecte) {
+            (Some(chiffrement), _, _) => write!(f, ", {chiffrement}")?,
+            (None, true, _) => f.write_str(", TLS (non renseigné)")?,
+            (None, false, true) => f.write_str(", EN CLAIR")?,
+            (None, false, false) => f.write_str(", sans connexion")?,
+        }
+        // ── DANE et MTA-STS ─────────────────────────────────────────────────
+        let sans_chiffrement = matches!(self.issue, Some(RelayOutcome::NoEncryption));
+        let verdict = |nom: &str| -> String {
+            if tentative.tls {
+                std::format!("{nom} valide")
+            } else if sans_chiffrement {
+                std::format!("{nom} en échec")
+            } else {
+                std::format!("{nom} exigé, non atteint")
+            }
+        };
+        match tentative.politique {
+            Politique::Aucune => f.write_str(", ni DANE ni MTA-STS")?,
+            Politique::SansObjet => f.write_str(", DANE et MTA-STS sans objet (relais)")?,
+            Politique::Dane => write!(f, ", {}", verdict("DANE"))?,
+            Politique::DaneInutilisable => {
+                f.write_str(", DANE : TLSA inutilisable, chiffrement exigé")?;
+            }
+            Politique::DanePanne(genre) => write!(f, ", DANE en panne ({genre})")?,
+            Politique::MtaSts => write!(f, ", {}", verdict("MTA-STS"))?,
+            Politique::MtaStsHorsPolitique => f.write_str(", MTA-STS : hôte hors politique")?,
+        }
+        // ── Le code SMTP ────────────────────────────────────────────────────
+        match self.issue {
+            Some(RelayOutcome::Rejected(refus) | RelayOutcome::Deferred(refus)) => {
+                write!(f, ", code {}", refus.code)?;
+                if let Some(etat) = refus.status {
+                    let mut place = [0_u8; 16];
+                    if let Ok(ecrit) = etat.write(&mut place) {
+                        write!(f, " {}", String::from_utf8_lossy(ecrit))?;
+                    }
+                }
+            }
+            Some(RelayOutcome::Delivered { .. }) => match tentative.dernier_code {
+                Some(code) => write!(f, ", code {code}")?,
+                None => f.write_str(", sans code")?,
+            },
+            // Ailleurs, le dernier code n'est le résultat que s'il refuse : un
+            // `220` suivi d'une poignée de main ratée n'est pas une réponse à
+            // la remise.
+            _ => match tentative.dernier_code {
+                Some(code) if code >= 400 => write!(f, ", code {code}")?,
+                _ => f.write_str(", sans code")?,
+            },
+        }
+        // ── L'issue et la durée ─────────────────────────────────────────────
+        let issue = match self.issue {
+            None => "adresse sans domaine (définitif)",
+            Some(RelayOutcome::Delivered { .. }) => "remis",
+            Some(RelayOutcome::Rejected(_)) => "refusé (définitif)",
+            Some(RelayOutcome::Deferred(_)) => "refusé temporairement (ajourné)",
+            Some(RelayOutcome::NullMx) => "MX nul (définitif)",
+            Some(RelayOutcome::Unreachable) => "injoignable (ajourné)",
+            Some(RelayOutcome::NoEncryption) => "chiffrement impossible (ajourné)",
+            Some(RelayOutcome::RelayAuth) => "authentification au relais refusée (ajourné)",
+            Some(RelayOutcome::Protocol) => "protocole non suivi (ajourné)",
+            Some(RelayOutcome::PolicyMismatch) => "hors politique MTA-STS (ajourné)",
+            Some(RelayOutcome::Unsendable) => "inémettable tel quel (définitif)",
+        };
+        write!(f, ", {issue}, {} ms", self.duree.as_millis())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
 
     use ams_session::Mecanisme;
 
-    use super::{Chiffrement, Compte, Trace};
+    use super::{Chiffrement, Compte, Politique, RemiseSortante, Tentative, Trace};
+    use crate::relay::{Refus, RelayOutcome};
 
     fn trace<'a>(
         chiffrement: Option<Chiffrement>,
@@ -329,5 +553,239 @@ mod tests {
         assert_eq!(Compte::neuf(b"contact"), Compte::neuf(b"contact"));
         assert_ne!(Compte::neuf(b"contact"), Compte::neuf(b"support"));
         assert_eq!(format!("{:?}", Compte::neuf(b"contact")), "contact");
+    }
+
+    // ── LA LIGNE DE REMISE SORTANTE (0.2.77) ────────────────────────────────
+
+    const TLS13: Chiffrement = Chiffrement {
+        version: "TLS1.3",
+        suite: "TLS13_AES_256_GCM_SHA384",
+    };
+
+    fn ligne(domaine: &str, tentative: &Tentative, issue: Option<&RelayOutcome>) -> String {
+        RemiseSortante {
+            identifiant: "19b2c-7f",
+            essai: 2,
+            rang: 1,
+            total: 3,
+            domaine,
+            tentative,
+            issue,
+            duree: Duration::from_millis(412),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn une_remise_par_le_relais_dit_l_hote_tls_le_code_et_la_duree() {
+        let tentative = Tentative {
+            relais: true,
+            hote: Some(String::from("smtp.resend.com")),
+            adresse: Some("192.0.2.10:465".parse().expect("adresse")),
+            connecte: true,
+            tls: true,
+            chiffrement: Some(TLS13),
+            politique: Politique::SansObjet,
+            dernier_code: Some(250),
+            candidats: 1,
+        };
+        let issue = RelayOutcome::Delivered {
+            accepted: 1,
+            refused: 0,
+            encrypted: true,
+            authenticated: false,
+            dsn_forwarded: false,
+        };
+        assert_eq!(
+            ligne("ailleurs.test", &tentative, Some(&issue)),
+            "REMISE 19b2c-7f essai 2, destinataire 1/3 @ailleurs.test — relais \
+             smtp.resend.com [192.0.2.10:465], TLS1.3 (TLS13_AES_256_GCM_SHA384), \
+             DANE et MTA-STS sans objet (relais), code 250, remis, 412 ms"
+        );
+    }
+
+    #[test]
+    fn un_refus_dit_son_code_et_son_etat_mais_pas_le_texte_du_pair() {
+        let tentative = Tentative {
+            hote: Some(String::from("mx.eux.test")),
+            adresse: Some("192.0.2.25:25".parse().expect("adresse")),
+            connecte: true,
+            dernier_code: Some(550),
+            candidats: 1,
+            ..Tentative::default()
+        };
+        let issue = RelayOutcome::Rejected(Refus {
+            code: 550,
+            status: ams_proto_smtp::Status::new(5, 1, 1),
+            diagnostic: String::from("<marie@eux.test>: user unknown"),
+        });
+        let rendu = ligne("eux.test", &tentative, Some(&issue));
+        assert_eq!(
+            rendu,
+            "REMISE 19b2c-7f essai 2, destinataire 1/3 @eux.test — MX mx.eux.test \
+             [192.0.2.25:25], EN CLAIR, ni DANE ni MTA-STS, code 550 5.1.1, \
+             refusé (définitif), 412 ms"
+        );
+        // **LE TEXTE DU PAIR CITE L'ADRESSE**, et il ne passe pas.
+        assert!(!rendu.contains("marie"), "{rendu}");
+        assert!(!rendu.contains("user unknown"), "{rendu}");
+    }
+
+    #[test]
+    fn dane_se_dit_valide_en_echec_ou_non_atteint() {
+        let base = Tentative {
+            hote: Some(String::from("mx.eux.test")),
+            politique: Politique::Dane,
+            connecte: true,
+            ..Tentative::default()
+        };
+        let valide = Tentative {
+            tls: true,
+            chiffrement: Some(TLS13),
+            ..base.clone()
+        };
+        let remis = RelayOutcome::Delivered {
+            accepted: 1,
+            refused: 0,
+            encrypted: true,
+            authenticated: true,
+            dsn_forwarded: false,
+        };
+        assert!(ligne("eux.test", &valide, Some(&remis)).contains(", DANE valide,"));
+        let echec = ligne("eux.test", &base, Some(&RelayOutcome::NoEncryption));
+        assert!(echec.contains(", DANE en échec,"), "{echec}");
+        assert!(
+            echec.contains("chiffrement impossible (ajourné)"),
+            "{echec}"
+        );
+        let loin = ligne("eux.test", &base, Some(&RelayOutcome::Unreachable));
+        assert!(loin.contains(", DANE exigé, non atteint,"), "{loin}");
+    }
+
+    #[test]
+    fn mta_sts_et_les_pannes_de_dane_se_nomment() {
+        let cas = [
+            (Politique::MtaSts, true, "MTA-STS valide"),
+            (Politique::MtaSts, false, "MTA-STS en échec"),
+            (
+                Politique::MtaStsHorsPolitique,
+                false,
+                "MTA-STS : hôte hors politique",
+            ),
+            (
+                Politique::DanePanne("dnssec-invalid"),
+                false,
+                "DANE en panne (dnssec-invalid)",
+            ),
+            (
+                Politique::DaneInutilisable,
+                false,
+                "DANE : TLSA inutilisable, chiffrement exigé",
+            ),
+        ];
+        for (politique, tls, attendu) in cas {
+            let tentative = Tentative {
+                hote: Some(String::from("mx.eux.test")),
+                politique,
+                tls,
+                ..Tentative::default()
+            };
+            let rendu = ligne("eux.test", &tentative, Some(&RelayOutcome::NoEncryption));
+            assert!(rendu.contains(attendu), "{attendu} manque : {rendu}");
+        }
+    }
+
+    #[test]
+    fn un_code_qui_n_est_pas_un_refus_ne_passe_pas_pour_le_resultat() {
+        // Un `220` à `STARTTLS`, puis une poignée de main ratée.
+        let tentative = Tentative {
+            hote: Some(String::from("mx.eux.test")),
+            connecte: true,
+            dernier_code: Some(220),
+            ..Tentative::default()
+        };
+        let rendu = ligne("eux.test", &tentative, Some(&RelayOutcome::NoEncryption));
+        assert!(rendu.contains(", sans code,"), "{rendu}");
+        // Un `535` à `AUTH`, lui, est la réponse qui a tout arrêté.
+        let refuse = Tentative {
+            relais: true,
+            dernier_code: Some(535),
+            ..tentative
+        };
+        let rendu = ligne("eux.test", &refuse, Some(&RelayOutcome::RelayAuth));
+        assert!(
+            rendu.contains(", code 535, authentification au relais refusée"),
+            "{rendu}"
+        );
+    }
+
+    #[test]
+    fn rien_de_joint_se_dit_sans_connexion() {
+        let rendu = ligne("", &Tentative::default(), None);
+        assert_eq!(
+            rendu,
+            "REMISE 19b2c-7f essai 2, destinataire 1/3 @ — MX (aucun hôte retenu), \
+             sans connexion, ni DANE ni MTA-STS, sans code, adresse sans domaine \
+             (définitif), 412 ms"
+        );
+        let nul = ligne(
+            "eux.test",
+            &Tentative::default(),
+            Some(&RelayOutcome::NullMx),
+        );
+        assert!(nul.contains("MX nul (définitif)"), "{nul}");
+    }
+
+    #[test]
+    fn un_nom_venu_du_dns_ne_peut_pas_couper_la_ligne() {
+        let tentative = Tentative {
+            hote: Some(String::from("mx.eux.test\nair-mail-server : faux")),
+            candidats: 4,
+            ..Tentative::default()
+        };
+        let rendu = ligne("eux.test\r\n", &tentative, Some(&RelayOutcome::Unreachable));
+        assert!(!rendu.contains('\n'), "{rendu}");
+        assert!(!rendu.contains('\r'), "{rendu}");
+        assert!(rendu.contains("@eux.test??"), "{rendu}");
+        assert!(rendu.contains("(4 candidats)"), "{rendu}");
+    }
+
+    #[test]
+    fn chaque_issue_a_son_mot() {
+        let refus = Refus {
+            code: 451,
+            status: None,
+            diagnostic: String::new(),
+        };
+        let cas = [
+            (
+                RelayOutcome::Deferred(refus),
+                "code 451, refusé temporairement (ajourné)",
+            ),
+            (RelayOutcome::Protocol, "protocole non suivi (ajourné)"),
+            (
+                RelayOutcome::PolicyMismatch,
+                "hors politique MTA-STS (ajourné)",
+            ),
+            (RelayOutcome::Unsendable, "inémettable tel quel (définitif)"),
+        ];
+        for (issue, attendu) in cas {
+            let rendu = ligne("eux.test", &Tentative::default(), Some(&issue));
+            assert!(rendu.contains(attendu), "{attendu} manque : {rendu}");
+        }
+        let sans = Tentative {
+            tls: true,
+            ..Tentative::default()
+        };
+        let remis = RelayOutcome::Delivered {
+            accepted: 1,
+            refused: 0,
+            encrypted: true,
+            authenticated: false,
+            dsn_forwarded: false,
+        };
+        let rendu = ligne("eux.test", &sans, Some(&remis));
+        assert!(rendu.contains("TLS (non renseigné)"), "{rendu}");
+        assert!(rendu.contains(", sans code, remis"), "{rendu}");
     }
 }
