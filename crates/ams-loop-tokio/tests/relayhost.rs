@@ -508,7 +508,10 @@ async fn un_mot_de_passe_refuse_laisse_le_code_qui_a_tout_arrete() {
 /// **UN RELAIS QUI NE RÉPOND PAS EST NOMMÉ** : c'est lui qu'on cherchait.
 #[tokio::test]
 async fn un_relais_injoignable_laisse_sa_ligne() {
-    let Some(atelier) = materiel("ligne-loin", "relais.essai.test") else {
+    let Some(atelier) = commun::prerequis(
+        materiel("ligne-loin", "relais.essai.test"),
+        "`openssl` n'a pas su fabriquer le certificat du relais",
+    ) else {
         return;
     };
     // Un port qu'on vient de libérer : personne n'y écoute.
@@ -545,10 +548,16 @@ async fn un_relais_injoignable_laisse_sa_ligne() {
 /// entier, de la file au relais.
 #[tokio::test]
 async fn la_file_ecrit_une_ligne_par_remise_au_relais() {
-    let Some(atelier) = materiel("ligne-file", "relais.essai.test") else {
+    let Some(atelier) = commun::prerequis(
+        materiel("ligne-file", "relais.essai.test"),
+        "`openssl` n'a pas su fabriquer le certificat du relais",
+    ) else {
         return;
     };
-    let Some((port, mut enfant)) = relais(&atelier, "ok") else {
+    let Some((port, mut enfant)) = commun::prerequis(
+        relais(&atelier, "ok"),
+        "le relais d'épreuve (`python3`) n'a pas démarré",
+    ) else {
         return;
     };
     let dns = resolveur_courrier_signe(zone(), false).await;

@@ -3425,9 +3425,11 @@ ferait qu'un jour, en corrigeant l'un, on casserait l'autre.
 > vérifie que la ligne ne porte ni l'objet, ni le corps, ni une adresse — par
 > une liste de chaînes interdites, ou par l'égalité exacte de la ligne
 > (`une_panne_tlsa_se_dit_par_son_type`). Ceux du relais interdisent en plus
-> son mot de passe et l'identité du compte. Les essais du relais passent par
-> `commun::prerequis` : sous Linux, un `openssl` ou un `python3` absent les fait
-> échouer au lieu de les sauter.
+> son mot de passe et l'identité du compte. Les six essais de la ligne dans
+> `relayhost.rs` (0.2.77) passent par `commun::prerequis` : sous Linux, un
+> `openssl` ou un `python3` absent les fait échouer au lieu de les sauter. Les
+> cinq essais plus anciens du même fichier (authentification, certificat,
+> `XABOUT`) se sautent encore en silence ; ils n'ont pas été touchés ici.
 >
 > **Contre-épreuves**, chacune vue échouer puis passer :
 > - l'appel au journal retiré de `remettre_a` :
