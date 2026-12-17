@@ -30,6 +30,7 @@
 //! exactement le levier d'une attaque par déclassement.
 
 use core::time::Duration;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::string::{String, ToString as _};
 use std::sync::Arc;
@@ -387,9 +388,11 @@ impl Relay {
         let adresses = self.resolveur.addresses(relais.host.as_bytes()).await;
         let mut retenue = neuve();
         let mut issue = RelayOutcome::Unreachable;
+        let mut candidats: usize = 0;
         for adresse in adresses {
+            candidats = candidats.saturating_add(1);
             let mut tentative = neuve();
-            tentative.candidats = retenue.candidats.saturating_add(1);
+            tentative.candidats = candidats;
             issue = self
                 .send_to_complet(
                     &relais.host,
@@ -411,6 +414,8 @@ impl Relay {
                 break;
             }
         }
+        // **LE TOTAL DES ADRESSES ESSAYÉES**, posé sur ce qu'on rend.
+        retenue.candidats = candidats;
         (issue, retenue)
     }
 
@@ -549,13 +554,7 @@ impl Relay {
                 Some(_) => Consigne::Aucune,
                 None => self.consigne(politique.as_deref(), hote),
             };
-            let politique_de_l_hote = match (&dane, chiffrement, sts) {
-                (Some(_), _, _) => Politique::Dane,
-                (None, true, _) => Politique::DaneInutilisable,
-                (None, false, Consigne::Exige) => Politique::MtaSts,
-                (None, false, Consigne::Interdit) => Politique::MtaStsHorsPolitique,
-                (None, false, Consigne::Aucune) => Politique::Aucune,
-            };
+            let politique_de_l_hote = politique_de(dane.is_some(), chiffrement, sts);
             if sts == Consigne::Interdit {
                 // **CE SERVEUR N'EST PAS DANS LA POLITIQUE.** On n'y remet pas,
                 // et l'on essaie le suivant : le domaine a peut-être publié une
@@ -598,6 +597,7 @@ impl Relay {
             }
             for adresse in adresses {
                 if candidats >= CANDIDATS_MAX {
+                    retenue.candidats = candidats;
                     return (issue, retenue);
                 }
                 candidats = candidats.saturating_add(1);
@@ -618,6 +618,8 @@ impl Relay {
                 // permettrait pas de savoir s'ils sont l'exception ou la règle.
                 self.consigner(domaine, hote, dane.is_some(), politique.as_deref(), &essai);
                 if !passe_au_suivant(&essai) {
+                    let mut tentative = tentative;
+                    tentative.candidats = candidats;
                     return (essai, tentative);
                 }
                 if essai == RelayOutcome::NoEncryption {
@@ -625,10 +627,16 @@ impl Relay {
                 }
                 retenir(&mut issue, &mut retenue, essai, tentative);
                 if sessions >= SESSIONS_MAX {
+                    retenue.candidats = candidats;
                     return (issue, retenue);
                 }
             }
         }
+        // **LE TOTAL, ET NON LE RANG DE L'HÔTE RETENU.** `retenir` garde l'hôte
+        // dont l'issue est rendue ; un `MX1` qui refuse de chiffrer suivi d'un
+        // `MX2` injoignable nomme `MX1`, et la ligne doit dire que la tournée en
+        // a compté deux.
+        retenue.candidats = candidats;
         (issue, retenue)
     }
 
@@ -728,7 +736,8 @@ impl Relay {
             (ams_mtasts::Mode::Enforce, false) => Consigne::Interdit,
             (ams_mtasts::Mode::Testing, permis) => {
                 if !permis {
-                    std::eprintln!(
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
                         "air-mail-server : MTA-STS en `testing` — `{hote}` n'est pas dans la \
                          politique de ce domaine, et la remise SERAIT REFUSÉE si elle passait \
                          en `enforce`. On remet tout de même."
@@ -1251,12 +1260,29 @@ fn plus_parlante(jusqu_ici: RelayOutcome, nouvelle: RelayOutcome) -> RelayOutcom
     }
 }
 
+/// Ce que la ligne de journal dira de DANE et de MTA-STS pour un hôte.
+///
+/// **L'ORDRE EST CELUI DE L'EXIGENCE APPLIQUÉE** (voir `Exigence` dans
+/// `send_rapporte`) : un `TLSA` utilisable l'emporte sur tout ; sinon MTA-STS
+/// en `enforce` l'emporte sur un jeu `TLSA` inutilisable, parce que c'est sa
+/// vérification WebPKI qui gouverne alors la poignée de main.
+fn politique_de(dane: bool, tlsa_inutilisable: bool, sts: Consigne) -> Politique {
+    match (dane, sts, tlsa_inutilisable) {
+        (true, _, _) => Politique::Dane,
+        (false, Consigne::Exige, _) => Politique::MtaSts,
+        (false, Consigne::Interdit, _) => Politique::MtaStsHorsPolitique,
+        (false, Consigne::Aucune, true) => Politique::DaneInutilisable,
+        (false, Consigne::Aucune, false) => Politique::Aucune,
+    }
+}
+
 /// Fait de `nouvelle` l'issue courante si elle est plus parlante, et garde
 /// l'hôte qui va avec.
 ///
 /// **À RANG ÉGAL, L'ISSUE RESTE ET L'HÔTE CHANGE** : l'issue ne change alors pas
 /// de nature (deux injoignables, deux refus de chiffrer), et le journal nomme le
-/// dernier hôte essayé, dont `candidats` dit le rang.
+/// dernier hôte essayé. **`candidats` n'est PAS recopié ici** : la tentative
+/// porte son rang, et c'est `send_rapporte` qui pose le total sur ce qu'il rend.
 fn retenir(
     issue: &mut RelayOutcome,
     retenue: &mut Tentative,
@@ -1403,15 +1429,46 @@ async fn ecrire<S: AsyncWrite + Unpin>(flux: &mut S, octets: &[u8]) -> std::io::
 /// Dit au journal qu'un pair s'est présenté par `XABOUT` (0.2.45) — un des
 /// nôtres, d'ordinaire. Rien ne s'écrit pour qui ne s'est pas présenté : la
 /// remise, elle, se dit dans sa propre ligne, écrite par la file
-/// (`Spool::reprendre`, 0.2.77).
+/// (`Spool::remettre_a`, 0.2.77).
 ///
 /// *(Jusqu'à 0.2.76, cette phrase disait déjà « la remise se dit ailleurs » ; ce
 /// n'était pas vrai : aucune ligne ne disait l'issue d'une remise sortante.)*
 fn dire_la_presentation(hote: &str, client: &SmtpClient<'_>) {
     if let Some(presentation) = client.peer_about() {
-        std::eprintln!(
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "air-mail-server : remise à {hote} — le pair se présente : {}",
             String::from_utf8_lossy(presentation)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Consigne, politique_de};
+    use crate::journal::Politique;
+
+    /// **MTA-STS EN `enforce` L'EMPORTE SUR UN `TLSA` INUTILISABLE** : c'est
+    /// lui qui gouverne la poignée de main (`Exigence::MtaSts`), et la ligne
+    /// doit le dire, avec son résultat.
+    #[test]
+    fn la_politique_dite_est_l_exigence_appliquee() {
+        assert_eq!(politique_de(true, true, Consigne::Exige), Politique::Dane);
+        assert_eq!(
+            politique_de(false, true, Consigne::Exige),
+            Politique::MtaSts
+        );
+        assert_eq!(
+            politique_de(false, true, Consigne::Interdit),
+            Politique::MtaStsHorsPolitique
+        );
+        assert_eq!(
+            politique_de(false, true, Consigne::Aucune),
+            Politique::DaneInutilisable
+        );
+        assert_eq!(
+            politique_de(false, false, Consigne::Aucune),
+            Politique::Aucune
         );
     }
 }

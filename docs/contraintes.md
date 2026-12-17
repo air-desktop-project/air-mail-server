@@ -3416,14 +3416,45 @@ ferait qu'un jour, en corrigeant l'un, on casserait l'autre.
 > version.
 >
 > Défendu par les essais unitaires de `journal.rs` (format, assainissement,
-> chaque issue), et de bout en bout par `relayhost.rs` (remise, `550`, `451`,
-> `535`, relais injoignable, et la file jusqu'au relais), `dane.rs` (DANE
-> valide, en échec, en panne), `mtasts.rs` (MTA-STS valide, deux candidats),
-> `remise.rs` (`550` d'un `MX`) et `file.rs` (deux destinataires, deux essais).
-> Chacun vérifie que ni l'objet ni le corps ni les adresses n'apparaissent.
-> **Contre-épreuve** : l'appel au journal retiré de `remettre_a`,
-> `chaque_essai_de_remise_laisse_une_ligne_sans_rien_du_message` et
-> `la_file_ecrit_une_ligne_par_remise_au_relais` échouent.
+> chaque issue) et de `relay.rs` (`la_politique_dite_est_l_exigence_appliquee`),
+> et de bout en bout par `relayhost.rs` (remise, `550`, `451`, `535`, relais
+> injoignable, et la file jusqu'au relais), `dane.rs` (DANE valide, en échec,
+> en panne, et le total des candidats), `mtasts.rs` (MTA-STS valide, deux
+> candidats), `remise.rs` (`550` d'un `MX`) et `file.rs` (deux destinataires,
+> deux essais ; une adresse sans domaine). Chacun de ces essais de bout en bout
+> vérifie que la ligne ne porte ni l'objet, ni le corps, ni une adresse — par
+> une liste de chaînes interdites, ou par l'égalité exacte de la ligne
+> (`une_panne_tlsa_se_dit_par_son_type`). Ceux du relais interdisent en plus
+> son mot de passe et l'identité du compte. Les essais du relais passent par
+> `commun::prerequis` : sous Linux, un `openssl` ou un `python3` absent les fait
+> échouer au lieu de les sauter.
+>
+> **Contre-épreuves**, chacune vue échouer puis passer :
+> - l'appel au journal retiré de `remettre_a` :
+>   `chaque_essai_de_remise_laisse_une_ligne_sans_rien_du_message` et
+>   `la_file_ecrit_une_ligne_par_remise_au_relais` échouent ;
+> - celui de la branche « adresse sans domaine » retiré :
+>   `une_adresse_sans_domaine_laisse_sa_ligne` échoue ;
+> - le total des candidats non posé par `send_rapporte` :
+>   `la_ligne_compte_tous_les_candidats_et_non_le_rang_du_retenu` échoue ;
+> - un `TLSA` inutilisable dit à la place de MTA-STS `enforce` :
+>   `la_politique_dite_est_l_exigence_appliquee` échoue.
+>
+> **Revue du 2026-12-17, dans la même version.**
+> - `(N candidats)` donnait le RANG de l'hôte retenu, et non le total de la
+>   tournée. `send_rapporte` pose désormais le total sur ce qu'il rend.
+> - La ligne disait `DANE : TLSA inutilisable` quand MTA-STS `enforce`
+>   gouvernait la poignée de main. Elle dit désormais l'exigence appliquée
+>   (`politique_de`).
+> - La ligne et les trois « … PERDU » s'écrivaient par `eprintln!`, qui panique
+>   si la sortie d'erreur est fermée — APRÈS que le pair avait accepté le
+>   message, ce qui l'aurait laissé en file pour une seconde remise. Elles
+>   passent désormais par `writeln!` sur `stderr`, dont l'échec est ignoré. Même
+>   correction pour les deux lignes de `relay.rs` (présentation `XABOUT`,
+>   MTA-STS `testing`).
+> - La règle « rien que le pair ait écrit » ne nommait que le nom du compte
+>   comme exception. Elle nomme désormais aussi le domaine du destinataire et le
+>   nom du `MX`, tous deux assainis.
 >
 > **Ce qui n'est pas couvert** : la ligne n'est pas reliée à la ligne de la
 > session qui a accepté le message (pas d'identifiant commun) ; le mode

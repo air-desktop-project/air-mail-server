@@ -716,3 +716,50 @@ async fn chaque_essai_de_remise_laisse_une_ligne_sans_rien_du_message() {
         }
     }
 }
+
+/// **UNE ADRESSE SANS DOMAINE LAISSE SA LIGNE**, alors que rien n'est tenté :
+/// pas de domaine, donc pas de serveur à joindre. La remise est abandonnée
+/// (`5.1.3`), et le journal le dit.
+///
+/// Contre-épreuve : sans l'appel au journal de cette branche de
+/// `Spool::remettre_a`, le recueil reste vide et cet essai échoue.
+#[tokio::test(flavor = "multi_thread")]
+async fn une_adresse_sans_domaine_laisse_sa_ligne() {
+    let (spool, dossier) = file(Backoff::DEFAULT);
+    let (journal, lignes) = recueil();
+    let spool = spool.with_journal(journal);
+    spool
+        .deposer(
+            "jean@nous.test",
+            &[String::from("sansdomaine")],
+            &[],
+            "",
+            MESSAGE,
+            1_000,
+        )
+        .expect("déposé : l'enveloppe ne juge pas la forme d'une adresse");
+    let identifiant = noms(dossier.chemin())
+        .iter()
+        .find_map(|nom| nom.strip_suffix(".enveloppe").map(String::from))
+        .expect("une enveloppe");
+
+    let cahier = Cahier::default();
+    let compte = spool.parcourir(&remetteur(), &cahier, 1_000).await;
+    assert_eq!(compte.bounced, 1, "{compte:?}");
+
+    let lignes = lignes.lock().expect("verrou").clone();
+    assert_eq!(lignes.len(), 1, "{lignes:?}");
+    let ligne = lignes.first().expect("une ligne");
+    let debut = format!(
+        "REMISE {identifiant} essai 1, destinataire 1/1 @ — MX (aucun hôte retenu), \
+         sans connexion, ni DANE ni MTA-STS, sans code, adresse sans domaine (définitif), "
+    );
+    assert!(ligne.starts_with(&debut), "{debut} manque : {ligne}");
+    assert!(ligne.ends_with(" ms"), "{ligne}");
+    for interdit in ["sansdomaine", "bonjour", "un corps", "Subject", "jean"] {
+        assert!(
+            !ligne.contains(interdit),
+            "`{interdit}` est au journal : {ligne}"
+        );
+    }
+}

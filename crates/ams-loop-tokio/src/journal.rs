@@ -24,9 +24,16 @@
 //!   d'exploitation dit QUI s'est connecté et CE QU'IL A OBTENU ; il n'est pas
 //!   une copie du courrier, et le laisser le devenir ferait des sauvegardes de
 //!   `journald` un second magasin de messages que personne n'a décidé.
-//! - **Rien que le pair ait écrit**, à une exception près : le nom du compte,
-//!   et seulement APRÈS que la politique l'a reconnu et canonisé. Recopier au
-//!   journal ce qu'un inconnu a tapé y laisserait écrire n'importe quoi.
+//! - **Rien que le pair ait écrit**, à trois exceptions près, toutes
+//!   ASSAINIES à l'ASCII imprimable avant d'être écrites :
+//!   - le nom du compte, et seulement APRÈS que la politique l'a reconnu et
+//!     canonisé ;
+//!   - le DOMAINE du destinataire d'une remise sortante (0.2.77), écrit par le
+//!     déposant dans l'enveloppe — le domaine seul, jamais l'adresse ;
+//!   - le nom du `MX` joint (0.2.77), qui vient du DNS, donc d'un tiers.
+//!
+//!   Recopier au journal ce qu'un inconnu a tapé, sans l'assainir, y laisserait
+//!   écrire n'importe quoi.
 //!
 //! # LE NOM DU COMPTE EST ASSAINI AVANT D'ÊTRE ÉCRIT
 //!
@@ -253,8 +260,8 @@ pub enum Politique {
 ///
 /// [`crate::Relay::send_rapporte`] la remplit. Quand une tournée essaie plusieurs
 /// hôtes, c'est celui dont l'issue est RENDUE qui est retenu — à rang égal
-/// d'issue, le dernier essayé —, et `candidats` dit combien la tournée en a
-/// comptés.
+/// d'issue, le dernier essayé. `candidats` est alors le TOTAL de la tournée, et
+/// non le rang de l'hôte retenu : `send_rapporte` le pose sur ce qu'il rend.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tentative {
     /// La remise est-elle partie par le relais de sortie ?
@@ -277,7 +284,9 @@ pub struct Tentative {
     pub politique: Politique,
     /// Le code de la DERNIÈRE réponse lue de cet hôte, quelle qu'elle soit.
     pub dernier_code: Option<u16>,
-    /// Combien de candidats la tournée a comptés (voir `CANDIDATS_MAX`).
+    /// Combien de candidats la tournée a comptés en tout (voir `CANDIDATS_MAX`),
+    /// et non le rang de l'hôte retenu. Pendant la tournée, une tentative y
+    /// porte son rang ; `send_rapporte` y pose le total avant de la rendre.
     pub candidats: usize,
 }
 

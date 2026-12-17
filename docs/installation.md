@@ -965,7 +965,7 @@ au `MX` :
 ```
 air-mail-server : REMISE 19b2c4e1a-5f3a2c essai 1, destinataire 1/1 @ailleurs.test — relais smtp.resend.com [192.0.2.10:465], TLS1.3 (TLS13_AES_256_GCM_SHA384), DANE et MTA-STS sans objet (relais), code 250, remis, 412 ms
 air-mail-server : REMISE 19b2c4e1a-5f3a2d essai 1, destinataire 1/2 @eux.test — MX mx.eux.test [192.0.2.25:25], TLS1.3 (TLS13_AES_128_GCM_SHA256), DANE valide, code 250, remis, 238 ms
-air-mail-server : REMISE 19b2c4e1a-5f3a2d essai 1, destinataire 2/2 @eux.test — MX mx.eux.test [192.0.2.25:25], EN CLAIR, ni DANE ni MTA-STS, code 550 5.1.1, refusé (définitif), 97 ms
+air-mail-server : REMISE 19b2c4e1a-5f3a2d essai 1, destinataire 2/2 @eux.test — MX mx.eux.test [192.0.2.25:25], TLS1.3 (TLS13_AES_128_GCM_SHA256), DANE valide, code 550 5.1.1, refusé (définitif), 97 ms
 air-mail-server : REMISE 19b2c4e1a-5f3a2e essai 3, destinataire 1/1 @loin.test — MX mx2.loin.test [192.0.2.40:25] (2 candidats), sans connexion, ni DANE ni MTA-STS, sans code, injoignable (ajourné), 10004 ms
 ```
 
@@ -979,7 +979,9 @@ que **DANE ou MTA-STS** a donné (`DANE valide`, `DANE en échec`, `DANE en pann
 
 - **Quand la tournée essaie plusieurs hôtes**, la ligne nomme celui dont
   l'issue a été retenue (à issue égale, le dernier essayé), et `(N candidats)`
-  dit combien la tournée en a comptés.
+  dit combien la tournée en a comptés **en tout** — hôtes écartés sans
+  connexion compris. Un `MX1` qui refuse de chiffrer suivi d'un `MX2`
+  injoignable donne une ligne qui nomme `MX1`, avec `(2 candidats)`.
 - **Le code n'est écrit que s'il est le résultat** : celui de la réponse finale
   pour une remise, celui du refus pour un refus, ou le dernier code `4yz`/`5yz`
   lu (un `535` à `AUTH`, par exemple). Un `220` suivi d'une poignée de main
@@ -1060,10 +1062,14 @@ déposant d'une faute qui n'est pas la sienne.
   d'exploitation dit QUI s'est connecté et CE QU'IL A OBTENU. Le laisser devenir
   une copie du courrier ferait des sauvegardes de `journald` un second magasin
   de messages que personne n'a décidé.
-- **Rien que le pair ait écrit**, à une exception : le nom du compte, et
-  seulement APRÈS que la politique l'a reconnu et canonisé. Il est en outre
-  filtré à l'ASCII imprimable — un octet de contrôle y couperait la ligne en
-  deux, et une fausse ligne se lit comme une vraie.
+- **Rien que le pair ait écrit**, à trois exceptions, toutes filtrées à
+  l'ASCII imprimable — un octet de contrôle y couperait la ligne en deux, et une
+  fausse ligne se lit comme une vraie :
+  - le nom du compte, et seulement APRÈS que la politique l'a reconnu et
+    canonisé ;
+  - le **domaine** du destinataire d'une remise sortante (0.2.77), écrit par le
+    déposant — le domaine seul, jamais l'adresse ;
+  - le **nom du `MX`** joint (0.2.77), qui vient du DNS, donc d'un tiers.
 - **Rien d'un pair banni.** Il n'a rien reçu, pas même une bannière ; consigner
   chacune de ses tentatives donnerait à qui frappe le moyen de remplir le disque
   de celui qui l'a banni.

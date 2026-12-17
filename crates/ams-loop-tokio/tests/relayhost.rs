@@ -399,7 +399,15 @@ fn ligne_de(issue: &RelayOutcome, tentative: &ams_loop_tokio::journal::Tentative
 
 /// Ni l'objet, ni le corps, ni une adresse d'enveloppe.
 fn rien_du_message(ligne: &str) {
-    for interdit in ["par le relais", "Bonjour", "Subject", "marie", "jean@"] {
+    // `secret` est le mot de passe au relais, `jean` l'identité du compte.
+    for interdit in [
+        "par le relais",
+        "Bonjour",
+        "Subject",
+        "marie",
+        "jean",
+        "secret",
+    ] {
         assert!(
             !ligne.contains(interdit),
             "`{interdit}` est au journal : {ligne}"
@@ -411,8 +419,16 @@ fn rien_du_message(ligne: &str) {
 async fn remettre_par(
     mode: &str,
 ) -> Option<(RelayOutcome, ams_loop_tokio::journal::Tentative, u16)> {
-    let atelier = materiel(&std::format!("ligne-{mode}"), "relais.essai.test")?;
-    let (port, mut enfant) = relais(&atelier, mode)?;
+    // **SOUS LINUX, UN PRÉREQUIS QUI MANQUE FAIT ÉCHOUER** au lieu de sauter
+    // l'essai en silence (`commun::prerequis`).
+    let atelier = commun::prerequis(
+        materiel(&std::format!("ligne-{mode}"), "relais.essai.test"),
+        "`openssl` n'a pas su fabriquer le certificat du relais",
+    )?;
+    let (port, mut enfant) = commun::prerequis(
+        relais(&atelier, mode),
+        "le relais d'épreuve (`python3`) n'a pas démarré",
+    )?;
     let dns = resolveur_courrier_signe(zone(), false).await;
     let remetteur = remetteur(dns).with_relayhost(hote(&atelier, port, "secret"));
     let destinataires = std::vec![std::string::String::from("marie@ailleurs.test")];
@@ -486,6 +502,7 @@ async fn un_mot_de_passe_refuse_laisse_le_code_qui_a_tout_arrete() {
         ligne.contains(", code 535, authentification au relais refusée (ajourné),"),
         "{ligne}"
     );
+    rien_du_message(&ligne);
 }
 
 /// **UN RELAIS QUI NE RÉPOND PAS EST NOMMÉ** : c'est lui qu'on cherchait.
@@ -517,10 +534,11 @@ async fn un_relais_injoignable_laisse_sa_ligne() {
         ligne.contains(", sans code, injoignable (ajourné),"),
         "{ligne}"
     );
+    rien_du_message(&ligne);
 }
 
 /// **LA RÉÉMISSION ÉCRIT LA LIGNE**, et c'est la contre-épreuve : sans
-/// l'appel au journal dans `Spool::reprendre`, rien n'est recueilli et cet
+/// l'appel au journal dans `Spool::remettre_a`, rien n'est recueilli et cet
 /// essai échoue.
 ///
 /// C'est le chemin d'onyx — soumis, déposé en file, remis par le relais — en

@@ -35,6 +35,7 @@
 //! paierait en rapports faux. Le jour où `RelayOutcome` nommera les refusés,
 //! le groupement redeviendra possible sans rien perdre.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString as _};
 use std::sync::Arc;
@@ -162,7 +163,13 @@ impl JournalDeRemise {
 
 impl Default for JournalDeRemise {
     fn default() -> Self {
-        Self::new(|ligne| std::eprintln!("air-mail-server : {ligne}"))
+        // **PAS D'`eprintln!`** : il panique si la sortie d'erreur est fermée
+        // (`EPIPE`), et cette ligne s'écrit APRÈS que le pair a accepté le
+        // message. Une panique ici laisserait l'entrée en file, et le message
+        // repartirait une seconde fois. Une ligne perdue vaut mieux.
+        Self::new(|ligne| {
+            let _ = writeln!(std::io::stderr().lock(), "air-mail-server : {ligne}");
+        })
     }
 }
 
@@ -487,7 +494,8 @@ impl Spool {
             )
         {
             compte.reports_lost = compte.reports_lost.saturating_add(1);
-            std::eprintln!(
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "air-mail-server : AVIS DE RETARD PERDU pour `{}` — le message attend \
                  toujours, et son expéditeur ne le saura pas",
                 enveloppe.return_path
@@ -510,7 +518,8 @@ impl Spool {
             )
         {
             compte.reports_lost = compte.reports_lost.saturating_add(1);
-            std::eprintln!(
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "air-mail-server : RAPPORT DE REMISE PERDU pour `{}` — le message est bien \
                  parti, et son expéditeur ne le saura pas",
                 enveloppe.return_path
@@ -596,7 +605,8 @@ impl Spool {
                         // bien qu'une supervision voyait un abandon proprement
                         // rapporté là où personne n'avait rien reçu.
                         compte.reports_lost = compte.reports_lost.saturating_add(1);
-                        std::eprintln!(
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
                             "air-mail-server : RAPPORT DE NON-REMISE PERDU pour `{}` — le \
                              message est abandonné, et son expéditeur ne le saura pas",
                             enveloppe.return_path

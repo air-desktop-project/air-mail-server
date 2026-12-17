@@ -1306,3 +1306,47 @@ async fn une_panne_tlsa_se_dit_par_son_type() {
          DANE en panne (dnssec-invalid), sans code, injoignable (ajourné), 3 ms"
     );
 }
+
+/// **`(N candidats)` EST LE TOTAL DE LA TOURNÉE, ET NON LE RANG DE L'HÔTE
+/// NOMMÉ.** `mx1` refuse de chiffrer (son `TLSA` ne correspond à rien), puis
+/// `mx2` est en panne `TLSA`. L'issue rendue est celle de `mx1`, la plus
+/// parlante, et la ligne le nomme — mais la tournée a compté deux candidats.
+///
+/// Contre-épreuve : sans le total posé par `send_rapporte`, la tentative de
+/// `mx1` garde son rang, 1, et la ligne ne dit aucun candidat.
+#[tokio::test]
+async fn la_ligne_compte_tous_les_candidats_et_non_le_rang_du_retenu() {
+    let Some(atelier) = materiel("dane-ligne-total") else {
+        return;
+    };
+    let Some((port, _, _)) = deux_serveurs(
+        Some(Arc::clone(&atelier.tls)),
+        Some(Arc::clone(&atelier.tls)),
+    )
+    .await
+    else {
+        return;
+    };
+    let dns = resolveur_courrier_signe(
+        zone_deux_mx(
+            Some(Enregistrement::Tlsa(tlsa_qui_ne_correspond_a_rien())),
+            Some(Enregistrement::TlsaEnPanne),
+        ),
+        true,
+    )
+    .await;
+    let destinataires = std::vec![String::from("marie@example.com")];
+    let (issue, tentative) = remetteur(dns, port)
+        .send_rapporte("eux.test", &message(&destinataires))
+        .await;
+    assert_eq!(issue, RelayOutcome::NoEncryption);
+    let ligne = ligne_de(&issue, &tentative);
+    assert!(
+        ligne.contains(&std::format!(
+            "— MX mx1.eux.test [127.0.0.2:{port}] (2 candidats), "
+        )),
+        "{ligne}"
+    );
+    assert!(ligne.contains(", DANE en échec, "), "{ligne}");
+    rien_du_message(&ligne);
+}
