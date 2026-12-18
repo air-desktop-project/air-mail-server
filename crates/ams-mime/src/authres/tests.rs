@@ -962,3 +962,47 @@ fn une_coupure_dans_le_compte_est_refusee_a_toutes_les_tailles() {
     let mut place = std::vec![0_u8; entier];
     assert!(write_authres(&mut place, &authentification).is_ok());
 }
+
+/// **UN `From:` SANS DOMAINE SE RAPPORTE PAR LE RÉSULTAT SEUL** (0.2.78, M1).
+///
+/// Un `From:` ambigu, multiple ou illisible n'a livré aucun domaine : DMARC rend
+/// `permerror`, et §2.2 de RFC 8601 admet un résultat sans propriété. Un
+/// `header.from=` vide ne serait pas un en-tête valable — et n'en écrire aucun
+/// taisait que le message n'a pas pu être jugé.
+#[test]
+fn un_from_sans_domaine_s_ecrit_par_le_resultat_seul() {
+    let entete = composer(&Authentication {
+        serv_id: NOUS,
+        spf: None,
+        dkim: &[],
+        dmarc: Some((DmarcResult::PermError, b"")),
+        auth: None,
+    });
+    assert_eq!(
+        entete,
+        "Authentication-Results: mail.nous.test;\r\n\tdmarc=permerror\r\n"
+    );
+    // Un autre résultat sans domaine ne dirait pas QUI a été jugé : refusé.
+    let mut place = [0_u8; 512];
+    for resultat in [
+        DmarcResult::Pass,
+        DmarcResult::Fail,
+        DmarcResult::None,
+        DmarcResult::TempError,
+    ] {
+        assert_eq!(
+            write_authres(
+                &mut place,
+                &Authentication {
+                    serv_id: NOUS,
+                    spf: None,
+                    dkim: &[],
+                    dmarc: Some((resultat, b"")),
+                    auth: None,
+                }
+            ),
+            Err(Error::NotPrintable),
+            "{resultat:?}"
+        );
+    }
+}

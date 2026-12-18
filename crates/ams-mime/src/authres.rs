@@ -187,6 +187,10 @@ pub struct Authentication<'a, 'd> {
     /// Ce que chaque signature a rendu.
     pub dkim: &'d [DkimSeen<'a>],
     /// Ce que DMARC a rendu, et pour le domaine de quel `From:`.
+    ///
+    /// Un domaine VIDE écrit le résultat seul, sans `header.from` — en
+    /// [`DmarcResult::PermError`] seulement : c'est le cas d'un `From:` dont on
+    /// n'a pu tirer aucun domaine. Avec tout autre résultat, il est refusé.
     pub dmarc: Option<(DmarcResult, &'a [u8])>,
     /// Le compte qui s'est authentifié en SMTP, s'il y en a un (§2.7.4).
     ///
@@ -272,7 +276,12 @@ pub fn write_authres<'b>(
     {
         return Err(Error::NotPrintable);
     }
-    if let Some((_, domaine)) = authentication.dmarc
+    // UN `From:` QUI NE LIVRE PAS DE DOMAINE se rapporte par le résultat seul :
+    // c'est le même cas, prévu par §2.2, qu'une signature sans propriétés.
+    // **Et seulement en `permerror`** : un `pass` ou un `fail` sans le domaine
+    // jugé ne dirait pas QUI a passé ou échoué.
+    if let Some((resultat, domaine)) = authentication.dmarc
+        && !(domaine.is_empty() && resultat == DmarcResult::PermError)
         && !jeton_recevable(domaine)
     {
         return Err(Error::NotPrintable);
@@ -329,8 +338,14 @@ pub fn write_authres<'b>(
     if let Some((resultat, domaine)) = authentication.dmarc {
         ecrits = pousser(sortie, ecrits, b";\r\n\tdmarc=")?;
         ecrits = pousser(sortie, ecrits, resultat.name().as_bytes())?;
-        ecrits = pousser(sortie, ecrits, b" header.from=")?;
-        ecrits = pousser(sortie, ecrits, domaine)?;
+        // **LE RÉSULTAT SEUL, quand le `From:` n'a livré aucun domaine** —
+        // ambigu, multiple ou illisible (0.2.78, M1). `dmarc=permerror` dit
+        // alors que le message n'a pas pu être jugé ; un `header.from=` vide
+        // ne serait pas un en-tête valable, et en inventer un serait pire.
+        if !domaine.is_empty() {
+            ecrits = pousser(sortie, ecrits, b" header.from=")?;
+            ecrits = pousser(sortie, ecrits, domaine)?;
+        }
     }
     ecrits = pousser(sortie, ecrits, b"\r\n")?;
     sortie.get(..ecrits).ok_or(Error::BufferTooSmall)

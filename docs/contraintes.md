@@ -1978,6 +1978,176 @@ endroit ne sert personne. Éprouvé jusqu'au binaire : un message dont le `From:
 dit `banque.test` et dont rien ne s'aligne reçoit son 550 et n'est pas remis ;
 le message aligné qui suit passe.
 
+> **0.2.78 (2026-12-17) — un `From:` ambigu n'est plus jugé sur un autre domaine
+> que celui affiché (revue de sécurité, défaut M1).** Sur
+> `From: <victime@banque.test>pirate@attaquant.test>`, `sole_address` prenait le
+> premier `<` et le dernier `>` : DMARC évaluait `attaquant.test` — qu'un
+> attaquant peut signer et aligner —, pendant que l'`ENVELOPE` d'IMAP et le JSON
+> des clients, qui s'arrêtaient au premier `>`, montraient `victime@banque.test`.
+> Une seule fonction délimite désormais l'adresse pour les trois lecteurs
+> (`address::delimiter_adresse`) ; elle REFUSE ce qu'elle ne sait pas délimiter
+> sans ambiguïté — texte après le `>`, second chevron, `<` dans l'adresse, `>` ou
+> `)` égarés, chevron, chaîne ou commentaire jamais fermés, deux arobases hors
+> chaîne, groupe. L'affichage rend alors l'élément ENTIER comme adresse, sans
+> nom. Un guillemet ou une contre-oblique dans le domaine font aussi refuser
+> (`victime@ban"q"ue.test` : un client qui défait les guillemets montre
+> `banque.test`, que DMARC n'aurait pas cherché), et l'`ENVELOPE` ne défait plus
+> les guillemets de l'hôte.
+>
+> **Un refus n'est PAS une sortie de DMARC.** La première écriture de 0.2.78
+> (`799ad9c5`) tenait tout refus pour un `From:` inutilisable, remis sans
+> politique : des formes que la 0.2.77 jugeait sur `banque.test` et refusait
+> sous `p=reject` — `Banque: victime@banque.test`, `Banque <victime@banque.test>
+> x`, `victime@banque.test )` — passaient. Elle affirmait aussi que l'affichage
+> ne montrait jamais nette une adresse que DMARC n'avait pas jugée, ce qui était
+> faux : `amis: victime@banque.test;`, `victime@banque.test, x@y.test`, un
+> domaine plié ou suivi d'une U+00A0, deux champs `From:` s'affichent comme la
+> banque (revue du 2026-12-17). Désormais, le vérificateur (`ams-loop-tokio`,
+> `dmarc.rs`) juge CHAQUE domaine qu'il lit dans les champs `From:`, selon les
+> règles exactes ci-dessous, et retient le résultat le plus sévère — un seul
+> `p=reject` désigné suffit à refuser, comme §6.6.1 de RFC 7489 le prévoit pour
+> plusieurs auteurs. **Cela change aussi le sort d'un `From:` honnête à
+> plusieurs auteurs** (`joe@example.com, marie@example.net`, ou deux champs
+> `From:`) : jusqu'à 0.2.77 il était remis sans politique ; il est désormais
+> refusé si l'un des domaines publie `p=reject` et que rien ne s'aligne sur lui
+> — sans quoi ajouter un second auteur suffisait à sortir de `p=reject`. Un
+> essai différentiel vérifie, forme par forme, que rien n'est jugé plus
+> clémentement qu'en 0.2.77 (`tests/dmarc_from_ambigu.rs`).
+>
+> **La valeur entière, et non les adresses qu'on en découpe** (seconde revue,
+> sur `751381d9`). La deuxième écriture lisait les adresses que
+> `named_addresses` rend ; or celui-ci saute le nom d'un groupe, et
+> `Banque <victime@banque.test>:x@attaquant.test;` était jugé sur
+> `attaquant.test`, `Banque <victime@banque.test>:;` ne l'était sur rien. On lit
+> désormais le domaine qui suit CHAQUE `@` ASCII — et chaque `＠` (U+FF20) —
+> de la valeur, guillemets compris, sous trois formes : **dépliée** (CR et LF
+> ôtés, blancs gardés : un blanc termine le domaine, et
+> `"victime@banque.test Service client"` se lit `banque.test`) ; **sans
+> blancs** (commentaires gardés : ce qu'un commentaire porte se lit, et
+> `banque.\r\n test` se recolle) ; **sans commentaires** (`banque(x).test` se
+> lit `banque.test`). Chaque forme est lue telle quelle — le domaine s'arrête
+> au premier octet non ASCII — puis REPLIÉE : U+FF01 à U+FF5E ramenés à
+> l'ASCII, U+3002 et U+FF61 à `.`, tout autre caractère non ASCII, tout octet
+> qui n'est pas de l'UTF-8 valide et les contrôles ASCII ÔTÉS — sauf la
+> tabulation, gardée comme le blanc
+> (`victime@\u{200b}banque.test` et `victime@ｂａｎｑｕｅ.test` se lisent
+> `banque.test`). Si la valeur porte un `=?`, sa forme DÉCODÉE (RFC 2047) se
+> lit de la même façon : `=?utf-8?q?victime=40banque.test?=` se juge sur
+> `banque.test`. Le domaine lu est fait de lettres, chiffres, `-`, `_` et `.`,
+> guillemets et contre-obliques traversés, en minuscules, points de tête et de
+> fin ôtés. Le prix, accepté : un nom d'affichage ou un commentaire qui
+> portent une arobase font juger un domaine de plus — `"a@b"@d.test` fait
+> juger `b`, `Jean <jean@d.test> (via liste@x.org)` fait juger `x.org` —, et
+> un domaine plié fait aussi juger son début (`banque`). Un domaine de plus ne
+> rend jamais plus clément.
+>
+> **L'adresse garde sa politique ; le reste est plafonné à `quarantine`**
+> (troisième revue, sur `a496d5bb`). Un domaine lu dans l'ADRESSE — ce que
+> `named_addresses` délimite (commentaires ôtés), ou l'intérieur d'un `<…>`
+> hors chaîne citée et hors commentaire — est jugé sous sa politique entière.
+> Un domaine lu SEULEMENT ailleurs (nom d'affichage, commentaire, nom de
+> groupe sans `<…>`, mot encodé) voit un `p=reject` ramené à `quarantine` :
+> `"'jean@yahoo.fr' via Liste" <liste@d.test>` est mis de côté, pas refusé,
+> alors que `Jean <jean@yahoo.fr>` l'est. Les formes que la 0.2.77 jugeait sur
+> la banque restent jugées sous `p=reject` — le différentiel l'exige : dans
+> `Banque <victime@banque.test>:x@attaquant.test;`, la banque est dans un
+> `<…>`. « Refusées » veut dire `policy = reject` désigné : le refus EFFECTIF
+> (`550`) n'a lieu que si ce serveur oppose ses refus (`enforce`) ; en
+> observation, rien n'est refusé. **En observation AVEC un dossier de
+> quarantaine, un domaine plafonné va EN QUARANTAINE dès le déploiement**,
+> puisque la quarantaine ne dépend pas d'`enforce` : les messages des listes
+> qui écrivent `"'jean@yahoo.fr' via Liste" <liste@…>` y iront si `yahoo.fr`
+> publie `p=reject` ou `p=quarantine` et que rien ne s'aligne sur lui.
+>
+> **L'en-tête se lit deux fois.** `Message::parse` refuse un LF nu, une ligne de
+> plus de 998 octets, plus de 1024 champs, et la forme `obs-from` (`From :`,
+> §4.5.1 de RFC 5322) — que des clients et des passerelles réels envoient. Une
+> seconde lecture, TOLÉRANTE, retrouve leurs `From:` : toute ligne physique
+> finit au LF, nu ou non ; une ligne qui commence par un blanc continue la
+> précédente, et les lignes LOGIQUES sont recomposées avant de lire le nom
+> (`From\r\n : …` se lit) ; le nom se compare sans casse et sans blancs de
+> fin. Les domaines des deux lectures s'ajoutent. Ces messages sont donc jugés
+> normalement. **Un en-tête de plus de 256 Kio, lui, n'est pas retrouvé** : le
+> tampon qui le retient pour DKIM et DMARC est VIDÉ quand il déborde
+> (`ENTETES_MAX`, `dkim.rs`), le vérificateur reçoit un en-tête vide, et le
+> message est traité comme illisible (paragraphe suivant).
+>
+> **Fermé par défaut.** Un `From:` présent d'où AUCUN domaine ne se lit
+> (`Banque`, `undisclosed-recipients:;`, `From:` vide), ou un en-tête que
+> `Message::parse` refuse et où aucun domaine d'auteur ne se lit (dont l'en-tête
+> vidé au-delà de 256 Kio), ne va plus dans la boîte de réception : la trace
+> écrit `dmarc=permerror` sans `header.from`, et une QUARANTAINE est désignée.
+> Si un dossier de quarantaine est configuré (`--dmarc-quarantine-folder`), le
+> message y va — en observation aussi, puisque la quarantaine ne dépend pas
+> d'`enforce`. Faute de dossier, il est REFUSÉ (`550`) si ce serveur oppose ses
+> refus, et seulement en observation sans dossier il est remis, marqué. La
+> quarantaine plutôt que le refus, parce que ces formes viennent aussi
+> d'émetteurs honnêtes — un robot qui écrit `From: root`, une passerelle mal
+> faite — et qu'un message mis de côté se retrouve, un message refusé non. Seul
+> un message SANS champ `From:` (dans un en-tête lisible) reste remis sans
+> politique, marqué `permerror` (décision du BDFL, 2026-12-17).
+>
+> **Les bornes.** Au plus 8 domaines distincts sont jugés (`DOMAINES_JUGES_MAX`),
+> chacun par une ou deux questions `TXT` posées l'une après l'autre : seize au
+> plus par message. La collecte S'ARRÊTE au neuvième domaine distinct : un
+> `From:` de 187 Kio porteur de 46 656 domaines coûtait 5,7 s de calcul
+> synchrone par message dans la boucle tokio (seconde revue, D1) ; il ne coûte
+> plus qu'une lecture, linéaire, et un essai le vérifie en comptant les octets
+> lus. Au-delà de la borne, le message reçoit `reject` désigné sans qu'aucun
+> domaine soit jugé, et donc sans rapport agrégé ; en observation (`enforce`
+> faux), rien n'est opposé : il est remis, marqué `permerror`. Quand plusieurs
+> domaines sont jugés, le rapport agrégé ne part qu'au domaine RETENU — le plus
+> sévère, et à égalité le premier lu.
+>
+> **Laissé au lot 2, et dit ici pour ne pas être oublié** :
+> - la **route source** `<@relay.test:jean@d.test>` : la 0.2.77 la jugeait sur
+>   `d.test`, `author_domain` la refuse désormais ; elle est jugée sur
+>   `relay.test` et `d.test` par la règle ci-dessus. La lire comme §4.4 de RFC
+>   5322 (obs-route, à ignorer) reste à faire ;
+> - les **domaines EAI** (`jean@bücher.test`) : refusés par `author_domain` ;
+>   le domaine lisible se lit `b` (arrêt au non-ASCII) et `bcher.test`
+>   (traversée), qui ne publient rien. Aucune forme U-label n'est convertie en
+>   A-label ;
+> - `contient_sans_casse`, en O(n·m) : la recherche sans casse du `SEARCH` d'IMAP
+>   n'est pas linéaire, comme `decode_encoded_words` ne l'était pas (M6) ;
+> - **M2** : les mots encodés RFC 2047 en d'autres jeux que `us-ascii`, `utf-8`
+>   et `iso-8859-1` (`windows-1252`, `iso-8859-15`, `utf-16be`…) sont recopiés
+>   sans être décodés (`decode.rs`), et le domaine qu'un client y lirait ne se
+>   lit pas ;
+> - **m5** : la lecture repliée INVENTE des domaines à partir de l'EAI et des
+>   homoglyphes (`bücher.test` donne `b` et `bcher.test`, `bаnque.test` en
+>   cyrillique donne `bnque.test`) ; aucun n'est la banque, et cinq auteurs EAI
+>   suffisent à atteindre `Trop` ;
+> - `Sender:` et `Resent-From:` ne sont pas jugés quand `From:` est absent : le
+>   message est remis sans politique ;
+> - les **rebonds vers les listes** : en `enforce` et sans dossier de
+>   quarantaine, un `From:` illisible venu d'une liste est refusé, et la liste
+>   reçoit un rebond ;
+> - un **mot encodé DANS l'adresse** (`<victime@=?utf-8?q?banque.test?=>`) :
+>   sa forme décodée est lue comme hors de l'adresse, donc plafonnée ; elle
+>   devrait compter comme adresse ;
+> - des **chevrons dans un commentaire** (`(<victime@banque.test>)`) ne comptent
+>   pas comme adresse ; ils le devraient peut-être, un client pouvant les
+>   montrer ;
+> - la **déduplication des parties lues** : une même partie est relue sous
+>   chaque forme et dans les deux lectures de l'en-tête — jusqu'à 216 lectures
+>   par octet mesurées, linéaires mais coûteuses ;
+> - la **course de `main.rs`** que trahit `ams-server/tests/chiffrement.rs`
+>   (`le_registre_de_reception_consigne_ou_refuse`) : le serveur annonce
+>   « écoute sur » avant de créer le répertoire du registre de réception, et
+>   l'essai, qui le rend inaccessible dès l'annonce, échoue parfois sous charge.
+>
+> **Même version, défaut M6** : `decode_encoded_words` relançait à chaque `=?` la
+> recherche de `?=` jusqu'au bout de la valeur — `=?a?B?x` répété sur les 256 Kio
+> d'un champ coûtait 2,8 s par lecture (mesuré en `release` sur carbon, machine
+> au repos), au `SEARCH` d'IMAP comme à l'affichage d'un nom. Le texte d'un mot
+> encodé s'arrête maintenant au premier `?` ou au premier blanc (§2 de RFC 2047
+> n'en admet aucun) : le coût est linéaire — de 1,6 à 2,3 ms sur la même entrée,
+> sous une charge de 3 —, et un essai le vérifie en comptant les octets lus, non
+> au chronomètre. Le résultat est identique sur toute entrée valide ; seul change
+> un texte qui porte un `?` nu, comme `=?utf-8?Q?a?b?=`, désormais rendu tel quel
+> (§6.3).
+
 ### La quarantaine, depuis le 2026-09-02
 
 `p=quarantine` demande de traiter le message comme suspect. Il a maintenant un

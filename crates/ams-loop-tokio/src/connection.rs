@@ -1595,10 +1595,6 @@ where
             }
             let resultat = verificateur.verdict(lecture.headers(), &authentifies).await;
             etat.faits.resume.dmarc = compter_dmarc(etat.faits.resume.dmarc, &resultat);
-            // C'EST ICI, ET SEULEMENT ICI, QU'UN MESSAGE EST REFUSÉ POUR CE
-            // QU'IL PRÉTEND ÊTRE. La quarantaine, elle, REMET : elle déplace le
-            // message, elle ne le jette pas.
-            usurpe = resultat.applies && resultat.policy == DmarcPolicy::Reject;
             // **LA QUARANTAINE NE DÉPEND PAS DE `enforce`**, qui gouverne le
             // refus d'un `p=reject` — c'est-à-dire ce qui se perd si l'on se
             // trompe. Mettre de côté ne perd rien : le message est remis, dans
@@ -1609,6 +1605,20 @@ where
             let ecarte = resultat.designated
                 && resultat.policy == DmarcPolicy::Quarantine
                 && delivery.quarantine();
+            // C'EST ICI, ET SEULEMENT ICI, QU'UN MESSAGE EST REFUSÉ POUR CE
+            // QU'IL PRÉTEND ÊTRE. La quarantaine, elle, REMET : elle déplace le
+            // message, elle ne le jette pas.
+            //
+            // **UN `From:` ILLISIBLE N'ENTRE PAS DANS LA BOÎTE DE RÉCEPTION**
+            // (0.2.78, P1) : il est mis en quarantaine s'il y a un dossier pour
+            // l'y mettre — en observation aussi ; faute de dossier, il est
+            // refusé si ce serveur oppose, et remis, marqué `permerror`, en
+            // observation.
+            let illisible_non_ecarte = resultat.verdict == DmarcVerdict::Unusable
+                && resultat.policy == DmarcPolicy::Quarantine
+                && !ecarte;
+            usurpe = resultat.applies
+                && (resultat.policy == DmarcPolicy::Reject || illisible_non_ecarte);
             dmarc_registre = resultat
                 .report
                 .as_ref()
@@ -1631,10 +1641,20 @@ where
             // C'est le VERDICT qu'on lit, et non `applies` : en observation,
             // rien ne s'applique, et écrire `dmarc=pass` sur un message qui
             // échoue en ferait un en-tête qui ment.
-            dmarc_vu = resultat
-                .report
-                .as_ref()
-                .map(|_| (resultat_dmarc(resultat.verdict), resultat.domain.clone()));
+            //
+            // **UN `From:` INUTILISABLE SE DIT AUSSI** (0.2.78) : aucun domaine
+            // ne s'y lit (un `From:` ambigu qui en laisse lire un est jugé sur
+            // tous, voir `DmarcChecker::verdict`). Ne rien écrire laissait un
+            // lecteur — un filtre, un client — sans un mot là où le message n'a
+            // PAS pu être jugé. `dmarc=permerror`, sans `header.from`, le dit ;
+            // ce n'est jamais un `pass`.
+            dmarc_vu = match resultat.verdict {
+                DmarcVerdict::Unusable => Some((ams_mime::DmarcResult::PermError, String::new())),
+                _ => resultat
+                    .report
+                    .as_ref()
+                    .map(|_| (resultat_dmarc(resultat.verdict), resultat.domain.clone())),
+            };
             // ── Ce qu'on en rapportera (RFC 7489 §7.2) ──────────────────────
             //
             // On rapporte CE QU'ON A FAIT, jamais ce qui était demandé : un
