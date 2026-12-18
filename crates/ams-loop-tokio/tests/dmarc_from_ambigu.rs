@@ -64,6 +64,15 @@ fn checker(resolveur: SocketAddr) -> DmarcChecker {
     )
 }
 
+/// Un vérificateur en OBSERVATION : il juge, il n'oppose rien.
+fn observateur(resolveur: SocketAddr) -> DmarcChecker {
+    DmarcChecker::new(
+        Resolver::new(std::vec![resolveur], Duration::from_secs(2)).expect("résolveur"),
+        Arc::new(SUFFIXES.to_vec()),
+        false,
+    )
+}
+
 /// SPF et DKIM alignés sur le domaine de l'ATTAQUANT : c'est ce qu'il contrôle.
 fn aligne_sur_l_attaquant() -> Authenticated {
     Authenticated {
@@ -277,6 +286,112 @@ const FORMES: &[(&str, Juge, Juge)] = &[
     ),
 ];
 
+/// Les formes de la SECONDE revue (`751381d9`) : l'en-tête ENTIER, ce que la
+/// 0.2.77 en jugeait, ce que `751381d9` en jugeait (sonde de la revue).
+const FORMES_SECONDE_REVUE: &[(&[u8], Juge, Juge)] = &[
+    // B1-bis : une adresse dans le nom d'un groupe.
+    (
+        b"From: Banque <victime@banque.test>:x@attaquant.test;\r\n\r\n",
+        Juge::Sur("banque.test"),
+        Juge::Sur("attaquant.test"),
+    ),
+    (
+        b"From: Banque <victime@banque.test>:;\r\n\r\n",
+        Juge::Sur("banque.test"),
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: <victime@banque.test>:\r\n\r\n",
+        Juge::Sur("banque.test"),
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: \"Banque\" <victime@banque.test> :;\r\n\r\n",
+        Juge::Sur("banque.test"),
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: Banque <victime@banque.test> x:y@attaquant.test;\r\n\r\n",
+        Juge::Sur("banque.test"),
+        Juge::Sur("attaquant.test"),
+    ),
+    // Les formes « groupe » voisines.
+    (
+        b"From: victime@banque.test:;\r\n\r\n",
+        Juge::NomInconnu("banque.test:;"),
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: victime@banque.test:pirate@attaquant.test;\r\n\r\n",
+        Juge::NomInconnu("attaquant.test;"),
+        Juge::Sur("attaquant.test"),
+    ),
+    // Commentaires.
+    (
+        b"From: (\"(\") <victime@banque.test>\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: (<victime@banque.test>) pirate@attaquant.test\r\n\r\n",
+        Juge::Sur("attaquant.test"),
+        Juge::Sur("attaquant.test"),
+    ),
+    (
+        b"From: ( <victime@banque.test>\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    // Mots encodés.
+    (
+        b"From: =?utf-8?q?victime=40banque.test?=\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: <victime@=?utf-8?q?banque.test?=>\r\n\r\n",
+        Juge::NomInconnu("=?utf-8?q?banque.test?="),
+        Juge::NomInconnu("=?utf-8?q?banque.test?="),
+    ),
+    // P1 : invisibles et non-ASCII devant le domaine, pli dans le domaine.
+    (
+        b"From: Banque <victime@\xc2\xa0banque.test>\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: Banque <victime@\xe2\x80\x8bbanque.test>\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: Banque <victime@banque\r\n\t.test>\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Sur("banque.test"),
+    ),
+    // P1 : ce que le lecteur strict refuse.
+    (
+        b"From : Banque <victime@banque.test>\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    (
+        b"X: a\nb\r\nFrom: Banque <victime@banque.test>\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    (
+        b"Sender: victime@banque.test\r\nFrom: Banque\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Inutilisable,
+    ),
+    (
+        b"From: pirate@attaquant.test\r\nFrom: victime@banque.test\r\n\r\n",
+        Juge::Inutilisable,
+        Juge::Sur("banque.test"),
+    ),
+];
+
 /// Le verdict d'une version, rejoué sous les mêmes politiques.
 async fn rejouer(verificateur: &DmarcChecker, juge: Juge) -> u8 {
     match juge {
@@ -325,6 +440,36 @@ async fn aucune_forme_n_est_jugee_plus_clementement_qu_en_0_2_77() {
             maintenant.verdict
         );
         assert_ne!(maintenant.verdict, DmarcVerdict::Pass, "« {from} »");
+    }
+    let mut longue = b"X-Pad: ".to_vec();
+    longue.extend(core::iter::repeat_n(b'a', 995));
+    longue.extend_from_slice(b"\r\nFrom: Banque <victime@banque.test>\r\n\r\n");
+    let longue: &[u8] = &longue;
+    let ligne_longue = [(longue, Juge::Inutilisable, Juge::Inutilisable)];
+    for (entetes, avant, seconde) in FORMES_SECONDE_REVUE.iter().chain(&ligne_longue) {
+        let lisible = std::string::String::from_utf8_lossy(entetes);
+        let maintenant = verificateur
+            .verdict(entetes, &aligne_sur_l_attaquant())
+            .await;
+        let severite_avant = rejouer(&verificateur, *avant).await;
+        let severite_seconde = rejouer(&verificateur, *seconde).await;
+        std::println!(
+            "{lisible:?} | 0.2.77 : {} ({severite_avant}) | 751381d9 : {} ({severite_seconde}) | maintenant : {:?} sur {:?}, policy {:?}, applies {} ({})",
+            avant.dire(),
+            seconde.dire(),
+            maintenant.verdict,
+            maintenant.domain,
+            maintenant.policy,
+            maintenant.applies,
+            severite(&maintenant),
+        );
+        assert!(
+            severite(&maintenant) >= severite_avant,
+            "{lisible:?} : {:?} est plus clément que la 0.2.77",
+            maintenant.verdict
+        );
+        // Chacune de ces formes montre la banque : refusée, ou mise de côté.
+        assert!(severite(&maintenant) >= 5, "{lisible:?} : {maintenant:?}");
     }
 }
 
@@ -436,15 +581,14 @@ async fn le_domaine_juge_est_celui_que_l_affichage_montre() {
     }
 }
 
-/// **LE TÉMOIN** : un `From:` honnête de l'attaquant passe, et le nom
-/// d'affichage ne prouve rien — seul le domaine de l'ADRESSE est jugé.
+/// **LE TÉMOIN** : un `From:` honnête de l'attaquant passe ; ce qui montre la
+/// banque — adresse ou nom d'affichage — est jugé sur la banque.
 #[tokio::test]
 async fn sans_piege_le_domaine_affiche_est_celui_qu_on_juge() {
     let resolveur = resolveur_par_nom(POLITIQUES).await;
     let verificateur = checker(resolveur);
     for from in [
         "Pirate <pirate@attaquant.test>",
-        "\"<victime@banque.test>\" <pirate@attaquant.test>",
         "amis: pirate@attaquant.test;",
     ] {
         let entetes = std::format!("From: {from}\r\n\r\n");
@@ -459,6 +603,9 @@ async fn sans_piege_le_domaine_affiche_est_celui_qu_on_juge() {
         "<victime@banque.test(>)>",
         "<victime@banque.test> (pirate@attaquant.test>)",
         "\"pirate>\" <victime@banque.test>",
+        // Un nom d'affichage qui porte une adresse fait juger son domaine
+        // aussi (revue de `751381d9`) : il ne prouve rien, mais il se lit.
+        "\"<victime@banque.test>\" <pirate@attaquant.test>",
     ] {
         let entetes = std::format!("From: {from}\r\n\r\n");
         let resultat = verificateur
@@ -470,17 +617,18 @@ async fn sans_piege_le_domaine_affiche_est_celui_qu_on_juge() {
     }
 }
 
-/// **SEUL UN `From:` OÙ AUCUN DOMAINE NE SE LIT EST INUTILISABLE.**
+/// **P1 : UN `From:` D'OÙ AUCUN DOMAINE NE SE LIT EST MIS DE CÔTÉ**, et non
+/// remis : quarantaine désignée, `permerror`. Un message sans `From:` n'a pas
+/// d'auteur à juger, et reste remis.
 #[tokio::test]
-async fn sans_domaine_lisible_le_from_est_inutilisable() {
+async fn sans_domaine_lisible_le_from_est_mis_de_cote() {
     let resolveur = resolveur_par_nom(POLITIQUES).await;
     let verificateur = checker(resolveur);
     for entetes in [
         &b"From: undisclosed-recipients:;\r\n\r\n"[..],
         b"From: Banque\r\n\r\n",
         b"From: Banque <>\r\n\r\n",
-        b"Subject: sans auteur\r\n\r\n",
-        b"",
+        b"From: \r\n\r\n",
     ] {
         let resultat = verificateur
             .verdict(entetes, &aligne_sur_l_attaquant())
@@ -488,7 +636,29 @@ async fn sans_domaine_lisible_le_from_est_inutilisable() {
         let lisible = std::string::String::from_utf8_lossy(entetes);
         assert_eq!(resultat.verdict, DmarcVerdict::Unusable, "{lisible:?}");
         assert!(resultat.domain.is_empty(), "{lisible:?}");
-        assert!(!resultat.applies, "{lisible:?}");
+        assert_eq!(
+            resultat.policy,
+            ams_dmarc::Policy::Quarantine,
+            "{lisible:?}"
+        );
+        assert!(resultat.designated, "{lisible:?}");
+    }
+    let sans_auteur = verificateur
+        .verdict(b"Subject: sans auteur\r\n\r\n", &aligne_sur_l_attaquant())
+        .await;
+    assert_eq!(sans_auteur.verdict, DmarcVerdict::Unusable);
+    assert!(!sans_auteur.designated);
+    assert!(!sans_auteur.applies);
+    // Deux formes « groupe » voisines, qui montrent la banque : jugées sur elle.
+    for entetes in [
+        &b"From: Banque: <victime@banque.test>;\r\n\r\n"[..],
+        b"From: <victime@banque.test>, amis:;\r\n\r\n",
+    ] {
+        let resultat = verificateur
+            .verdict(entetes, &aligne_sur_l_attaquant())
+            .await;
+        assert_eq!(resultat.domain, "banque.test");
+        assert!(resultat.applies);
     }
 }
 
@@ -513,10 +683,13 @@ async fn trop_de_domaines_recoit_la_disposition_la_plus_severe() {
 
 // ── DANS LA BOUCLE : L'EN-TÊTE LE DIT ───────────────────────────────────────
 
-/// Une remise qui garde l'en-tête de trace.
+/// Une remise qui garde l'en-tête de trace, et qui a — ou non — un dossier de
+/// quarantaine.
 #[derive(Default)]
 struct Temoin {
     trace: Vec<u8>,
+    dossier: bool,
+    mis_de_cote: bool,
 }
 
 impl Delivery for Temoin {
@@ -525,7 +698,8 @@ impl Delivery for Temoin {
         self.trace = entete.to_vec();
     }
     fn quarantine(&mut self) -> bool {
-        false
+        self.mis_de_cote = self.dossier;
+        self.dossier
     }
     fn add_recipient(&mut self, _address: &[u8]) -> Result<(), DeliveryFailure> {
         Ok(())
@@ -544,7 +718,8 @@ impl Delivery for Temoin {
 async fn transaction(
     dmarc: DmarcChecker,
     from: &str,
-) -> (std::string::String, std::string::String) {
+    dossier: bool,
+) -> (std::string::String, std::string::String, bool) {
     let ecouteur = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
     let adresse = ecouteur.local_addr().expect("adresse");
 
@@ -562,7 +737,10 @@ async fn transaction(
             dmarc: Some(dmarc),
             reports: None,
         };
-        let mut temoin = Temoin::default();
+        let mut temoin = Temoin {
+            dossier,
+            ..Temoin::default()
+        };
         serve_connection(&mut flux, &service, NotreDomaine, &mut temoin, PAIR)
             .await
             .expect("servie");
@@ -606,6 +784,7 @@ async fn transaction(
     (
         std::string::String::from_utf8(temoin.trace).expect("ASCII"),
         ligne,
+        temoin.mis_de_cote,
     )
 }
 
@@ -614,33 +793,73 @@ async fn transaction(
 #[tokio::test]
 async fn le_cas_reproduit_est_refuse_dans_la_boucle() {
     let resolveur = resolveur_par_nom(POLITIQUES).await;
-    let (_, reponse) = transaction(
+    let (_, reponse, _) = transaction(
         checker(resolveur),
         "<victime@banque.test>pirate@attaquant.test>",
+        false,
     )
     .await;
     assert!(reponse.starts_with("550"), "{reponse}");
 }
 
-/// **UN `From:` SANS DOMAINE LISIBLE EST MARQUÉ `dmarc=permerror`** dans la
-/// trace, et remis — décision du BDFL, 2026-12-17.
+/// **P1 : UN `From:` SANS DOMAINE LISIBLE N'ENTRE PAS DANS LA BOÎTE DE
+/// RÉCEPTION.** Avec un dossier de quarantaine, il y va, marqué
+/// `dmarc=permerror` ; sans dossier, il est refusé ; en observation, il est
+/// remis, marqué.
 #[tokio::test]
-async fn un_from_sans_domaine_est_marque_permerror() {
+async fn un_from_sans_domaine_est_mis_de_cote_ou_refuse() {
     let resolveur = resolveur_par_nom(POLITIQUES).await;
-    let (trace, reponse) = transaction(checker(resolveur), "undisclosed-recipients:;").await;
+    let (trace, reponse, mis_de_cote) =
+        transaction(checker(resolveur), "undisclosed-recipients:;", true).await;
     assert!(reponse.starts_with("250"), "{reponse}");
+    assert!(mis_de_cote);
     assert!(
         trace.starts_with("Authentication-Results: mail.example.com;\r\n\tdmarc=permerror\r\n"),
         "{trace:?}"
     );
     assert!(!trace.contains("header.from"), "{trace:?}");
+
+    let (_, reponse, mis_de_cote) =
+        transaction(checker(resolveur), "undisclosed-recipients:;", false).await;
+    assert!(reponse.starts_with("550"), "{reponse}");
+    assert!(!mis_de_cote);
+
+    let (trace, reponse, mis_de_cote) =
+        transaction(observateur(resolveur), "undisclosed-recipients:;", false).await;
+    assert!(reponse.starts_with("250"), "{reponse}");
+    assert!(!mis_de_cote);
+    assert!(trace.contains("dmarc=permerror"), "{trace:?}");
+}
+
+/// **`Trop` EN OBSERVATION** : `reject` désigné, mais rien n'est opposé — le
+/// message est remis, marqué `permerror`, sans rapport.
+#[tokio::test]
+async fn trop_de_domaines_en_observation_est_remis_et_marque() {
+    let resolveur = resolveur_par_nom(POLITIQUES).await;
+    let leurres: std::vec::Vec<std::string::String> = (0..=DOMAINES_JUGES_MAX)
+        .map(|rang| std::format!("x@leurre{rang}.test"))
+        .collect();
+    let from = leurres.join(", ");
+    let entetes = std::format!("From: {from}\r\n\r\n");
+    let resultat = observateur(resolveur)
+        .verdict(entetes.as_bytes(), &aligne_sur_l_attaquant())
+        .await;
+    assert_eq!(resultat.verdict, DmarcVerdict::Unusable);
+    assert_eq!(resultat.policy, ams_dmarc::Policy::Reject);
+    assert!(resultat.designated);
+    assert!(!resultat.applies);
+    assert!(resultat.report.is_none());
+    let (trace, reponse, _) = transaction(observateur(resolveur), &from, false).await;
+    assert!(reponse.starts_with("250"), "{reponse}");
+    assert!(trace.contains("dmarc=permerror"), "{trace:?}");
 }
 
 /// **LE TÉMOIN** : un `From:` lisible garde son `header.from`.
 #[tokio::test]
 async fn un_from_lisible_garde_son_domaine() {
     let resolveur = resolveur_par_nom(POLITIQUES).await;
-    let (trace, _) = transaction(checker(resolveur), "Pirate <pirate@attaquant.test>").await;
+    let (trace, _, _) =
+        transaction(checker(resolveur), "Pirate <pirate@attaquant.test>", false).await;
     assert!(
         trace.contains("dmarc=fail header.from=attaquant.test"),
         "{trace:?}"

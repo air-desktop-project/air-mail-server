@@ -1595,10 +1595,6 @@ where
             }
             let resultat = verificateur.verdict(lecture.headers(), &authentifies).await;
             etat.faits.resume.dmarc = compter_dmarc(etat.faits.resume.dmarc, &resultat);
-            // C'EST ICI, ET SEULEMENT ICI, QU'UN MESSAGE EST REFUSÉ POUR CE
-            // QU'IL PRÉTEND ÊTRE. La quarantaine, elle, REMET : elle déplace le
-            // message, elle ne le jette pas.
-            usurpe = resultat.applies && resultat.policy == DmarcPolicy::Reject;
             // **LA QUARANTAINE NE DÉPEND PAS DE `enforce`**, qui gouverne le
             // refus d'un `p=reject` — c'est-à-dire ce qui se perd si l'on se
             // trompe. Mettre de côté ne perd rien : le message est remis, dans
@@ -1609,6 +1605,19 @@ where
             let ecarte = resultat.designated
                 && resultat.policy == DmarcPolicy::Quarantine
                 && delivery.quarantine();
+            // C'EST ICI, ET SEULEMENT ICI, QU'UN MESSAGE EST REFUSÉ POUR CE
+            // QU'IL PRÉTEND ÊTRE. La quarantaine, elle, REMET : elle déplace le
+            // message, elle ne le jette pas.
+            //
+            // **UN `From:` ILLISIBLE N'ENTRE PAS DANS LA BOÎTE DE RÉCEPTION**
+            // (0.2.78, P1) : il est mis en quarantaine ; faute de dossier pour
+            // l'y mettre, il est refusé — si ce serveur oppose. En observation,
+            // il est remis, marqué `permerror`, comme tout ce qu'on observe.
+            let illisible_non_ecarte = resultat.verdict == DmarcVerdict::Unusable
+                && resultat.policy == DmarcPolicy::Quarantine
+                && !ecarte;
+            usurpe = resultat.applies
+                && (resultat.policy == DmarcPolicy::Reject || illisible_non_ecarte);
             dmarc_registre = resultat
                 .report
                 .as_ref()

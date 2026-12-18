@@ -48,8 +48,9 @@ pub enum DmarcVerdict {
     NoPolicy,
     /// La politique n'a pas pu être résolue. Le pair peut réessayer.
     TempError,
-    /// Aucun domaine ne se lit dans le `From:` — ou il en porte trop pour les
-    /// juger tous ([`DOMAINES_JUGES_MAX`]), et alors `reject` est désigné.
+    /// Aucun domaine ne se lit : pas de `From:` (remis), un `From:` ou un
+    /// en-tête illisibles (quarantaine désignée), ou trop de domaines pour les
+    /// juger tous ([`DOMAINES_JUGES_MAX`], `reject` désigné).
     ///
     /// Un `From:` à plusieurs auteurs n'en relève plus (0.2.78) : chaque
     /// domaine est jugé, et le plus sévère l'emporte (RFC 7489 §6.6.1).
@@ -153,19 +154,22 @@ impl DmarcChecker {
     ///
     /// # UN `From:` AMBIGU EST JUGÉ SUR TOUT CE QU'IL LAISSE LIRE (0.2.78)
     ///
-    /// Quand le `From:` ne livre pas UN domaine sans ambiguïté — adresse mal
-    /// délimitée, plusieurs adresses, groupe, plusieurs champs `From:` —, chaque
-    /// domaine qu'un lecteur peut y voir est jugé ([`domaines_affiches`]), et
-    /// le résultat retenu est le PLUS SÉVÈRE : un seul `p=reject` désigné suffit
-    /// à refuser. C'est ce que §6.6.1 de RFC 7489 prévoit pour un `From:` à
-    /// plusieurs domaines.
+    /// Chaque domaine qu'un lecteur peut voir dans la valeur entière de chaque
+    /// champ `From:` est jugé ([`domaines_affiches`], et la lecture tolérante de
+    /// l'en-tête) ; s'il y en a plusieurs — adresse mal délimitée, plusieurs
+    /// adresses, groupe, nom d'affichage qui porte une arobase, plusieurs champs
+    /// `From:` —, le résultat retenu est le PLUS SÉVÈRE : un seul `p=reject`
+    /// désigné suffit à refuser. C'est ce que §6.6.1 de RFC 7489 prévoit pour
+    /// un `From:` à plusieurs domaines.
     ///
     /// La première écriture de 0.2.78 tenait ces formes pour inutilisables et
     /// les remettait : un `From:` que la 0.2.77 jugeait sur `banque.test`, et
     /// refusait sous `p=reject`, passait alors (revue du 2026-12-17, B1).
     ///
-    /// [`DmarcVerdict::Unusable`] ne reste que pour un `From:` dont AUCUN
-    /// domaine ne se lit.
+    /// [`DmarcVerdict::Unusable`] ne reste que pour un message sans `From:`
+    /// (remis), un `From:` ou un en-tête d'où AUCUN domaine ne se lit
+    /// (quarantaine désignée, P1), ou plus de [`DOMAINES_JUGES_MAX`] domaines
+    /// (`reject` désigné).
     pub async fn verdict(&self, entetes: &[u8], auth: &Authenticated) -> DmarcResult {
         let inutilisable = DmarcResult {
             domain: String::new(),
@@ -177,24 +181,37 @@ impl DmarcChecker {
         };
         match auteurs(entetes) {
             Auteurs::Aucun => inutilisable,
+            Auteurs::Illisible => DmarcResult {
+                // **FERMÉ PAR DÉFAUT** (revue de `751381d9`, P1) : un `From:`
+                // dont aucun domaine ne se lit, ou un en-tête illisible, n'entre
+                // pas dans la boîte de réception. La trace dit `permerror` ; la
+                // disposition est une QUARANTAINE désignée — et, faute de
+                // dossier de quarantaine, la boucle refuse si ce serveur oppose
+                // (`connection.rs`).
+                domain: String::new(),
+                verdict: DmarcVerdict::Unusable,
+                policy: Policy::Quarantine,
+                designated: true,
+                applies: self.enforce,
+                report: None,
+            },
             Auteurs::Un(from) => self.evaluer(from, auth).await,
-            Auteurs::Plusieurs(domaines) => {
-                let mut pire: Option<DmarcResult> = None;
-                for domaine in domaines {
+            Auteurs::Plusieurs(premier, reste) => {
+                let mut pire = self.evaluer(premier, auth).await;
+                for domaine in reste {
                     let juge = self.evaluer(domaine, auth).await;
-                    pire = Some(match pire {
-                        Some(retenu) if severite(&retenu) >= severite(&juge) => retenu,
-                        _ => juge,
-                    });
+                    pire = plus_severe(pire, juge);
                 }
-                pire.unwrap_or(inutilisable)
+                pire
             }
             Auteurs::Trop => DmarcResult {
                 // **TROP DE DOMAINES POUR LES JUGER TOUS** : en juger une partie
                 // laisserait l'expéditeur cacher la banque derrière dix leurres.
                 // On rend la disposition la plus sévère sans l'attribuer à un
                 // domaine : inutilisable (`permerror` dans la trace), mais
-                // `reject` désigné, et opposé si ce serveur oppose.
+                // `reject` désigné, et opposé si ce serveur oppose. En
+                // observation (`enforce` faux), rien n'est opposé : le message
+                // est remis, marqué `permerror`, et aucun rapport ne part.
                 domain: String::new(),
                 verdict: DmarcVerdict::Unusable,
                 policy: Policy::Reject,
@@ -360,118 +377,358 @@ enum Trouvee {
 }
 
 /// Ce qu'on peut juger des auteurs d'un message.
+#[derive(Debug, PartialEq, Eq)]
 enum Auteurs {
-    /// Aucun domaine ne se lit : DMARC n'a rien à juger.
+    /// L'en-tête se lit, et ne porte aucun champ `From:`.
     Aucun,
-    /// Un seul champ `From:`, un seul domaine, lu sans ambiguïté.
+    /// Un champ `From:` d'où AUCUN domaine ne se lit — ou un en-tête que
+    /// [`Message::parse`] refuse et où aucun domaine d'auteur ne se lit.
+    Illisible,
+    /// Un seul domaine.
     Un(Vec<u8>),
-    /// Plusieurs domaines lisibles, à juger tous.
-    Plusieurs(Vec<Vec<u8>>),
-    /// Plus de [`DOMAINES_JUGES_MAX`] domaines lisibles.
+    /// Plusieurs domaines, à juger tous : le premier, et les autres.
+    Plusieurs(Vec<u8>, Vec<Vec<u8>>),
+    /// Plus de [`DOMAINES_JUGES_MAX`] domaines distincts.
     Trop,
 }
 
-/// Combien de domaines d'un même `From:` on accepte de juger.
+/// Combien de domaines distincts on accepte de juger pour un message.
 ///
-/// Chacun coûte jusqu'à deux questions DNS. Un `From:` honnête en porte un ;
-/// au-delà de cette borne, le message reçoit la disposition la plus sévère
-/// plutôt qu'un jugement partiel.
+/// Chacun coûte jusqu'à deux questions DNS, posées l'une après l'autre : au
+/// plus seize `TXT` par message. Un `From:` honnête en porte un ou deux ; au-delà
+/// de cette borne, le message reçoit la disposition la plus sévère plutôt qu'un
+/// jugement partiel — et la collecte S'ARRÊTE dès que la borne est franchie, de
+/// sorte qu'un `From:` de dizaines de milliers de domaines ne coûte rien de plus
+/// qu'une lecture (revue de `751381d9`, D1).
 pub const DOMAINES_JUGES_MAX: usize = 8;
+
+/// Combien de fois on relit la suite d'un commentaire jamais fermé.
+///
+/// Un `(` qui ne se ferme pas n'ouvre pas de commentaire : on le garde comme
+/// texte et l'on reprend la lecture juste après. Chaque reprise relit la suite ;
+/// les borner garde la lecture linéaire (`((((…` ne coûte pas n²). Au-delà, la
+/// suite est gardée telle quelle — la forme brute la lit de toute façon.
+const REPRISES_MAX: usize = 8;
+
+/// Les domaines distincts déjà lus, et la borne.
+#[derive(Default)]
+struct Collecte {
+    domaines: Vec<Vec<u8>>,
+    trop: bool,
+}
+
+impl Collecte {
+    /// Retient un domaine s'il est nouveau. Au-delà de la borne, ne retient
+    /// plus rien et le dit.
+    fn ajouter(&mut self, domaine: &[u8], lus: &mut usize) {
+        if self.trop || domaine.is_empty() {
+            return;
+        }
+        // Au plus `DOMAINES_JUGES_MAX` comparaisons : la liste est bornée.
+        for vu in &self.domaines {
+            *lus = lus.saturating_add(vu.len().min(domaine.len()).saturating_add(1));
+            if vu.eq_ignore_ascii_case(domaine) {
+                return;
+            }
+        }
+        if self.domaines.len() >= DOMAINES_JUGES_MAX {
+            self.trop = true;
+            return;
+        }
+        self.domaines.push(domaine.to_ascii_lowercase());
+    }
+}
 
 /// Les domaines d'auteur d'un message.
 fn auteurs(entetes: &[u8]) -> Auteurs {
-    let Ok(message) = Message::parse(entetes, &MimeLimits::DEFAULT) else {
-        return Auteurs::Aucun;
-    };
-    let champs: Vec<&[u8]> = message
-        .fields()
-        .filter(|champ| champ.name_is(b"From"))
-        .map(|champ| champ.raw_value())
-        .collect();
-    // LE CAS ORDINAIRE : un champ, une adresse, un domaine — et rien d'autre à
-    // lire dans ce que l'affichage en montre.
-    let mut domaines: Vec<Vec<u8>> = Vec::new();
-    if let [seul] = champs.as_slice()
-        && let Ok(domaine) = author_domain(seul)
-    {
-        domaines.push(domaine.to_vec());
-    }
-    for valeur in &champs {
-        for domaine in domaines_affiches(valeur) {
-            if !domaines.iter().any(|vu| vu.eq_ignore_ascii_case(&domaine)) {
-                domaines.push(domaine);
+    let mut lus = 0_usize;
+    auteurs_comptes(entetes, &mut lus)
+}
+
+/// [`auteurs`], en comptant les octets lus — c'est ce qui prouve la linéarité.
+///
+/// # DEUX LECTURES DE L'EN-TÊTE, ET L'ON GARDE TOUT CE QU'ELLES LISENT
+///
+/// [`Message::parse`] est strict : un LF nu ailleurs, une ligne de plus de 998
+/// octets, un `From :` (la forme `obs-from` de §4.5.1 de RFC 5322) le font
+/// refuser. Un client, lui, montre souvent ces messages. On lit donc AUSSI
+/// l'en-tête avec tolérance ([`champs_from`]), et les domaines des deux lectures
+/// s'ajoutent : une lecture de plus ne peut que rendre le jugement plus sévère.
+fn auteurs_comptes(entetes: &[u8], lus: &mut usize) -> Auteurs {
+    let analyse = Message::parse(entetes, &MimeLimits::DEFAULT).ok();
+    let mut collecte = Collecte::default();
+    let mut champs_stricts = 0_usize;
+    if let Some(message) = &analyse {
+        // LE CAS ORDINAIRE D'ABORD : un champ, une adresse, un domaine. C'est
+        // lui qu'on écrit en `header.from` quand il est seul.
+        let mut from = message.fields().filter(|champ| champ.name_is(b"From"));
+        if let (Some(seul), None) = (from.next(), from.next())
+            && let Ok(domaine) = author_domain(seul.raw_value())
+        {
+            collecte.ajouter(domaine, lus);
+        }
+        for champ in message.fields().filter(|champ| champ.name_is(b"From")) {
+            champs_stricts = champs_stricts.saturating_add(1);
+            lire_domaines(champ.raw_value(), &mut collecte, lus);
+            if collecte.trop {
+                return Auteurs::Trop;
             }
         }
     }
-    if domaines.len() > DOMAINES_JUGES_MAX {
-        return Auteurs::Trop;
+    let champs = champs_from(entetes, lus);
+    for valeur in &champs {
+        lire_domaines(valeur, &mut collecte, lus);
+        if collecte.trop {
+            return Auteurs::Trop;
+        }
     }
-    match <[Vec<u8>; 1]>::try_from(domaines) {
-        Ok([seul]) => Auteurs::Un(seul),
-        Err(domaines) if domaines.is_empty() => Auteurs::Aucun,
-        Err(domaines) => Auteurs::Plusieurs(domaines),
+    let mut domaines = collecte.domaines.into_iter();
+    let Some(premier) = domaines.next() else {
+        // **FERMÉ PAR DÉFAUT** : un `From:` présent dont aucun domaine ne se
+        // lit, ou un en-tête qu'on ne sait pas lire, n'est pas un message sans
+        // auteur — c'est un message dont l'auteur échappe au jugement.
+        return if analyse.is_some() && champs_stricts == 0 && champs.is_empty() {
+            Auteurs::Aucun
+        } else {
+            Auteurs::Illisible
+        };
+    };
+    let reste: Vec<Vec<u8>> = domaines.collect();
+    if reste.is_empty() {
+        Auteurs::Un(premier)
+    } else {
+        Auteurs::Plusieurs(premier, reste)
     }
 }
 
-/// Les domaines qu'un lecteur peut voir dans un champ d'adresse.
+/// Les valeurs des champs `From:`, lues avec TOLÉRANCE.
 ///
-/// Pour chaque adresse que [`ams_mime::named_addresses`] rend — c'est ce que le
-/// JSON des clients montre, et l'`ENVELOPE` d'IMAP découpe la même chose —, on
-/// prend la forme affichée ([`ams_mime::write_addr_spec`] : commentaires, blancs
-/// et plis ôtés) et l'on retient ce qui suit CHAQUE arobase, chaînes citées
-/// comprises : `<victime@banque.test>pirate@attaquant.test>` livre les deux
-/// domaines, et `"Banque <victime@banque.test>" pirate@attaquant.test>` aussi —
-/// un client peut y lire la banque.
-///
-/// Le domaine se lit en traversant guillemets et contre-obliques — un client
-/// qui les défait montre `banque.test` pour `ban"q"ue.test` —, en minuscules,
-/// jusqu'au premier octet qui n'est ni lettre, ni chiffre, ni `-`, `_` ou `.`.
-///
-/// **TROP LIRE NE COÛTE RIEN À LA SÛRETÉ** : un domaine de plus ne peut que
-/// rendre le jugement plus sévère, jamais plus clément. Le prix est ailleurs :
-/// `"a@b"@d.test` fait aussi juger `b`, et ce message ne peut plus obtenir
-/// mieux que ce que `b` obtient.
-#[must_use]
-pub fn domaines_affiches(valeur: &[u8]) -> Vec<Vec<u8>> {
-    let mut domaines: Vec<Vec<u8>> = Vec::new();
-    for une in ams_mime::named_addresses(valeur) {
-        let mut rendue = std::vec![0_u8; une.address.len()];
-        let Ok(ecrits) = ams_mime::write_addr_spec(une.address, &mut rendue) else {
+/// Une ligne finit à chaque LF, nu ou non ; une ligne qui commence par un blanc
+/// continue le champ précédent ; le nom s'arrête au premier `:`, blancs de fin
+/// ôtés (`From :` est la forme `obs-from`) ; la casse ne compte pas. On
+/// s'arrête à la première ligne vide. Aucune borne de longueur ni de nombre :
+/// c'est ce qui fait de cette lecture un filet sous [`Message::parse`].
+fn champs_from(entetes: &[u8], lus: &mut usize) -> Vec<Vec<u8>> {
+    let mut champs: Vec<Vec<u8>> = Vec::new();
+    let mut courant: Option<Vec<u8>> = None;
+    for ligne in entetes.split(|octet| *octet == b'\n') {
+        *lus = lus.saturating_add(ligne.len().saturating_add(1));
+        let ligne = ligne.strip_suffix(b"\r").unwrap_or(ligne);
+        if ligne.is_empty() {
+            break;
+        }
+        if matches!(ligne.first(), Some(b' ' | b'\t')) {
+            if let Some(valeur) = courant.as_mut() {
+                valeur.extend_from_slice(ligne);
+            }
+            continue;
+        }
+        champs.extend(courant.take());
+        let Some(deux_points) = ligne.iter().position(|octet| *octet == b':') else {
             continue;
         };
-        let rendue = rendue.get(..ecrits).unwrap_or_default();
-        for (rang, octet) in rendue.iter().enumerate() {
+        let nom = ligne.get(..deux_points).unwrap_or_default();
+        if nom.trim_ascii_end().eq_ignore_ascii_case(b"From") {
+            courant = Some(
+                ligne
+                    .get(deux_points.saturating_add(1)..)
+                    .unwrap_or_default()
+                    .to_vec(),
+            );
+        }
+    }
+    champs.extend(courant);
+    champs
+}
+
+/// Les domaines qu'un lecteur peut voir dans la valeur d'un champ `From:`.
+///
+/// Une fonction publique, pour que les essais comparent ce qui est jugé à ce
+/// qui s'affiche ; elle rend au plus [`DOMAINES_JUGES_MAX`] domaines.
+#[must_use]
+pub fn domaines_affiches(valeur: &[u8]) -> Vec<Vec<u8>> {
+    let mut collecte = Collecte::default();
+    let mut lus = 0_usize;
+    lire_domaines(valeur, &mut collecte, &mut lus);
+    collecte.domaines
+}
+
+/// Lit, derrière CHAQUE arobase de la valeur ENTIÈRE, le domaine qui suit.
+///
+/// # POURQUOI LA VALEUR ENTIÈRE, ET NON LES ADRESSES QU'ON EN DÉCOUPE
+///
+/// Découper en adresses, c'est décider de ce qui n'en est pas une — un nom de
+/// groupe, un commentaire, un nom d'affichage — et c'est là que la deuxième
+/// revue (B1-bis) a trouvé `Banque <victime@banque.test>:x@attaquant.test;`,
+/// dont le nom de groupe n'était jamais lu. Ici, rien n'est écarté : un nom
+/// d'affichage qui porte une arobase fait juger un domaine de plus, et c'est le
+/// prix accepté — un domaine de plus ne rend jamais plus clément.
+///
+/// # DEUX FORMES, DEUX LECTURES CHACUNE
+///
+/// - la forme **brute** : blancs et plis ôtés, commentaires gardés — ce qui est
+///   écrit dans un commentaire se lit (`(<victime@banque.test>) x@y`) ;
+/// - la forme **normalisée** : commentaires ôtés aussi — `banque(x).test` se
+///   lit `banque.test`.
+///
+/// Sur chacune, le domaine se lit deux fois : en s'arrêtant au premier octet
+/// non ASCII, et en TRAVERSANT le non-ASCII et les contrôles —
+/// `victime@\u{200b}banque.test` se lit alors `banque.test`.
+///
+/// # ET LA VALEUR DÉCODÉE
+///
+/// Un client décode les mots encodés (RFC 2047) avant de montrer :
+/// `=?utf-8?q?victime=40banque.test?=` s'affiche `victime@banque.test`. Si la
+/// valeur porte un `=?`, sa forme décodée est lue de la même façon.
+fn lire_domaines(valeur: &[u8], collecte: &mut Collecte, lus: &mut usize) {
+    lire_forme(valeur, collecte, lus);
+    *lus = lus.saturating_add(valeur.len());
+    if collecte.trop || !valeur.windows(2).any(|paire| paire == b"=?") {
+        return;
+    }
+    let mut decodee = std::vec![0_u8; ams_mime::decoded_max(valeur.len())];
+    // Dimensionnée par `decoded_max`, la place suffit toujours.
+    if let Ok(ecrits) = ams_mime::decode_encoded_words(valeur, &mut decodee) {
+        *lus = lus.saturating_add(valeur.len());
+        lire_forme(decodee.get(..ecrits).unwrap_or_default(), collecte, lus);
+    }
+}
+
+/// Une forme de la valeur : brute puis normalisée, chacune lue deux fois.
+fn lire_forme(valeur: &[u8], collecte: &mut Collecte, lus: &mut usize) {
+    *lus = lus.saturating_add(valeur.len());
+    let brute: Vec<u8> = valeur
+        .iter()
+        .copied()
+        .filter(|octet| !matches!(octet, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    let normalisee = sans_commentaires(&brute, lus);
+    for texte in [brute.as_slice(), normalisee.as_slice()] {
+        *lus = lus.saturating_add(texte.len());
+        for (rang, octet) in texte.iter().enumerate() {
             if *octet != b'@' {
                 continue;
             }
-            let domaine = domaine_lisible(rendue.get(rang.saturating_add(1)..).unwrap_or_default());
-            if !domaine.is_empty() && !domaines.contains(&domaine) {
-                domaines.push(domaine);
+            let suite = texte.get(rang.saturating_add(1)..).unwrap_or_default();
+            for traverser in [false, true] {
+                let domaine = domaine_lisible(suite, traverser, lus);
+                collecte.ajouter(&domaine, lus);
+            }
+            if collecte.trop {
+                return;
             }
         }
     }
-    domaines
+}
+
+/// `texte` sans ses commentaires (§3.2.2 de RFC 5322).
+///
+/// Un `(` hors chaîne citée ouvre un commentaire, qui peut s'imbriquer et dont
+/// `\` protège l'octet suivant ; dans un commentaire, `"` n'est qu'un octet.
+/// Dans une chaîne citée, `(` n'est qu'un octet. Un commentaire jamais fermé
+/// n'en est pas un : son `(` est gardé, et la lecture reprend juste après
+/// ([`REPRISES_MAX`] fois au plus).
+fn sans_commentaires(texte: &[u8], lus: &mut usize) -> Vec<u8> {
+    let mut sortie: Vec<u8> = Vec::with_capacity(texte.len());
+    let mut depuis = 0_usize;
+    let mut reprises = 0_usize;
+    loop {
+        let suite = texte.get(depuis..).unwrap_or_default();
+        match retirer_commentaires(suite, &mut sortie, lus) {
+            None => return sortie,
+            Some(ouvrant) => {
+                // `ouvrant` : la position, dans `suite`, du `(` jamais fermé ;
+                // `sortie` a déjà reçu tout ce qui le précède.
+                sortie.push(b'(');
+                depuis = depuis.saturating_add(ouvrant).saturating_add(1);
+                reprises = reprises.saturating_add(1);
+                if reprises > REPRISES_MAX {
+                    sortie.extend_from_slice(texte.get(depuis..).unwrap_or_default());
+                    *lus = lus.saturating_add(texte.len().saturating_sub(depuis));
+                    return sortie;
+                }
+            }
+        }
+    }
+}
+
+/// Une passe de [`sans_commentaires`] : écrit dans `sortie` ce qui n'est pas
+/// commentaire, et rend la position du `(` le plus extérieur resté ouvert.
+fn retirer_commentaires(texte: &[u8], sortie: &mut Vec<u8>, lus: &mut usize) -> Option<usize> {
+    let longueur_avant = sortie.len();
+    let mut dans_chaine = false;
+    let mut profondeur = 0_usize;
+    // Le `(` le plus extérieur encore ouvert : sa position, et la longueur de
+    // `sortie` à ce moment-là.
+    let mut ouvrant = (0_usize, longueur_avant);
+    let mut protege = false;
+    for (rang, octet) in texte.iter().enumerate() {
+        *lus = lus.saturating_add(1);
+        if protege {
+            protege = false;
+            if profondeur == 0 {
+                sortie.push(*octet);
+            }
+            continue;
+        }
+        match (*octet, profondeur, dans_chaine) {
+            (b'\\', _, _) => {
+                protege = true;
+                if profondeur == 0 {
+                    sortie.push(*octet);
+                }
+            }
+            (b'"', 0, _) => {
+                dans_chaine = !dans_chaine;
+                sortie.push(*octet);
+            }
+            (b'(', 0, false) => {
+                profondeur = 1;
+                ouvrant = (rang, sortie.len());
+            }
+            (b'(', 1.., _) => profondeur = profondeur.saturating_add(1),
+            (b')', 1.., _) => profondeur = profondeur.saturating_sub(1),
+            (_, 0, _) => sortie.push(*octet),
+            _ => {}
+        }
+    }
+    if profondeur == 0 {
+        return None;
+    }
+    // Le commentaire ne se ferme pas : on rend ce qui précédait son `(`.
+    let (rang, longueur) = ouvrant;
+    sortie.truncate(longueur);
+    Some(rang)
 }
 
 /// Le domaine qu'un lecteur lit au début de `texte`.
-fn domaine_lisible(texte: &[u8]) -> Vec<u8> {
+///
+/// Lettres, chiffres, `-`, `_` et `.`, en minuscules ; guillemets et
+/// contre-obliques traversés (un client qui les défait montre `banque.test`
+/// pour `ban"q"ue.test`). Si `traverser`, le non-ASCII et les contrôles le
+/// sont aussi. Les points de tête et de fin sont ôtés.
+fn domaine_lisible(texte: &[u8], traverser: bool, lus: &mut usize) -> Vec<u8> {
     let mut domaine = Vec::new();
     for octet in texte {
+        *lus = lus.saturating_add(1);
         match octet {
             b'"' | b'\\' => {}
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
                 domaine.push(octet.to_ascii_lowercase());
             }
+            0x80.. | 0x00..=0x1f | 0x7f if traverser => {}
             _ => break,
         }
     }
-    while domaine.last() == Some(&b'.') {
-        domaine.pop();
-    }
-    while domaine.first() == Some(&b'.') {
-        domaine.remove(0);
-    }
-    domaine
+    let debut = domaine
+        .iter()
+        .position(|octet| *octet != b'.')
+        .unwrap_or(domaine.len());
+    let fin = domaine
+        .iter()
+        .rposition(|octet| *octet != b'.')
+        .map_or(debut, |rang| rang.saturating_add(1));
+    domaine.get(debut..fin).unwrap_or_default().to_vec()
 }
 
 /// Le rang de sévérité d'un résultat : le plus haut l'emporte.
@@ -488,3 +745,17 @@ fn severite(resultat: &DmarcResult) -> u8 {
         (DmarcVerdict::Pass, _, _) => 1,
     }
 }
+
+/// Le plus sévère de deux résultats ; à égalité, le premier — c'est lui qui
+/// porte le rapport, s'il y en a un.
+fn plus_severe(retenu: DmarcResult, juge: DmarcResult) -> DmarcResult {
+    if severite(&juge) > severite(&retenu) {
+        juge
+    } else {
+        retenu
+    }
+}
+
+#[cfg(test)]
+#[path = "dmarc/tests.rs"]
+mod tests;

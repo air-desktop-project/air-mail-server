@@ -183,24 +183,27 @@ async fn un_resolveur_injoignable_ajourne() {
 
 // ── CE QU'ON NE SAIT PAS LIRE ───────────────────────────────────────────────
 
+/// Un message sans `From:` est inutilisable et remis ; un `From:` d'où aucun
+/// domaine ne se lit est inutilisable et mis de côté (0.2.78, P1) : une
+/// quarantaine désignée.
 #[tokio::test]
 async fn un_from_sans_domaine_lisible_rend_le_message_inutilisable() {
     let table: &[(&str, &str)] = &[("_dmarc.example.com", "v=DMARC1; p=reject")];
     let resolveur = resolveur_par_nom(table).await;
     let verificateur = checker(resolveur, true);
-    for entetes in [
-        &b"From: Joe SixPack\r\n\r\n"[..],
-        b"To: marie@example.net\r\n\r\n",
-        b"",
+    for (entetes, mis_de_cote) in [
+        (&b"From: Joe SixPack\r\n\r\n"[..], true),
+        (b"To: marie@example.net\r\n\r\n", false),
     ] {
         let resultat = verificateur.verdict(entetes, &authentifie(None, &[])).await;
+        let lisible = std::string::String::from_utf8_lossy(entetes);
+        assert_eq!(resultat.verdict, DmarcVerdict::Unusable, "{lisible}");
+        assert_eq!(resultat.designated, mis_de_cote, "{lisible}");
         assert_eq!(
-            resultat.verdict,
-            DmarcVerdict::Unusable,
-            "{}",
-            std::string::String::from_utf8_lossy(entetes)
+            resultat.policy == ams_dmarc::Policy::Quarantine,
+            mis_de_cote,
+            "{lisible}"
         );
-        assert!(!resultat.applies);
     }
 }
 

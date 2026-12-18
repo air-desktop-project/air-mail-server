@@ -47,9 +47,10 @@
 //! client y montre pourtant `victime@banque.test`. Ne rien évaluer sur ces
 //! formes ferait sortir de DMARC un `From:` que la 0.2.77 jugeait — revue du
 //! 2026-12-17, défaut B1. C'est l'appelant qui ferme ce trou : le vérificateur
-//! DMARC d'`ams-loop-tokio` juge alors CHAQUE domaine lisible dans ce que
-//! [`named_addresses`] rend, sur tous les champs `From:`, et retient le plus
-//! sévère.
+//! DMARC d'`ams-loop-tokio` juge CHAQUE domaine qui suit une arobase dans la
+//! valeur ENTIÈRE de chaque champ `From:` — noms de groupe, noms d'affichage et
+//! commentaires compris, car [`named_addresses`] saute le nom d'un groupe —, et
+//! retient le plus sévère.
 
 use crate::Error;
 use crate::decode::decode_encoded_words;
@@ -490,8 +491,9 @@ impl<'a> Iterator for NamedAddresses<'a> {
 /// que le message nomme.
 ///
 /// **Ce rendu ne suffit pas à protéger** : un client peut encore y lire
-/// `banque.test`. C'est pourquoi le vérificateur DMARC juge chaque domaine que
-/// ce rendu laisse lire, et non le seul refus de [`author_domain`].
+/// `banque.test`. C'est pourquoi le vérificateur DMARC ne se fie ni à ce rendu
+/// ni au seul refus de [`author_domain`] : il lit chaque domaine de la valeur
+/// entière.
 pub(crate) fn lire_element(element: &[u8]) -> NamedAddress<'_> {
     delimiter_adresse(element).unwrap_or(NamedAddress {
         name: &[],
