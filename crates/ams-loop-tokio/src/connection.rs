@@ -1610,9 +1610,10 @@ where
             // message, elle ne le jette pas.
             //
             // **UN `From:` ILLISIBLE N'ENTRE PAS DANS LA BOÎTE DE RÉCEPTION**
-            // (0.2.78, P1) : il est mis en quarantaine ; faute de dossier pour
-            // l'y mettre, il est refusé — si ce serveur oppose. En observation,
-            // il est remis, marqué `permerror`, comme tout ce qu'on observe.
+            // (0.2.78, P1) : il est mis en quarantaine s'il y a un dossier pour
+            // l'y mettre — en observation aussi ; faute de dossier, il est
+            // refusé si ce serveur oppose, et remis, marqué `permerror`, en
+            // observation.
             let illisible_non_ecarte = resultat.verdict == DmarcVerdict::Unusable
                 && resultat.policy == DmarcPolicy::Quarantine
                 && !ecarte;

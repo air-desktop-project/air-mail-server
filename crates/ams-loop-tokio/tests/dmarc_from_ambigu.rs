@@ -45,7 +45,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Un extrait de la liste des suffixes publics.
-const SUFFIXES: &[u8] = b"test\ncom\nnet\n";
+const SUFFIXES: &[u8] = b"test\ncom\nnet\nfr\n";
 
 /// Les politiques : la banque et `y.test` refusent, l'attaquant publie de quoi
 /// « passer », `d.test` observe.
@@ -54,6 +54,7 @@ const POLITIQUES: &[(&str, &str)] = &[
     ("_dmarc.y.test", "v=DMARC1; p=reject"),
     ("_dmarc.attaquant.test", "v=DMARC1; p=none"),
     ("_dmarc.d.test", "v=DMARC1; p=none"),
+    ("_dmarc.yahoo.fr", "v=DMARC1; p=reject"),
 ];
 
 fn checker(resolveur: SocketAddr) -> DmarcChecker {
@@ -864,4 +865,28 @@ async fn un_from_lisible_garde_son_domaine() {
         trace.contains("dmarc=fail header.from=attaquant.test"),
         "{trace:?}"
     );
+}
+
+/// **UN DOMAINE LU HORS DE L'ADRESSE EST PLAFONNÉ À `quarantine`** (troisième
+/// revue) : une liste qui écrit `"'jean@yahoo.fr' via Liste" <liste@…>` est
+/// mise de côté, pas refusée — `yahoo.fr` publie `p=reject`, mais il n'est que
+/// dans le nom.
+#[tokio::test]
+async fn un_domaine_du_nom_est_plafonne_a_quarantine() {
+    let resolveur = resolveur_par_nom(POLITIQUES).await;
+    let from = "\"'jean@yahoo.fr' via Liste\" <liste@d.test>";
+    let entetes = std::format!("From: {from}\r\n\r\n");
+    let resultat = checker(resolveur)
+        .verdict(entetes.as_bytes(), &aligne_sur_l_attaquant())
+        .await;
+    assert_eq!(resultat.domain, "yahoo.fr");
+    assert_eq!(resultat.verdict, DmarcVerdict::Fail);
+    assert_eq!(resultat.policy, ams_dmarc::Policy::Quarantine);
+    assert!(resultat.designated);
+    let (_, reponse, mis_de_cote) = transaction(checker(resolveur), from, true).await;
+    assert!(reponse.starts_with("250"), "{reponse}");
+    assert!(mis_de_cote);
+    // Le même domaine DANS l'adresse garde sa politique entière.
+    let (_, reponse, _) = transaction(checker(resolveur), "Jean <jean@yahoo.fr>", true).await;
+    assert!(reponse.starts_with("550"), "{reponse}");
 }

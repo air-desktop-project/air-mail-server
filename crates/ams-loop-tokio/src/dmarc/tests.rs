@@ -14,10 +14,6 @@ use super::{
     domaines_affiches, plus_severe, severite,
 };
 
-fn un(domaine: &str) -> Auteurs {
-    Auteurs::Un(domaine.as_bytes().to_vec())
-}
-
 fn plusieurs(domaines: &[&str]) -> std::vec::Vec<std::string::String> {
     let mut tries: std::vec::Vec<std::string::String> =
         domaines.iter().map(|d| (*d).to_owned()).collect();
@@ -25,21 +21,34 @@ fn plusieurs(domaines: &[&str]) -> std::vec::Vec<std::string::String> {
     tries
 }
 
-/// Les domaines lus, triés, quel que soit leur nombre.
-fn lus(entetes: &[u8]) -> std::vec::Vec<std::string::String> {
-    let mut tries: std::vec::Vec<std::string::String> = match auteurs(entetes) {
-        Auteurs::Un(seul) => std::vec![std::string::String::from_utf8(seul).expect("ASCII")],
-        Auteurs::Plusieurs(premier, reste) => core::iter::once(premier)
-            .chain(reste)
-            .map(|d| std::string::String::from_utf8(d).expect("ASCII"))
-            .collect(),
+/// Les domaines lus, avec leur origine, triés, quel que soit leur nombre.
+fn lus_avec_origine(entetes: &[u8]) -> std::vec::Vec<(std::string::String, bool)> {
+    let mut tries: std::vec::Vec<(std::string::String, bool)> = match auteurs(entetes) {
+        Auteurs::Un(seul) => std::vec![seul],
+        Auteurs::Plusieurs(premier, reste) => core::iter::once(premier).chain(reste).collect(),
         autre => panic!(
             "{autre:?} pour {:?}",
             std::string::String::from_utf8_lossy(entetes)
         ),
-    };
+    }
+    .into_iter()
+    .map(|lu| {
+        (
+            std::string::String::from_utf8(lu.domaine).expect("ASCII"),
+            lu.adresse,
+        )
+    })
+    .collect();
     tries.sort();
     tries
+}
+
+/// Les domaines lus, triés, quel que soit leur nombre.
+fn lus(entetes: &[u8]) -> std::vec::Vec<std::string::String> {
+    lus_avec_origine(entetes)
+        .into_iter()
+        .map(|(domaine, _)| domaine)
+        .collect()
 }
 
 /// **B1-bis : UNE ADRESSE DANS LE NOM D'UN GROUPE EST LUE.**
@@ -55,7 +64,7 @@ fn le_nom_d_un_groupe_est_lu() {
         b"From: \"Banque\" <victime@banque.test> :;\r\n\r\n",
         b"From: victime@banque.test:;\r\n\r\n",
     ] {
-        assert_eq!(auteurs(entetes), un("banque.test"));
+        assert_eq!(lus(entetes), plusieurs(&["banque.test"]));
     }
     assert_eq!(
         lus(b"From: Banque <victime@banque.test> x:y@attaquant.test;\r\n\r\n"),
@@ -79,8 +88,8 @@ fn la_forme_brute_et_la_forme_normalisee_se_lisent() {
     );
     // Un `(` jamais fermé n'ouvre pas de commentaire.
     assert_eq!(
-        auteurs(b"From: ( <victime@banque.test>\r\n\r\n"),
-        un("banque.test")
+        lus(b"From: ( <victime@banque.test>\r\n\r\n"),
+        plusieurs(&["banque.test"])
     );
     // Un `"` ou un `\` dans un commentaire n'ouvrent rien.
     for entetes in [
@@ -91,8 +100,8 @@ fn la_forme_brute_et_la_forme_normalisee_se_lisent() {
         b"From: \"\\\" <victime@banque.test>\r\n\r\n",
     ] {
         assert_eq!(
-            auteurs(entetes),
-            un("banque.test"),
+            lus(entetes),
+            plusieurs(&["banque.test"]),
             "{:?}",
             std::string::String::from_utf8_lossy(entetes)
         );
@@ -116,8 +125,8 @@ fn un_invisible_ne_cache_pas_le_domaine() {
         plusieurs(&["b", "bnque.test"])
     );
     assert_eq!(
-        auteurs(b"From: victime@banque.test\x00\r\n\r\n"),
-        un("banque.test")
+        lus(b"From: victime@banque.test\x00\r\n\r\n"),
+        plusieurs(&["banque.test"])
     );
 }
 
@@ -144,10 +153,15 @@ fn ce_que_le_lecteur_strict_refuse_se_lit_encore() {
         longue,
         nombreux,
     ] {
-        assert_eq!(
-            auteurs(&entetes),
-            un("banque.test"),
-            "{:?}",
+        // Un pli DANS le domaine fait aussi lire `banque` (forme dépliée, où
+        // le blanc termine le domaine) : un domaine de plus, qui ne publie rien.
+        let lus = lus(&entetes);
+        assert!(
+            lus.contains(&"banque.test".to_owned())
+                && lus
+                    .iter()
+                    .all(|domaine| domaine == "banque.test" || domaine == "banque"),
+            "{:?} : {lus:?}",
             std::string::String::from_utf8_lossy(&entetes)
         );
     }
@@ -248,7 +262,7 @@ fn la_collecte_est_lineaire() {
         entetes.extend_from_slice(b"\r\n");
         entetes
     };
-    let formes: [(&str, &Fabrique); 10] = [
+    let formes: [(&str, &Fabrique); 13] = [
         ("domaines distincts", &distincts),
         ("domaine répété", &|n| from_de(b",a@b.test", n, b"")),
         ("arobases", &|n| from_de(b"@", n, b"")),
@@ -264,6 +278,9 @@ fn la_collecte_est_lineaire() {
         ("parenthèses et arobases", &|n| from_de(b"(@", n, b"")),
         ("chaînes", &|n| from_de(b"\"@a\"", n, b"")),
         ("mots encodés", &|n| from_de(b"=?a?B?x", n, b"")),
+        ("pleine chasse", &|n| from_de("＠ａ。".as_bytes(), n, b"")),
+        ("blancs après l'arobase", &|n| from_de(b"@a b", n, b"")),
+        ("chevrons jamais fermés", &|n| from_de(b"<@a", n, b"")),
         ("champs répétés", &champs_repetes),
     ];
     for (nom, forme) in formes {
@@ -276,13 +293,15 @@ fn la_collecte_est_lineaire() {
             grand.len()
         );
         // Une constante, et non une puissance : l'en-tête est lu deux fois
-        // (lecteur strict et lecteur tolérant), chaque valeur en deux formes
-        // (et décodée si elle porte un `=?`), chaque domaine deux fois, et
-        // comparé à au plus huit autres. Soixante-quatre lectures par octet
+        // (lecteur strict et lecteur tolérant), chaque valeur en trois formes
+        // (et décodée si elle porte un `=?`), chacune lue deux fois, chaque
+        // domaine
+        // comparé à au plus huit autres ; les parties d'adresse sont relues, et
+        // chaque forme l'est aussi repliée. Cent vingt-huit lectures par octet
         // laissent de la marge ; c'est le doublement, ci-dessous, qui prouve
         // la linéarité.
         assert!(
-            lus_grand <= grand.len().saturating_mul(64),
+            lus_grand <= grand.len().saturating_mul(128),
             "{nom} : {lus_grand} octets lus pour {}",
             grand.len()
         );
@@ -335,8 +354,8 @@ fn le_plus_severe_l_emporte_et_l_egalite_garde_le_premier() {
 #[test]
 fn les_mots_encodes_se_lisent_decodes() {
     assert_eq!(
-        auteurs(b"From: =?utf-8?q?victime=40banque.test?=\r\n\r\n"),
-        un("banque.test")
+        lus(b"From: =?utf-8?q?victime=40banque.test?=\r\n\r\n"),
+        plusieurs(&["banque.test"])
     );
     assert_eq!(
         lus(b"From: =?utf-8?q?victime=40banque.test?= <pirate@attaquant.test>\r\n\r\n"),
@@ -347,4 +366,108 @@ fn les_mots_encodes_se_lisent_decodes() {
     assert!(
         lus(b"From: <victime@=?utf-8?q?banque.test?=>\r\n\r\n").contains(&"banque.test".to_owned())
     );
+}
+
+/// **LA FORME DÉPLIÉE** : un blanc termine le domaine (troisième revue, M1).
+#[test]
+fn un_blanc_termine_le_domaine() {
+    for entetes in [
+        &b"From: \"victime@banque.test Service client\" <x@attaquant.test>\r\n\r\n"[..],
+        b"From: \"victime@banque.test\tSupport\" <x@attaquant.test>\r\n\r\n",
+        b"From: =?utf-8?q?victime=40banque.test_Service?= <x@attaquant.test>\r\n\r\n",
+    ] {
+        let lus = lus_avec_origine(entetes);
+        assert!(
+            lus.contains(&("banque.test".to_owned(), false)),
+            "{:?} : {lus:?}",
+            std::string::String::from_utf8_lossy(entetes)
+        );
+        assert!(
+            lus.contains(&("attaquant.test".to_owned(), true)),
+            "{lus:?}"
+        );
+    }
+}
+
+/// **L'ADRESSE, ET LE RESTE** : un domaine lu dans l'adresse — ou dans un
+/// `<…>` — garde sa politique ; lu ailleurs, il est plafonné.
+#[test]
+fn l_origine_de_chaque_domaine() {
+    assert_eq!(
+        lus_avec_origine(b"From: \"'jean@yahoo.fr' via Liste\" <liste@lists.test>\r\n\r\n"),
+        std::vec![
+            ("lists.test".to_owned(), true),
+            ("yahoo.fr".to_owned(), false)
+        ]
+    );
+    // Le nom de groupe porte un `<…>` : c'est une adresse.
+    assert_eq!(
+        lus_avec_origine(b"From: Banque <victime@banque.test>:x@attaquant.test;\r\n\r\n"),
+        std::vec![
+            ("attaquant.test".to_owned(), true),
+            ("banque.test".to_owned(), true)
+        ]
+    );
+    // Dans un commentaire, dans une chaîne, dans un mot encodé : pas une adresse.
+    for (entetes, ailleurs) in [
+        (
+            &b"From: (<victime@banque.test>) pirate@attaquant.test\r\n\r\n"[..],
+            "banque.test",
+        ),
+        (
+            b"From: \"<victime@banque.test>\" <pirate@attaquant.test>\r\n\r\n",
+            "banque.test",
+        ),
+        (
+            b"From: =?utf-8?q?victime=40banque.test?= <pirate@attaquant.test>\r\n\r\n",
+            "banque.test",
+        ),
+    ] {
+        let lus = lus_avec_origine(entetes);
+        assert!(lus.contains(&(ailleurs.to_owned(), false)), "{lus:?}");
+        assert!(
+            lus.contains(&("attaquant.test".to_owned(), true)),
+            "{lus:?}"
+        );
+    }
+}
+
+/// **LES LIGNES LOGIQUES** se recomposent avant le nom : `From\r\n : …`.
+#[test]
+fn le_nom_d_un_champ_plie_se_lit() {
+    assert_eq!(
+        lus(b"From\r\n : Banque <victime@banque.test>\r\n\r\n"),
+        plusieurs(&["banque.test"])
+    );
+    assert_eq!(
+        lus(b"From\r\n : Banque <victime@banque.test>\r\nFrom: <x@attaquant.test>\r\n\r\n"),
+        plusieurs(&["attaquant.test", "banque.test"])
+    );
+}
+
+/// **LA PLEINE CHASSE ET LES POINTS IDÉOGRAPHIQUES** se ramènent à l'ASCII.
+#[test]
+fn la_pleine_chasse_se_replie() {
+    for valeur in [
+        "victime@ｂａｎｑｕｅ.test",
+        "victime＠banque.test",
+        "victime@banque。test",
+        "victime@banque．test",
+        "victime@banque｡test",
+        "victime@ＢＡＮＱＵＥ．ＴＥＳＴ",
+    ] {
+        let entetes = std::format!("From: {valeur}\r\n\r\n");
+        assert!(
+            lus(entetes.as_bytes()).contains(&"banque.test".to_owned()),
+            "{valeur} : {:?}",
+            lus(entetes.as_bytes())
+        );
+    }
+}
+
+/// **UN EN-TÊTE VIDE** — c'est ce que reçoit le vérificateur quand l'en-tête
+/// dépassait le tampon et a été vidé — est illisible : mis de côté.
+#[test]
+fn un_en_tete_vide_est_illisible() {
+    assert_eq!(auteurs(b""), Auteurs::Illisible);
 }

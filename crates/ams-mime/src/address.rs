@@ -47,10 +47,12 @@
 //! client y montre pourtant `victime@banque.test`. Ne rien évaluer sur ces
 //! formes ferait sortir de DMARC un `From:` que la 0.2.77 jugeait — revue du
 //! 2026-12-17, défaut B1. C'est l'appelant qui ferme ce trou : le vérificateur
-//! DMARC d'`ams-loop-tokio` juge CHAQUE domaine qui suit une arobase dans la
-//! valeur ENTIÈRE de chaque champ `From:` — noms de groupe, noms d'affichage et
-//! commentaires compris, car [`named_addresses`] saute le nom d'un groupe —, et
-//! retient le plus sévère.
+//! DMARC d'`ams-loop-tokio` juge le domaine qui suit chaque `@` (et `＠`) de
+//! chaque champ `From:`, sous plusieurs formes de la valeur — noms de groupe,
+//! noms d'affichage et commentaires compris, car [`named_addresses`] saute le
+//! nom d'un groupe —, et retient le plus sévère ; un domaine lu hors de
+//! l'adresse y voit sa politique plafonnée à `quarantine`. Le détail est dans
+//! `lire_domaines` (`crates/ams-loop-tokio/src/dmarc.rs`).
 
 use crate::Error;
 use crate::decode::decode_encoded_words;
