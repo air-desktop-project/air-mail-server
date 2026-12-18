@@ -184,18 +184,13 @@ async fn un_resolveur_injoignable_ajourne() {
 // ── CE QU'ON NE SAIT PAS LIRE ───────────────────────────────────────────────
 
 #[tokio::test]
-async fn un_from_illisible_ou_multiple_rend_le_message_inutilisable() {
-    // §6.6.1 : avec deux auteurs, il y a deux politiques, et rien pour dire
-    // laquelle s'applique.
+async fn un_from_sans_domaine_lisible_rend_le_message_inutilisable() {
     let table: &[(&str, &str)] = &[("_dmarc.example.com", "v=DMARC1; p=reject")];
     let resolveur = resolveur_par_nom(table).await;
     let verificateur = checker(resolveur, true);
     for entetes in [
-        &b"From: joe@example.com, marie@example.net\r\n\r\n"[..],
-        b"From: Joe SixPack\r\n\r\n",
+        &b"From: Joe SixPack\r\n\r\n"[..],
         b"To: marie@example.net\r\n\r\n",
-        // DEUX champs `From:` : la RFC 5322 §3.6 n'en admet qu'un.
-        b"From: joe@example.com\r\nFrom: marie@example.net\r\n\r\n",
         b"",
     ] {
         let resultat = verificateur.verdict(entetes, &authentifie(None, &[])).await;
@@ -207,6 +202,40 @@ async fn un_from_illisible_ou_multiple_rend_le_message_inutilisable() {
         );
         assert!(!resultat.applies);
     }
+}
+
+/// **PLUSIEURS AUTEURS : LE PLUS STRICT L'EMPORTE** (0.2.78). §6.6.1 de RFC
+/// 7489 laisse au receveur d'appliquer la politique la plus stricte ; jusqu'à
+/// 0.2.77, ce serveur tenait ces messages pour inutilisables et les remettait,
+/// si bien qu'ajouter un second auteur suffisait à sortir de `p=reject`.
+#[tokio::test]
+async fn plusieurs_auteurs_sont_juges_au_plus_strict() {
+    let table: &[(&str, &str)] = &[("_dmarc.example.com", "v=DMARC1; p=reject")];
+    let resolveur = resolveur_par_nom(table).await;
+    let verificateur = checker(resolveur, true);
+    for entetes in [
+        &b"From: joe@example.com, marie@example.net\r\n\r\n"[..],
+        // DEUX champs `From:` : la RFC 5322 §3.6 n'en admet qu'un.
+        b"From: joe@example.com\r\nFrom: marie@example.net\r\n\r\n",
+        b"From: marie@example.net\r\nFrom: joe@example.com\r\n\r\n",
+    ] {
+        let lisible = std::string::String::from_utf8_lossy(entetes);
+        let resultat = verificateur
+            .verdict(entetes, &authentifie(Some("example.net"), &[]))
+            .await;
+        assert_eq!(resultat.verdict, DmarcVerdict::Fail, "{lisible}");
+        assert_eq!(resultat.domain, "example.com", "{lisible}");
+        assert!(resultat.applies, "{lisible}");
+    }
+    // Aligné sur chacun des auteurs qui publient : rien ne s'oppose.
+    let aligne = verificateur
+        .verdict(
+            b"From: joe@example.com, marie@example.net\r\n\r\n",
+            &authentifie(Some("example.com"), &[]),
+        )
+        .await;
+    assert!(!aligne.applies);
+    assert_ne!(aligne.verdict, DmarcVerdict::Fail);
 }
 
 /// **`designated` DIT CE QUE LE DOMAINE DEMANDE ; `applies`, CE QU'ON OPPOSE.**

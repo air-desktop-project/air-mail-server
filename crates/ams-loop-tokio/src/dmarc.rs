@@ -48,10 +48,11 @@ pub enum DmarcVerdict {
     NoPolicy,
     /// La politique n'a pas pu être résolue. Le pair peut réessayer.
     TempError,
-    /// Le `From:` est illisible, ou porte plusieurs auteurs.
+    /// Aucun domaine ne se lit dans le `From:` — ou il en porte trop pour les
+    /// juger tous ([`DOMAINES_JUGES_MAX`]), et alors `reject` est désigné.
     ///
-    /// RFC 7489 §6.6.1 : avec deux auteurs, il y a deux politiques, et rien
-    /// pour dire laquelle s'applique.
+    /// Un `From:` à plusieurs auteurs n'en relève plus (0.2.78) : chaque
+    /// domaine est jugé, et le plus sévère l'emporte (RFC 7489 §6.6.1).
     Unusable,
 }
 
@@ -149,8 +150,24 @@ impl DmarcChecker {
     /// Évalue un message.
     ///
     /// `entetes` est le bloc d'en-tête retenu pendant que le corps s'écoulait.
+    ///
+    /// # UN `From:` AMBIGU EST JUGÉ SUR TOUT CE QU'IL LAISSE LIRE (0.2.78)
+    ///
+    /// Quand le `From:` ne livre pas UN domaine sans ambiguïté — adresse mal
+    /// délimitée, plusieurs adresses, groupe, plusieurs champs `From:` —, chaque
+    /// domaine qu'un lecteur peut y voir est jugé ([`domaines_affiches`]), et
+    /// le résultat retenu est le PLUS SÉVÈRE : un seul `p=reject` désigné suffit
+    /// à refuser. C'est ce que §6.6.1 de RFC 7489 prévoit pour un `From:` à
+    /// plusieurs domaines.
+    ///
+    /// La première écriture de 0.2.78 tenait ces formes pour inutilisables et
+    /// les remettait : un `From:` que la 0.2.77 jugeait sur `banque.test`, et
+    /// refusait sous `p=reject`, passait alors (revue du 2026-12-17, B1).
+    ///
+    /// [`DmarcVerdict::Unusable`] ne reste que pour un `From:` dont AUCUN
+    /// domaine ne se lit.
     pub async fn verdict(&self, entetes: &[u8], auth: &Authenticated) -> DmarcResult {
-        let mut resultat = DmarcResult {
+        let inutilisable = DmarcResult {
             domain: String::new(),
             verdict: DmarcVerdict::Unusable,
             policy: Policy::None,
@@ -158,11 +175,46 @@ impl DmarcChecker {
             applies: false,
             report: None,
         };
+        match auteurs(entetes) {
+            Auteurs::Aucun => inutilisable,
+            Auteurs::Un(from) => self.evaluer(from, auth).await,
+            Auteurs::Plusieurs(domaines) => {
+                let mut pire: Option<DmarcResult> = None;
+                for domaine in domaines {
+                    let juge = self.evaluer(domaine, auth).await;
+                    pire = Some(match pire {
+                        Some(retenu) if severite(&retenu) >= severite(&juge) => retenu,
+                        _ => juge,
+                    });
+                }
+                pire.unwrap_or(inutilisable)
+            }
+            Auteurs::Trop => DmarcResult {
+                // **TROP DE DOMAINES POUR LES JUGER TOUS** : en juger une partie
+                // laisserait l'expéditeur cacher la banque derrière dix leurres.
+                // On rend la disposition la plus sévère sans l'attribuer à un
+                // domaine : inutilisable (`permerror` dans la trace), mais
+                // `reject` désigné, et opposé si ce serveur oppose.
+                domain: String::new(),
+                verdict: DmarcVerdict::Unusable,
+                policy: Policy::Reject,
+                designated: true,
+                applies: self.enforce,
+                report: None,
+            },
+        }
+    }
 
-        let Some(from) = domaine_de_l_auteur(entetes) else {
-            return resultat;
+    /// Évalue DMARC pour UN domaine d'auteur.
+    async fn evaluer(&self, from: Vec<u8>, auth: &Authenticated) -> DmarcResult {
+        let mut resultat = DmarcResult {
+            domain: String::from_utf8_lossy(&from).into_owned(),
+            verdict: DmarcVerdict::Unusable,
+            policy: Policy::None,
+            designated: false,
+            applies: false,
+            report: None,
         };
-        resultat.domain = String::from_utf8_lossy(&from).into_owned();
 
         // ── La politique se cherche en DEUX temps (§6.6.3) ──────────────────
         //
@@ -307,15 +359,132 @@ enum Trouvee {
     Panne,
 }
 
-/// Le domaine du `From:`, s'il y en a un et un seul.
-fn domaine_de_l_auteur(entetes: &[u8]) -> Option<Vec<u8>> {
-    let message = Message::parse(entetes, &MimeLimits::DEFAULT).ok()?;
-    // §6.6.1 : DEUX champs `From:` valent un message inutilisable, tout comme
-    // deux adresses dans un seul champ. La RFC 5322 §3.6 n'en admet qu'un.
-    let mut trouves = message.fields().filter(|champ| champ.name_is(b"From"));
-    let champ = trouves.next()?;
-    if trouves.next().is_some() {
-        return None;
+/// Ce qu'on peut juger des auteurs d'un message.
+enum Auteurs {
+    /// Aucun domaine ne se lit : DMARC n'a rien à juger.
+    Aucun,
+    /// Un seul champ `From:`, un seul domaine, lu sans ambiguïté.
+    Un(Vec<u8>),
+    /// Plusieurs domaines lisibles, à juger tous.
+    Plusieurs(Vec<Vec<u8>>),
+    /// Plus de [`DOMAINES_JUGES_MAX`] domaines lisibles.
+    Trop,
+}
+
+/// Combien de domaines d'un même `From:` on accepte de juger.
+///
+/// Chacun coûte jusqu'à deux questions DNS. Un `From:` honnête en porte un ;
+/// au-delà de cette borne, le message reçoit la disposition la plus sévère
+/// plutôt qu'un jugement partiel.
+pub const DOMAINES_JUGES_MAX: usize = 8;
+
+/// Les domaines d'auteur d'un message.
+fn auteurs(entetes: &[u8]) -> Auteurs {
+    let Ok(message) = Message::parse(entetes, &MimeLimits::DEFAULT) else {
+        return Auteurs::Aucun;
+    };
+    let champs: Vec<&[u8]> = message
+        .fields()
+        .filter(|champ| champ.name_is(b"From"))
+        .map(|champ| champ.raw_value())
+        .collect();
+    // LE CAS ORDINAIRE : un champ, une adresse, un domaine — et rien d'autre à
+    // lire dans ce que l'affichage en montre.
+    let mut domaines: Vec<Vec<u8>> = Vec::new();
+    if let [seul] = champs.as_slice()
+        && let Ok(domaine) = author_domain(seul)
+    {
+        domaines.push(domaine.to_vec());
     }
-    author_domain(champ.raw_value()).ok().map(<[u8]>::to_vec)
+    for valeur in &champs {
+        for domaine in domaines_affiches(valeur) {
+            if !domaines.iter().any(|vu| vu.eq_ignore_ascii_case(&domaine)) {
+                domaines.push(domaine);
+            }
+        }
+    }
+    if domaines.len() > DOMAINES_JUGES_MAX {
+        return Auteurs::Trop;
+    }
+    match <[Vec<u8>; 1]>::try_from(domaines) {
+        Ok([seul]) => Auteurs::Un(seul),
+        Err(domaines) if domaines.is_empty() => Auteurs::Aucun,
+        Err(domaines) => Auteurs::Plusieurs(domaines),
+    }
+}
+
+/// Les domaines qu'un lecteur peut voir dans un champ d'adresse.
+///
+/// Pour chaque adresse que [`ams_mime::named_addresses`] rend — c'est ce que le
+/// JSON des clients montre, et l'`ENVELOPE` d'IMAP découpe la même chose —, on
+/// prend la forme affichée ([`ams_mime::write_addr_spec`] : commentaires, blancs
+/// et plis ôtés) et l'on retient ce qui suit CHAQUE arobase, chaînes citées
+/// comprises : `<victime@banque.test>pirate@attaquant.test>` livre les deux
+/// domaines, et `"Banque <victime@banque.test>" pirate@attaquant.test>` aussi —
+/// un client peut y lire la banque.
+///
+/// Le domaine se lit en traversant guillemets et contre-obliques — un client
+/// qui les défait montre `banque.test` pour `ban"q"ue.test` —, en minuscules,
+/// jusqu'au premier octet qui n'est ni lettre, ni chiffre, ni `-`, `_` ou `.`.
+///
+/// **TROP LIRE NE COÛTE RIEN À LA SÛRETÉ** : un domaine de plus ne peut que
+/// rendre le jugement plus sévère, jamais plus clément. Le prix est ailleurs :
+/// `"a@b"@d.test` fait aussi juger `b`, et ce message ne peut plus obtenir
+/// mieux que ce que `b` obtient.
+#[must_use]
+pub fn domaines_affiches(valeur: &[u8]) -> Vec<Vec<u8>> {
+    let mut domaines: Vec<Vec<u8>> = Vec::new();
+    for une in ams_mime::named_addresses(valeur) {
+        let mut rendue = std::vec![0_u8; une.address.len()];
+        let Ok(ecrits) = ams_mime::write_addr_spec(une.address, &mut rendue) else {
+            continue;
+        };
+        let rendue = rendue.get(..ecrits).unwrap_or_default();
+        for (rang, octet) in rendue.iter().enumerate() {
+            if *octet != b'@' {
+                continue;
+            }
+            let domaine = domaine_lisible(rendue.get(rang.saturating_add(1)..).unwrap_or_default());
+            if !domaine.is_empty() && !domaines.contains(&domaine) {
+                domaines.push(domaine);
+            }
+        }
+    }
+    domaines
+}
+
+/// Le domaine qu'un lecteur lit au début de `texte`.
+fn domaine_lisible(texte: &[u8]) -> Vec<u8> {
+    let mut domaine = Vec::new();
+    for octet in texte {
+        match octet {
+            b'"' | b'\\' => {}
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                domaine.push(octet.to_ascii_lowercase());
+            }
+            _ => break,
+        }
+    }
+    while domaine.last() == Some(&b'.') {
+        domaine.pop();
+    }
+    while domaine.first() == Some(&b'.') {
+        domaine.remove(0);
+    }
+    domaine
+}
+
+/// Le rang de sévérité d'un résultat : le plus haut l'emporte.
+///
+/// Un refus désigné, puis une quarantaine désignée, puis un échec que rien ne
+/// sanctionne, puis l'erreur temporaire, l'absence de politique, et le succès.
+fn severite(resultat: &DmarcResult) -> u8 {
+    match (resultat.verdict, resultat.designated, resultat.policy) {
+        (DmarcVerdict::Fail, true, Policy::Reject) => 6,
+        (DmarcVerdict::Fail, true, _) => 5,
+        (DmarcVerdict::Fail, false, _) => 4,
+        (DmarcVerdict::TempError, _, _) => 3,
+        (DmarcVerdict::NoPolicy | DmarcVerdict::Unusable, _, _) => 2,
+        (DmarcVerdict::Pass, _, _) => 1,
+    }
 }

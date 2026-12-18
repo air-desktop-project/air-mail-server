@@ -230,9 +230,13 @@ fn ecrire_adresse(plume: &mut Plume<'_>, element: &[u8]) -> Result<(), Error> {
         Some(rang) => {
             ecrire_texte_cite(plume, adresse.get(..rang).unwrap_or_default())?;
             plume.pousser(b" ")?;
-            ecrire_texte_cite(
+            // **L'HÔTE GARDE SES GUILLEMETS** (0.2.78, défaut M-a) : un domaine
+            // n'en porte pas, et les défaire montrait `banque.test` là où
+            // `author_domain` lisait `ban"q"ue.test`. On montre ce qui est écrit.
+            ecrire_texte(
                 plume,
                 adresse.get(rang.saturating_add(1)..).unwrap_or_default(),
+                false,
             )?;
         }
         None => {
@@ -248,6 +252,18 @@ fn ecrire_adresse(plume: &mut Plume<'_>, element: &[u8]) -> Result<(), Error> {
 /// Écrit un texte d'adresse : guillemets retirés, échappements défaits,
 /// commentaires sautés, puis recité aux règles d'IMAP.
 fn ecrire_texte_cite(plume: &mut Plume<'_>, texte: &[u8]) -> Result<(), Error> {
+    ecrire_texte(plume, texte, true)
+}
+
+/// Écrit un texte d'adresse, commentaires sautés, recité aux règles d'IMAP.
+///
+/// `defaire_guillemets` dit si une chaîne citée de la RFC 5322 se rend par son
+/// contenu (nom, partie locale) ou telle quelle, guillemets compris (hôte).
+fn ecrire_texte(
+    plume: &mut Plume<'_>,
+    texte: &[u8],
+    defaire_guillemets: bool,
+) -> Result<(), Error> {
     let texte = texte.trim_ascii();
     // ON REGARDE AVANT D'ÉCRIRE. Un texte qui n'est QUE commentaire ne vaut
     // rien, et l'on ne s'en aperçoit qu'après l'avoir traversé : ouvrir les
@@ -271,7 +287,7 @@ fn ecrire_texte_cite(plume: &mut Plume<'_>, texte: &[u8]) -> Result<(), Error> {
                 blanc = true;
                 i = i.saturating_add(1);
             }
-            b'"' => {
+            b'"' if defaire_guillemets => {
                 // Une chaîne citée : son CONTENU est le texte, échappements
                 // défaits. Les guillemets, eux, appartiennent à la RFC 5322 et
                 // pas à ce que le nom vaut.

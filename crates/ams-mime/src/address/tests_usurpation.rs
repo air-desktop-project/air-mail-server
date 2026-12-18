@@ -5,9 +5,21 @@
 //! `attaquant.test` pendant que `named_addresses` (le JSON des clients) et
 //! l'`ENVELOPE` d'IMAP rendaient `victime@banque.test`.
 //!
-//! La propriété éprouvée ici : **ou bien les trois lecteurs désignent la même
-//! adresse, ou bien `author_domain` refuse — et alors aucun des deux autres ne
-//! montre, nette, une adresse que DMARC n'aurait pas jugée.**
+//! La propriété éprouvée ici : **quand `author_domain` rend un domaine, c'est
+//! celui de l'adresse que `named_addresses` et l'`ENVELOPE` montrent.**
+//!
+//! # CE QUE CES TESTS NE PROUVENT PAS
+//!
+//! Quand `author_domain` refuse, l'affichage peut encore montrer une adresse
+//! nette : `amis: victime@banque.test;`, `victime@banque.test, x@y.test`,
+//! `victime@banque.test (`, `Banque <victime@banque(x).test>`, un domaine plié,
+//! une U+00A0 après le domaine, deux champs `From:` — la revue de `799ad9c5`
+//! les a relevés, et la première rédaction de ce fichier affirmait le
+//! contraire. Ce qui les couvre n'est pas dans cette crate : le vérificateur
+//! DMARC d'`ams-loop-tokio` juge alors chaque domaine lisible et retient le
+//! plus sévère (`crates/ams-loop-tokio/tests/dmarc_from_ambigu.rs`).
+//! [`refuse`] ne vérifie l'absence d'adresse nette que pour les formes qu'il
+//! reçoit — des pièges dont l'élément est rendu entier.
 
 use super::{author_domain, bare_address, named_addresses, sole_address, write_addr_spec};
 use crate::{Error, Limits, write_envelope};
@@ -64,8 +76,8 @@ fn concordent(valeur: &str, locale: &str, domaine_attendu: &str) {
     );
 }
 
-/// `author_domain` refuse, et ni le JSON ni l'`ENVELOPE` ne montrent une
-/// adresse nette de la banque ou de l'attaquant.
+/// `author_domain` refuse, et — pour CETTE forme — ni le JSON ni l'`ENVELOPE`
+/// ne montrent une adresse nette de la banque ou de l'attaquant.
 fn refuse(valeur: &str, erreur: Error) {
     assert_eq!(domaine(valeur), Err(erreur), "DMARC, « {valeur} »");
     assert_eq!(sole_address(valeur.as_bytes()), Err(erreur), "« {valeur} »");
@@ -248,4 +260,28 @@ fn les_formes_ordinaires_concordent() {
         "banque.test",
     );
     concordent("Banque\r\n <victime@banque.test>", "victime", "banque.test");
+}
+
+/// **UN GUILLEMET OU UNE CONTRE-OBLIQUE DANS LE DOMAINE FONT REFUSER** (revue
+/// de `799ad9c5`, M-a). Un client qui défait les guillemets montre
+/// `banque.test` ; DMARC aurait cherché la politique de `ban"q"ue.test`, que
+/// personne ne publie.
+#[test]
+fn un_guillemet_dans_le_domaine_fait_refuser() {
+    for valeur in [
+        "Banque <victime@ban\"q\"ue.test>",
+        "victime@\"banque.test\"",
+        "Banque <victime@banque.test\"\">",
+        "Banque <victime@ban\\que.test>",
+    ] {
+        assert_eq!(domaine(valeur), Err(Error::NoAddress), "« {valeur} »");
+    }
+    // L'`ENVELOPE` ne défait plus les guillemets de l'hôte : elle montre ce
+    // qui est écrit, et non le `banque.test` que DMARC n'a pas lu.
+    let compose = enveloppe("Banque <victime@ban\"q\"ue.test>");
+    assert!(
+        compose.contains("\"victime\" \"ban\\\"q\\\"ue.test\""),
+        "{compose}"
+    );
+    assert!(!compose.contains("\"banque.test\""), "{compose}");
 }

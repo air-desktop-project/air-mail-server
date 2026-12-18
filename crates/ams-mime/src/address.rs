@@ -36,9 +36,20 @@
 //! sait pas délimiter sans ambiguïté : un chevron jamais fermé, un `<` dans
 //! l'adresse, un `>` ou une `)` égarés, autre chose que du blanc ou un
 //! commentaire après le `>`, deux arobases hors chaîne et hors commentaire, une
-//! chaîne ou un commentaire jamais fermés. DMARC tient ce refus pour un `From:`
-//! inutilisable ; l'affichage, lui, rend l'élément ENTIER comme adresse, sans
-//! nom — il ne montre donc jamais, nette, une adresse que DMARC n'a pas jugée.
+//! chaîne ou un commentaire jamais fermés. L'affichage, lui, rend alors
+//! l'élément ENTIER comme adresse, sans nom.
+//!
+//! # CE QUE CETTE CRATE NE GARANTIT PAS, ET QUI LE GARANTIT
+//!
+//! Un refus d'[`author_domain`] ne dit PAS que rien d'utilisable ne s'affiche :
+//! `amis: victime@banque.test;`, `victime@banque.test, x@y.test`,
+//! `victime@banque.test (` ou `<victime@banque(x).test>` sont refusés ici, et un
+//! client y montre pourtant `victime@banque.test`. Ne rien évaluer sur ces
+//! formes ferait sortir de DMARC un `From:` que la 0.2.77 jugeait — revue du
+//! 2026-12-17, défaut B1. C'est l'appelant qui ferme ce trou : le vérificateur
+//! DMARC d'`ams-loop-tokio` juge alors CHAQUE domaine lisible dans ce que
+//! [`named_addresses`] rend, sur tous les champs `From:`, et retient le plus
+//! sévère.
 
 use crate::Error;
 use crate::decode::decode_encoded_words;
@@ -83,8 +94,17 @@ pub fn author_domain(value: &[u8]) -> Result<&[u8], Error> {
 }
 
 /// Un octet qu'un `dot-atom` ou un `domain-literal` peut porter.
+///
+/// **NI GUILLEMET NI CONTRE-OBLIQUE** (0.2.78, défaut M-a) : `ban"q"ue.test` se
+/// jugeait tel quel — aucune politique à ce nom — pendant que l'`ENVELOPE`
+/// défaisait les guillemets et montrait `banque.test`. Un domaine qui en porte
+/// n'est pas un domaine ; le vérificateur DMARC juge alors ce qui s'affiche.
 fn est_octet_de_domaine(octet: u8) -> bool {
-    (0x21..=0x7E).contains(&octet) && !matches!(octet, b'(' | b')' | b'<' | b'>' | b',' | b'@')
+    (0x21..=0x7E).contains(&octet)
+        && !matches!(
+            octet,
+            b'(' | b')' | b'<' | b'>' | b',' | b'@' | b'"' | b'\\'
+        )
 }
 
 /// Ce qui reste ne porte-t-il que du blanc et des commentaires ?
@@ -463,11 +483,15 @@ impl<'a> Iterator for NamedAddresses<'a> {
 ///
 /// # CE QUI NE SE DÉLIMITE PAS SE REND ENTIER, SANS NOM
 ///
-/// La délimitation est celle de [`sole_address`], donc de DMARC. Quand elle
-/// refuse, l'élément entier devient l'adresse : un client montre alors
+/// La délimitation est celle de [`sole_address`]. Quand elle refuse,
+/// l'élément entier devient l'adresse : un client montre alors
 /// `<victime@banque.test>pirate@attaquant.test>` tel quel, et non
-/// `victime@banque.test` — une adresse nette que DMARC n'aurait pas jugée.
-/// Le jeter serait taire un auteur que le message nomme.
+/// `victime@banque.test` découpé à sa place. Le jeter serait taire un auteur
+/// que le message nomme.
+///
+/// **Ce rendu ne suffit pas à protéger** : un client peut encore y lire
+/// `banque.test`. C'est pourquoi le vérificateur DMARC juge chaque domaine que
+/// ce rendu laisse lire, et non le seul refus de [`author_domain`].
 pub(crate) fn lire_element(element: &[u8]) -> NamedAddress<'_> {
     delimiter_adresse(element).unwrap_or(NamedAddress {
         name: &[],

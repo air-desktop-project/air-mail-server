@@ -1988,14 +1988,52 @@ le message aligné qui suit passe.
 > (`address::delimiter_adresse`) ; elle REFUSE ce qu'elle ne sait pas délimiter
 > sans ambiguïté — texte après le `>`, second chevron, `<` dans l'adresse, `>` ou
 > `)` égarés, chevron, chaîne ou commentaire jamais fermés, deux arobases hors
-> chaîne, groupe. DMARC tient ce refus pour un `From:` inutilisable : jamais
-> `pass`, aucune politique appliquée, et — c'est nouveau — l'en-tête
-> `Authentication-Results` écrit `dmarc=permerror` sans `header.from`, au lieu de
-> se taire. L'affichage rend alors l'élément ENTIER comme adresse, sans nom.
-> **Ce qui ne change pas, et reste une décision à prendre** : un `From:`
-> inutilisable est REMIS, comme l'était déjà un `From:` à plusieurs auteurs ; la
-> politique du domaine affiché (`p=reject` de la banque) ne s'y applique pas.
-> §6.6.1 de RFC 7489 permettrait de le refuser.
+> chaîne, groupe. L'affichage rend alors l'élément ENTIER comme adresse, sans
+> nom. Un guillemet ou une contre-oblique dans le domaine font aussi refuser
+> (`victime@ban"q"ue.test` : un client qui défait les guillemets montre
+> `banque.test`, que DMARC n'aurait pas cherché), et l'`ENVELOPE` ne défait plus
+> les guillemets de l'hôte.
+>
+> **Un refus n'est PAS une sortie de DMARC.** La première écriture de 0.2.78
+> (`799ad9c5`) tenait tout refus pour un `From:` inutilisable, remis sans
+> politique : des formes que la 0.2.77 jugeait sur `banque.test` et refusait
+> sous `p=reject` — `Banque: victime@banque.test`, `Banque <victime@banque.test>
+> x`, `victime@banque.test )` — passaient. Elle affirmait aussi que l'affichage
+> ne montrait jamais nette une adresse que DMARC n'avait pas jugée, ce qui était
+> faux : `amis: victime@banque.test;`, `victime@banque.test, x@y.test`, un
+> domaine plié ou suivi d'une U+00A0, deux champs `From:` s'affichent comme la
+> banque (revue du 2026-12-17). Désormais, quand le `From:` ne livre pas UN
+> domaine sans ambiguïté, le vérificateur (`ams-loop-tokio`, `dmarc.rs`) juge
+> CHAQUE domaine qu'on peut lire dans ce que `named_addresses` rend, sur TOUS les
+> champs `From:`, et retient le résultat le plus sévère — un seul `p=reject`
+> désigné suffit à refuser, comme §6.6.1 de RFC 7489 le prévoit pour plusieurs
+> auteurs. **Cela change aussi le sort d'un `From:` honnête à plusieurs
+> auteurs** (`joe@example.com, marie@example.net`, ou deux champs `From:`) :
+> jusqu'à 0.2.77 il était remis sans politique ; il est désormais refusé si
+> l'un des domaines publie `p=reject` et que rien ne s'aligne sur lui — sans
+> quoi ajouter un second auteur suffisait à sortir de `p=reject`. Au-delà de 8 domaines (`DOMAINES_JUGES_MAX`), le message reçoit la
+> disposition la plus sévère sans en juger aucun. Seul un `From:` où AUCUN
+> domaine ne se lit (`undisclosed-recipients:;`, `Banque`) reste inutilisable :
+> il est REMIS, et l'en-tête `Authentication-Results` écrit `dmarc=permerror`
+> sans `header.from` au lieu de se taire (décision du BDFL, 2026-12-17). Un essai
+> différentiel vérifie, forme par forme, que rien n'est jugé plus clémentement
+> qu'en 0.2.77 (`tests/dmarc_from_ambigu.rs`).
+>
+> **Ce que le domaine lisible coûte** : il se lit derrière CHAQUE arobase, même
+> entre guillemets, en traversant guillemets et contre-obliques. Trop lire ne
+> rend jamais plus clément, mais `"a@b"@d.test` fait aussi juger `b`, et le
+> rapport agrégé ne part qu'au domaine retenu.
+>
+> **Laissé au lot 2, et dit ici pour ne pas être oublié** :
+> - la **route source** `<@relay.test:jean@d.test>` : la 0.2.77 la jugeait sur
+>   `d.test`, `author_domain` la refuse désormais ; elle est jugée sur
+>   `relay.test` et `d.test` par la règle ci-dessus. La lire comme §4.4 de RFC
+>   5322 (obs-route, à ignorer) reste à faire ;
+> - les **domaines EAI** (`jean@bücher.test`) : refusés par `author_domain`, et
+>   le domaine lisible s'arrête au premier octet non ASCII — `b` est jugé, et ne
+>   publie rien. Aucune forme U-label n'est convertie en A-label ;
+> - `contient_sans_casse`, en O(n·m) : la recherche sans casse du `SEARCH` d'IMAP
+>   n'est pas linéaire, comme `decode_encoded_words` ne l'était pas (M6).
 >
 > **Même version, défaut M6** : `decode_encoded_words` relançait à chaque `=?` la
 > recherche de `?=` jusqu'au bout de la valeur — `=?a?B?x` répété sur les 256 Kio

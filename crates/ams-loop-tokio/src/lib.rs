@@ -126,7 +126,10 @@ pub use dkim::{
     DkimChecker, DkimResult, DkimSigner, DkimStream, DkimVerdict, PublicationDkim, Urandom,
     publication_dkim, replier_la_signature,
 };
-pub use dmarc::{Authenticated, DmarcChecker, DmarcResult, DmarcVerdict, PourRapport};
+pub use dmarc::{
+    Authenticated, DOMAINES_JUGES_MAX, DmarcChecker, DmarcResult, DmarcVerdict, PourRapport,
+    domaines_affiches,
+};
 pub use error::Error;
 pub use guard::SharedGuard;
 pub use mtasts::Sts;

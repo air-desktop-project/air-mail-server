@@ -1632,12 +1632,12 @@ where
             // rien ne s'applique, et écrire `dmarc=pass` sur un message qui
             // échoue en ferait un en-tête qui ment.
             //
-            // **UN `From:` INUTILISABLE SE DIT AUSSI** (0.2.78, M1) : ambigu,
-            // multiple ou illisible, il n'a livré aucun domaine, et aucune
-            // politique ne s'y applique. Ne rien écrire laissait un lecteur — un
-            // filtre, un client — sans un mot là où le message n'a PAS pu être
-            // jugé. `dmarc=permerror`, sans `header.from`, le dit ; ce n'est
-            // jamais un `pass`.
+            // **UN `From:` INUTILISABLE SE DIT AUSSI** (0.2.78) : aucun domaine
+            // ne s'y lit (un `From:` ambigu qui en laisse lire un est jugé sur
+            // tous, voir `DmarcChecker::verdict`). Ne rien écrire laissait un
+            // lecteur — un filtre, un client — sans un mot là où le message n'a
+            // PAS pu être jugé. `dmarc=permerror`, sans `header.from`, le dit ;
+            // ce n'est jamais un `pass`.
             dmarc_vu = match resultat.verdict {
                 DmarcVerdict::Unusable => Some((ams_mime::DmarcResult::PermError, String::new())),
                 _ => resultat
