@@ -2028,7 +2028,8 @@ le message aligné qui suit passe.
 > lit `banque.test`). Chaque forme est lue telle quelle — le domaine s'arrête
 > au premier octet non ASCII — puis REPLIÉE : U+FF01 à U+FF5E ramenés à
 > l'ASCII, U+3002 et U+FF61 à `.`, tout autre caractère non ASCII, tout octet
-> qui n'est pas de l'UTF-8 valide et tout contrôle ASCII ÔTÉS
+> qui n'est pas de l'UTF-8 valide et les contrôles ASCII ÔTÉS — sauf la
+> tabulation, gardée comme le blanc
 > (`victime@\u{200b}banque.test` et `victime@ｂａｎｑｕｅ.test` se lisent
 > `banque.test`). Si la valeur porte un `=?`, sa forme DÉCODÉE (RFC 2047) se
 > lit de la même façon : `=?utf-8?q?victime=40banque.test?=` se juge sur
@@ -2048,9 +2049,15 @@ le message aligné qui suit passe.
 > groupe sans `<…>`, mot encodé) voit un `p=reject` ramené à `quarantine` :
 > `"'jean@yahoo.fr' via Liste" <liste@d.test>` est mis de côté, pas refusé,
 > alors que `Jean <jean@yahoo.fr>` l'est. Les formes que la 0.2.77 jugeait sur
-> la banque restent refusées — le différentiel l'exige : dans
+> la banque restent jugées sous `p=reject` — le différentiel l'exige : dans
 > `Banque <victime@banque.test>:x@attaquant.test;`, la banque est dans un
-> `<…>`.
+> `<…>`. « Refusées » veut dire `policy = reject` désigné : le refus EFFECTIF
+> (`550`) n'a lieu que si ce serveur oppose ses refus (`enforce`) ; en
+> observation, rien n'est refusé. **En observation AVEC un dossier de
+> quarantaine, un domaine plafonné va EN QUARANTAINE dès le déploiement**,
+> puisque la quarantaine ne dépend pas d'`enforce` : les messages des listes
+> qui écrivent `"'jean@yahoo.fr' via Liste" <liste@…>` y iront si `yahoo.fr`
+> publie `p=reject` ou `p=quarantine` et que rien ne s'aligne sur lui.
 >
 > **L'en-tête se lit deux fois.** `Message::parse` refuse un LF nu, une ligne de
 > plus de 998 octets, plus de 1024 champs, et la forme `obs-from` (`From :`,
@@ -2116,6 +2123,15 @@ le message aligné qui suit passe.
 > - les **rebonds vers les listes** : en `enforce` et sans dossier de
 >   quarantaine, un `From:` illisible venu d'une liste est refusé, et la liste
 >   reçoit un rebond ;
+> - un **mot encodé DANS l'adresse** (`<victime@=?utf-8?q?banque.test?=>`) :
+>   sa forme décodée est lue comme hors de l'adresse, donc plafonnée ; elle
+>   devrait compter comme adresse ;
+> - des **chevrons dans un commentaire** (`(<victime@banque.test>)`) ne comptent
+>   pas comme adresse ; ils le devraient peut-être, un client pouvant les
+>   montrer ;
+> - la **déduplication des parties lues** : une même partie est relue sous
+>   chaque forme et dans les deux lectures de l'en-tête — jusqu'à 216 lectures
+>   par octet mesurées, linéaires mais coûteuses ;
 > - la **course de `main.rs`** que trahit `ams-server/tests/chiffrement.rs`
 >   (`le_registre_de_reception_consigne_ou_refuse`) : le serveur annonce
 >   « écoute sur » avant de créer le répertoire du registre de réception, et

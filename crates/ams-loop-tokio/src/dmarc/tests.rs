@@ -220,8 +220,13 @@ fn compte(entetes: &[u8]) -> usize {
 /// Un en-tête de `taille` octets environ, fait de `motif` répété dans un
 /// `From:` plié tous les 900 octets.
 fn from_de(motif: &[u8], taille: usize, fin: &[u8]) -> std::vec::Vec<u8> {
-    let mut entetes = b"From: x".to_vec();
-    let mut ligne = 7_usize;
+    plie(b"From: x", motif, taille, fin)
+}
+
+/// [`from_de`], derrière un début de champ choisi.
+fn plie(debut: &[u8], motif: &[u8], taille: usize, fin: &[u8]) -> std::vec::Vec<u8> {
+    let mut entetes = debut.to_vec();
+    let mut ligne = debut.len();
     while entetes.len() < taille {
         if ligne > 900 {
             entetes.extend_from_slice(b"\r\n ");
@@ -262,7 +267,7 @@ fn la_collecte_est_lineaire() {
         entetes.extend_from_slice(b"\r\n");
         entetes
     };
-    let formes: [(&str, &Fabrique); 13] = [
+    let formes: [(&str, &Fabrique); 17] = [
         ("domaines distincts", &distincts),
         ("domaine répété", &|n| from_de(b",a@b.test", n, b"")),
         ("arobases", &|n| from_de(b"@", n, b"")),
@@ -281,6 +286,19 @@ fn la_collecte_est_lineaire() {
         ("pleine chasse", &|n| from_de("＠ａ。".as_bytes(), n, b"")),
         ("blancs après l'arobase", &|n| from_de(b"@a b", n, b"")),
         ("chevrons jamais fermés", &|n| from_de(b"<@a", n, b"")),
+        // Les quatre pires formes relevées par la revue de `301af2df`.
+        ("chevron ouvert puis `(@a`", &|n| {
+            plie(b"From: <x@b ", b"(@a", n, b"")
+        }),
+        ("mot encodé puis `(@a`", &|n| {
+            plie(b"From: x@b =?utf-8?q?a=40a?= ", b"(@a", n, b"")
+        }),
+        ("`(@a=?` derrière un mot encodé", &|n| {
+            plie(b"From: =?a?q?b?= x@b ", b"(@a=?", n, b"")
+        }),
+        ("adresse puis `(@a`", &|n| {
+            plie(b"From: x@b ", b"(@a", n, b"")
+        }),
         ("champs répétés", &champs_repetes),
     ];
     for (nom, forme) in formes {
@@ -293,15 +311,15 @@ fn la_collecte_est_lineaire() {
             grand.len()
         );
         // Une constante, et non une puissance : l'en-tête est lu deux fois
-        // (lecteur strict et lecteur tolérant), chaque valeur en trois formes
-        // (et décodée si elle porte un `=?`), chacune lue deux fois, chaque
-        // domaine
-        // comparé à au plus huit autres ; les parties d'adresse sont relues, et
-        // chaque forme l'est aussi repliée. Cent vingt-huit lectures par octet
-        // laissent de la marge ; c'est le doublement, ci-dessous, qui prouve
-        // la linéarité.
+        // (lecteur strict et lecteur tolérant), chaque valeur sous trois
+        // formes (et décodée si elle porte un `=?`), chacune lue telle quelle
+        // et repliée, chaque domaine comparé à au plus huit autres, et les
+        // parties d'adresse sont relues. PIRE CAS MESURÉ (revue de `301af2df`,
+        // à 64 et 128 Kio) : 216 lectures par octet, pour `<x@b ` suivi de
+        // `(@a` répété. Le plafond de 320 n'est qu'un garde-fou ; c'est le
+        // doublement, ci-dessous, qui prouve la linéarité.
         assert!(
-            lus_grand <= grand.len().saturating_mul(128),
+            lus_grand <= grand.len().saturating_mul(320),
             "{nom} : {lus_grand} octets lus pour {}",
             grand.len()
         );
