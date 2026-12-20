@@ -1839,6 +1839,11 @@ where
             numero: etat.faits.numero,
             recue: crate::registre::maintenant_ms(),
             soumission,
+            // Le même nom que celui que la remise contrôle.
+            deposant: session
+                .submitter()
+                .map(|compte| ams_config::registre::borne_octets(compte).0)
+                .unwrap_or_default(),
             mail_from: session
                 .return_path()
                 .map(|chemin| ams_config::registre::borne_octets(chemin).0)

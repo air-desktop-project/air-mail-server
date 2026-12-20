@@ -177,6 +177,13 @@ Les choix de l'utilisateur priment sur les règles.
   pair banni.
 - L'outil : `air-mail-admin registre verifie|cherche`.
 
+> **0.2.79 (2026-12-20)** — chaque transaction SMTP dit aussi **quel compte l'a
+> soumise**
+> (`deposant`, vide pour du courrier entrant) et **combien de `From:`** portait
+> l'en-tête (`nombreFrom`). Les fichiers antérieurs se relisent : ces champs y
+> valent vide et zéro. Zéro se lit aussi quand l'en-tête, trop long, n'a pas été
+> retenu.
+
 **Pas encore** : l'horodatage de la fin de la poignée TLS, l'empreinte du
 ClientHello et le logiciel supposé (lot 3), les sessions sortantes (lot 3),
 le pays RIR et le verdict (lot 2). Les champs existent ou s'ajouteront au

@@ -2312,6 +2312,11 @@ fn une_soumission_en_regle_part_signee() {
             .iter()
             .all(|vue| vue.issue == ams_config::registre::IssueTransaction::Acceptee)
     );
+    assert!(
+        banc.transactions()
+            .iter()
+            .all(|vue| vue.deposant == "jean" && vue.entetes.nombre_from == 1)
+    );
 }
 
 /// **LE COURRIER ENTRANT NE CHANGE PAS D'UN OCTET** : ce qu'un inconnu envoie

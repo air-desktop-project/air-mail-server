@@ -340,6 +340,8 @@ pub struct EnTetes {
     pub sauts: u32,
     /// Une valeur a été tronquée.
     pub tronque: bool,
+    /// Les champs `From:` ; zéro aussi si l'en-tête n'a pas été retenu.
+    pub nombre_from: u32,
 }
 
 /// Comment une transaction s'est conclue.
@@ -395,6 +397,8 @@ pub struct Transaction {
     pub tls: Option<Tls>,
     /// Ce que le pair a dit de lui par `XABOUT`, ou vide.
     pub presentation: String,
+    /// Le compte authentifié qui soumet ; vide pour du courrier entrant.
+    pub deposant: String,
 }
 
 /// Une transaction écrite acceptée, que la remise n'a pas pu conclure.
@@ -604,6 +608,7 @@ fn ecrire_transaction(mut ecrit: transaction::Builder<'_>, lu: &Transaction) {
     ecrit.set_recue(lu.recue);
     ecrit.set_soumission(lu.soumission);
     ecrit.set_mail_from(lu.mail_from.as_str());
+    ecrit.set_deposant(lu.deposant.as_str());
     {
         let mut liste = ecrit
             .reborrow()
@@ -635,6 +640,7 @@ fn ecrire_transaction(mut ecrit: transaction::Builder<'_>, lu: &Transaction) {
         case.set_destinataires_visibles(tetes.destinataires_visibles);
         case.set_sauts(tetes.sauts);
         case.set_tronque(tetes.tronque);
+        case.set_nombre_from(tetes.nombre_from);
     }
     if let Some(spf) = &lu.spf {
         let mut case = ecrit.reborrow().init_spf();
@@ -862,6 +868,7 @@ fn lire_entetes(lu: capnp::Result<crate::ams_registre_capnp::en_tetes::Reader<'_
         destinataires_visibles: lu.get_destinataires_visibles(),
         sauts: lu.get_sauts(),
         tronque: lu.get_tronque(),
+        nombre_from: lu.get_nombre_from(),
     })
     .unwrap_or_default()
 }
@@ -873,6 +880,7 @@ fn lire_transaction(lu: transaction::Reader<'_>) -> Transaction {
         recue: lu.get_recue(),
         soumission: lu.get_soumission(),
         mail_from: texte(lu.get_mail_from()),
+        deposant: texte(lu.get_deposant()),
         destinataires: lu
             .get_destinataires()
             .map(|liste| {
@@ -1280,6 +1288,7 @@ pub fn en_json(quoi: &Enregistrement) -> String {
             objet.nombre("numero", u64::from(lu.numero));
             objet.nombre("recue", lu.recue);
             objet.booleen("soumission", lu.soumission);
+            objet.texte("deposant", &lu.deposant);
             objet.texte("mailFrom", &lu.mail_from);
             objet.brut(
                 "destinataires",
@@ -1299,6 +1308,7 @@ pub fn en_json(quoi: &Enregistrement) -> String {
             case.texte("messageId", &tetes.message_id);
             case.texte("date", &tetes.date);
             case.texte("from", &tetes.from);
+            case.nombre("nombreFrom", u64::from(tetes.nombre_from));
             case.texte("sender", &tetes.sender);
             case.texte("replyTo", &tetes.reply_to);
             case.texte("listId", &tetes.list_id);
@@ -1413,7 +1423,10 @@ pub fn en_tetes(bloc: &[u8]) -> EnTetes {
         match nom.to_ascii_lowercase().as_slice() {
             b"message-id" => poser(&mut vus.message_id),
             b"date" => poser(&mut vus.date),
-            b"from" => poser(&mut vus.from),
+            b"from" => {
+                poser(&mut vus.from);
+                vus.nombre_from = vus.nombre_from.saturating_add(1);
+            }
             b"sender" => poser(&mut vus.sender),
             b"reply-to" => poser(&mut vus.reply_to),
             b"list-id" => poser(&mut vus.list_id),

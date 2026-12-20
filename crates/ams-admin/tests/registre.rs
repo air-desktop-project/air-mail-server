@@ -94,6 +94,7 @@ fn transaction(id: u8, pair: IpAddr, message_id: &str) -> Enregistrement {
         numero: 1,
         recue: 3,
         soumission: false,
+        deposant: String::new(),
         mail_from: String::from("a@expediteur.example"),
         destinataires: Vec::new(),
         octets: 10,
