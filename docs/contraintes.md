@@ -2205,7 +2205,7 @@ Ils vivent maintenant dans le même registre, IMAP compris.
 >   méthode se rapporte sans elle ; un `pass` qui ne dirait plus pour qui ne s'écrit pas. Si
 >   l'en-tête ne peut pas se poser, le message n'est pas remis, et le pair reçoit un `451`.
 > - **Une soumission n'apporte pas ses propres `Authentication-Results`** : ils sont retirés,
->   comme son `Bcc:`. Le courrier ENTRANT garde les siens, sous le nôtre.
+>   comme son `Bcc:` et son `Resent-Bcc:`. Le courrier ENTRANT garde les siens, sous le nôtre.
 > - **Le remplissage est un commentaire de points**, plié à 78 colonnes, et non plus un pli
 >   d'espaces : §3.2.2 de RFC 5322 interdit une ligne faite seulement de blancs. La
 >   `DKIM-Signature:` garde sa taille naturelle ; le commentaire occupe tout le reste.
@@ -4586,6 +4586,11 @@ sur le point.
 > borne d'un message, exactement ces octets sont lus et jetés, la réponse part ensuite (§2 de
 > RFC 3030), et la session continue. Si elle est illisible ou dépasse la borne, la réponse
 > part aussitôt et la connexion se ferme comme pour `DATA`.
+>
+> **Deux commandes hors de leur place sont refusées (`503`)**, sans quitter la transaction :
+> `AUTH` une fois `MAIL` accepté (§4 de RFC 4954), et `RCPT` après le premier `BDAT` — le
+> message est déjà ouvert vers ses destinataires. Un client qui veut s'authentifier envoie
+> `RSET` d'abord.
 
 La file de réémission des messages sortants, elle, N'EST PLUS DE CETTE LISTE :
 `ams-queue` retient ce qu'on ne peut pas remettre tout de suite, réessaie en

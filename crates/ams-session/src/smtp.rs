@@ -2150,6 +2150,16 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         else {
             return self.refus(Code::BAD_SEQUENCE, b"Need MAIL before RCPT", out);
         };
+        // **LES DESTINATAIRES SONT CEUX DU PREMIER MORCEAU** : le message est
+        // déjà ouvert vers eux. Répondre `250` à un de plus lui promettrait un
+        // message qu'il ne recevrait pas en entier.
+        if chunked {
+            return self.refus(
+                Code::BAD_SEQUENCE,
+                b"BDAT already started; finish with BDAT LAST",
+                out,
+            );
+        }
         // **AVANT LE COMPTE DE DESTINATAIRES, ET C'EST DÉLIBÉRÉ** : « trop de
         // destinataires » est un refus TEMPORAIRE qui invite à recommencer,
         // quand une adresse non qualifiée ne le sera jamais. Dire d'abord ce
@@ -3546,6 +3556,24 @@ mod tests {
             jouer(&mut session, b"DATA\r\n").starts_with("503 5.5.0 BDAT already started"),
             "un DATA a été servi au milieu d'un BDAT"
         );
+    }
+
+    /// **PLUS DE DESTINATAIRE UNE FOIS LE MESSAGE COMMENCÉ.** Le refus ne
+    /// l'interrompt pas : le morceau suivant est encore servi.
+    #[test]
+    fn un_rcpt_apres_un_bdat_est_une_faute_de_sequence() {
+        let mut session = acceptante();
+        transaction(&mut session);
+        let avant = session.recipients().count();
+        assert!(jouer(&mut session, b"BDAT 5\r\n").is_empty());
+        assert_eq!(morceau(&mut session, b"salut"), b"salut");
+        assert_eq!(jouer_apres_morceau(&mut session), "250 2.0.0 Chunk ok\r\n");
+        assert!(
+            jouer(&mut session, b"RCPT TO:<marie@example.com>\r\n")
+                .starts_with("503 5.5.0 BDAT already started")
+        );
+        assert_eq!(session.recipients().count(), avant);
+        assert!(jouer(&mut session, b"BDAT 5 LAST\r\n").is_empty());
     }
 
     /// **SANS `MAIL` NI `RCPT`, RIEN N'EST LU.**
