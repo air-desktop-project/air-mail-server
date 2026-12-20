@@ -66,6 +66,7 @@ fn configuration(repertoire: &Path, clef: &str) -> PathBuf {
         devices: String::new(),
         app_passwords: String::new(),
         delegations: String::new(),
+        access: String::new(),
         drafts: String::new(),
         push_vapid_key: String::new(),
         push_contact: String::new(),

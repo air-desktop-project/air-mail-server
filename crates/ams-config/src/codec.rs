@@ -418,6 +418,9 @@ pub struct Configuration {
     /// Le magasin des délégations, ou une chaîne vide : aucun compte n'atteint
     /// alors la boîte d'un autre.
     pub delegations: String,
+    /// Le fichier des adresses permises par compte, ou une chaîne vide : aucun
+    /// compte n'est alors restreint.
+    pub access: String,
     /// Le répertoire des brouillons de l'API, ou une chaîne vide : ils ne sont
     /// alors pas servis.
     pub drafts: String,
@@ -834,6 +837,10 @@ pub enum Error {
     /// Deux délégations pour le même couple : laquelle vaudrait ?
     DuplicateDelegation(String),
 
+    /// La règle d'adresses permises de ce compte ne se construit pas, et voici
+    /// pourquoi.
+    BadAccess(String, &'static str),
+
     /// Un champ dépasse la borne que ce magasin lui donne.
     ///
     /// Le nom est là **exprès** : « trop long » sans dire lequel oblige à
@@ -903,6 +910,9 @@ impl fmt::Display for Error {
             ),
             Error::DuplicateDelegation(couple) => {
                 write!(f, "la délégation `{couple}` figure deux fois")
+            }
+            Error::BadAccess(login, quoi) => {
+                write!(f, "adresses permises de `{login}` : {quoi}")
             }
             Error::DuplicateAppPassword(id) => {
                 write!(
@@ -1193,6 +1203,7 @@ pub fn decode(octets: &[u8]) -> Result<Configuration, Error> {
         devices: texte(lu.get_devices()?)?,
         app_passwords: texte(lu.get_app_passwords()?)?,
         delegations: texte(lu.get_delegations()?)?,
+        access: texte(lu.get_access()?)?,
         drafts: texte(lu.get_drafts()?)?,
         push_vapid_key: texte(lu.get_push_vapid_key()?)?,
         push_contact: texte(lu.get_push_contact()?)?,
@@ -1387,6 +1398,7 @@ pub fn encode(config: &Configuration) -> Result<Vec<u8>, Error> {
         ecrit.set_devices(&config.devices);
         ecrit.set_app_passwords(&config.app_passwords);
         ecrit.set_delegations(&config.delegations);
+        ecrit.set_access(&config.access);
         ecrit.set_drafts(&config.drafts);
         ecrit.set_push_vapid_key(&config.push_vapid_key);
         ecrit.set_push_contact(&config.push_contact);
@@ -1861,6 +1873,7 @@ mod tests {
             // Non vide, pour la même raison encore.
             app_passwords: String::from("/var/lib/air-mail/applicatifs.bin"),
             delegations: String::from("/var/lib/air-mail/delegations.bin"),
+            access: String::from("/var/lib/air-mail/acces.bin"),
             drafts: String::from("/var/lib/air-mail/brouillons"),
             push_vapid_key: String::from("/var/lib/air-mail/vapid.key"),
             push_contact: String::from("mailto:postmaster@example.com"),

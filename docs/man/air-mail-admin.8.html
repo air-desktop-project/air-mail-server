@@ -237,11 +237,49 @@ adresse, et deux serveurs ne nomment pas forcément le même compte de la même
 façon : la même personne peut être <code>thierry.delhaise</code> ici et
 <code>thierry</code> là. Lisez cette commande avant d'écrire un login dans une
 autre.</p></dd>
-<dt>account remove &lt;fichier&gt; --login &lt;nom&gt; [--app-passwords &lt;applicatifs&gt;] [--delegations &lt;délégations&gt;]</dt>
+<dt>account remove &lt;fichier&gt; --login &lt;nom&gt; [--app-passwords &lt;applicatifs&gt;] [--delegations &lt;délégations&gt;] [--access &lt;accès&gt;]</dt>
 <dd><p>retire un compte — et, si l'on nomme leur magasin, ses mots de passe
-applicatifs et ses délégations. Sans cela, un compte recréé sous le même nom en
+applicatifs, ses délégations et sa règle d'adresses permises. Sans cela, un compte recréé sous le même nom en
 <strong>hériterait</strong>.</p></dd>
 </dl>
+
+<h3>Adresses permises</h3>
+<p>Une règle dit de quels réseaux un compte peut s'authentifier. Un compte sans
+règle n'est pas restreint. Le serveur lit le fichier que <code>--access</code>
+nomme ; ces commandes l'écrivent.</p>
+<dl>
+<dt>access init &lt;accès&gt;</dt>
+<dd><p>crée un fichier sans règle, et refuse d'en écraser un.</p></dd>
+<dt>access add &lt;accès&gt; --accounts &lt;comptes&gt; --login &lt;nom&gt; --network &lt;réseau&gt;... [--audit &lt;répertoire&gt;]</dt>
+<dd><p>pose la règle d'un compte, ou ajoute des réseaux à celle qu'il a.
+<strong>Une règle naît en observation</strong> : elle journalise et ne refuse
+rien. Ajouter un réseau ne change pas le mode.</p>
+<p>Un réseau s'écrit <code>192.0.2.0/24</code> ou <code>2001:db8::/48</code>.
+<strong>Sans préfixe, une adresse ne vaut que pour elle-même</strong> : /32 en
+IPv4, /128 en IPv6. Chez certains hébergeurs, un /64 se partage entre plusieurs
+clients ; l'autoriser autoriserait des inconnus. Un réseau qui contient toute
+l'IPv4 traduite (<code>2002::/16</code>, <code>64:ff9b::/96</code>) se
+refuse.</p>
+<p><code>--audit</code> montre d'où le compte s'est déjà connecté, et ce que la
+règle en dirait.</p></dd>
+<dt>access replace &lt;accès&gt; --login &lt;nom&gt; --old &lt;réseau&gt; --new &lt;réseau&gt; [--audit &lt;répertoire&gt;]</dt>
+<dd><p>remplace un réseau, sans changer le mode : c'est la commande d'une adresse
+domestique qui a changé. Avec <code>--audit</code>, prévient si plus aucune
+source récente n'entrerait.</p></dd>
+<dt>access enforce &lt;accès&gt; --login &lt;nom&gt; [--audit &lt;répertoire&gt;] [--cut-recent]</dt>
+<dd><p>la règle refuse désormais. Avec <code>--audit</code>, rien ne change si une
+source vue depuis trente jours serait coupée, à moins de
+<code>--cut-recent</code>. Sans lui, rien n'est vérifié.</p></dd>
+<dt>access observe &lt;accès&gt; --login &lt;nom&gt; [--audit &lt;répertoire&gt;]</dt>
+<dd><p>la règle ne fait plus que journaliser.</p></dd>
+<dt>access remove &lt;accès&gt; --login &lt;nom&gt; [--network &lt;réseau&gt;]...</dt>
+<dd><p>retire ces réseaux — ou la règle entière, sans <code>--network</code>.</p></dd>
+<dt>access list &lt;accès&gt; [--login &lt;nom&gt;] [--delegations &lt;délégations&gt;]</dt>
+<dd><p>liste les règles. La boîte d'un compte restreint reste atteignable par ses
+délégués : <code>--delegations</code> les nomme. Un jeton d'administration de
+l'API peut la déléguer.</p></dd>
+</dl>
+<p><strong>Cette version écrit ces règles et ne les applique pas encore.</strong></p>
 
 <h3>SCRAM</h3>
 <dl>
@@ -359,7 +397,8 @@ qu'on n'essaie pas en IPv6.</p></dd>
 sous un enregistrement <code>k=rsa</code> échoue en silence.</p></dd>
 <dt>Magasins</dt>
 <dd><p><code>--scram</code>, <code>--scram-key</code>, <code>--devices</code>,
-<code>--app-passwords</code>, <code>--delegations</code>.</p></dd>
+<code>--app-passwords</code>, <code>--delegations</code>,
+<code>--access</code>.</p></dd>
 <dt>Traces</dt>
 <dd><p><code>--registre</code>, <code>--audit</code>.</p>
 <p><strong>Sans registre écrivable, la réception refuse par 451</strong> — ce
@@ -458,7 +497,7 @@ trois règles, plus haut.</p>
 <p>Aucun chemin n'est implicite : tous sont nommés en argument. Par convention,
 sous <code>/var/lib/air-mail</code> : <code>air-mail.conf</code>,
 <code>comptes.bin</code>, <code>scram.bin</code>, <code>appareils.bin</code>,
-<code>applicatifs.bin</code>, <code>delegations.bin</code>,
+<code>applicatifs.bin</code>, <code>delegations.bin</code>, <code>acces.bin</code>,
 <code>registre/</code>, <code>audit/</code>, <code>brouillons/</code>,
 <code>maildir/</code>, <code>file/</code>.</p>
 

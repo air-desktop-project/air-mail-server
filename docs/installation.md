@@ -572,6 +572,58 @@ curl --http2 -X PUT -H "Authorization: Bearer $JETON" \
 - un dossier personnel qui s'appellerait `Partagés` est **masqué** : ce nom est
   réservé à l'espace des boîtes d'autrui.
 
+### Les adresses permises : d'où un compte peut s'authentifier
+
+Un compte que seules des machines connues emploient — une sonde, une
+application — n'a pas à s'ouvrir depuis n'importe où. Une règle dit de quels
+réseaux il le peut ; **un compte sans règle n'est pas restreint**.
+
+```sh
+# Le fichier D'ABORD, sans règle ; puis son nom dans la configuration.
+air-mail-admin access init /var/lib/air-mail/acces.bin
+air-mail-admin config write /etc/air-mail/ams.conf … \
+    --access /var/lib/air-mail/acces.bin
+
+# Poser une règle, ou lui ajouter un réseau.
+air-mail-admin access add /var/lib/air-mail/acces.bin \
+    --accounts /var/lib/air-mail/comptes.bin --login sonde \
+    --network 192.0.2.0/24 --network 2001:db8::7 --audit /var/lib/air-mail/audit
+
+# Une adresse a changé : la remplacer, sans toucher au mode.
+air-mail-admin access replace /var/lib/air-mail/acces.bin --login sonde \
+    --old 2001:db8::7 --new 198.51.100.9 --audit /var/lib/air-mail/audit
+
+# Refuser pour de bon ; revenir à l'observation ; lister ; retirer.
+air-mail-admin access enforce /var/lib/air-mail/acces.bin --login sonde \
+    --audit /var/lib/air-mail/audit
+air-mail-admin access observe /var/lib/air-mail/acces.bin --login sonde
+air-mail-admin access list    /var/lib/air-mail/acces.bin
+air-mail-admin access remove  /var/lib/air-mail/acces.bin --login sonde
+```
+
+- **une règle naît en observation** : elle journalise ce qu'elle aurait refusé,
+  et ne refuse rien tant qu'`access enforce` ne l'a pas dit ;
+- **une adresse sans préfixe ne vaut que pour elle-même** — `/32` en IPv4,
+  `/128` en IPv6. Chez certains hébergeurs, un même `/64` se partage entre
+  plusieurs clients : l'autoriser autoriserait des inconnus. Écrivez le préfixe
+  quand le réseau entier est à vous ;
+- un préfixe plus court que `/8` (IPv4) ou `/16` (IPv6) se refuse, et un réseau
+  dont l'adresse déborde du préfixe (`192.0.2.7/24`) aussi. De même un réseau
+  IPv6 qui contient toute l'IPv4 traduite : `2002::/16`, `64:ff9b::/96`, ou
+  plus large ;
+- `--audit` montre d'où le compte s'est déjà connecté, et ce que la règle en
+  dirait : c'est ce qui évite d'oublier une machine. Avec lui, **`enforce`
+  refuse de changer quoi que ce soit** si une source vue depuis trente jours
+  serait coupée ; `--cut-recent` dit que c'est voulu. Sans lui, rien n'est
+  vérifié ;
+- la règle borne **qui s'authentifie**. La boîte d'un compte restreint reste
+  atteignable par ses délégués : `access list … --delegations <magasin>` les
+  nomme. Et **un jeton d'administration de l'API peut la déléguer** à un autre
+  compte, non restreint : il n'écrit pas la règle, mais il la contourne. Gardez
+  ces jetons comme l'outil lui-même.
+
+**Cette version écrit ces règles et ne les applique pas encore.**
+
 ---
 
 ## 5. Le chiffrement

@@ -58,6 +58,7 @@ fn configuration(atelier: &Atelier, port: u16, asl: ams_config::Asl) -> PathBuf 
         devices: String::new(),
         app_passwords: String::new(),
         delegations: String::new(),
+        access: String::new(),
         drafts: String::new(),
         push_vapid_key: String::new(),
         push_contact: String::new(),

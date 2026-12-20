@@ -77,11 +77,13 @@
 extern crate std;
 
 mod guard;
+mod network;
 mod rate;
 mod source;
 mod thresholds;
 
 pub use guard::{Event, Guard, Instant, Slot, Verdict};
+pub use network::{Network, NetworkFault};
 pub use rate::{Bucket, Rate};
 pub use source::{Key, Source};
 pub use thresholds::Thresholds;

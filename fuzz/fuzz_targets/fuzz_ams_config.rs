@@ -148,6 +148,7 @@ struct Entree {
     applicatifs: String,
     /// Le magasin des délégations — une chaîne libre elle aussi.
     delegations: String,
+    access: String,
     drafts: String,
     push_vapid_key: String,
     push_contact: String,
@@ -261,6 +262,7 @@ fuzz_target!(|entree: Entree| {
         devices: entree.appareils.clone(),
         app_passwords: entree.applicatifs.clone(),
         delegations: entree.delegations.clone(),
+        access: entree.access.clone(),
         drafts: entree.drafts.clone(),
         push_vapid_key: entree.push_vapid_key.clone(),
         push_contact: entree.push_contact.clone(),

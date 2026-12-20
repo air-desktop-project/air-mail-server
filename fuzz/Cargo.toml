@@ -299,6 +299,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_ams_access"
+path = "fuzz_targets/fuzz_ams_access.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_ams_config"
 path = "fuzz_targets/fuzz_ams_config.rs"
 test = false

@@ -117,6 +117,18 @@ mod ams_registre_capnp {
     include!("ams_registre_capnp.rs");
 }
 
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    missing_docs,
+    unused_qualifications,
+    reason = "code généré par capnpc-rust, hors de notre contrôle éditorial"
+)]
+mod ams_access_capnp {
+    include!("ams_access_capnp.rs");
+}
+
 mod ams_accounts_capnp {
     include!("ams_accounts_capnp.rs");
 }
@@ -168,6 +180,7 @@ mod ams_scram_capnp {
 /// par `451`. Elle exige donc qu'on nomme sa cible, et le dit quand on l'omet.
 pub const CHEMIN_PAR_DEFAUT: &str = "/var/lib/air-mail/air-mail.conf";
 
+mod access;
 mod accounts;
 mod app_passwords;
 mod codec;
@@ -179,6 +192,9 @@ mod push;
 pub mod registre;
 mod scram;
 
+pub use access::{
+    ACCESS_NETWORKS_MAX, ACCESS_RULES_MAX, AccessMode, AccessRule, decode_access, encode_access,
+};
 pub use accounts::{decode_accounts, encode_accounts};
 pub use app_passwords::{APP_NOM_OCTETS_MAX, decode_app_passwords, encode_app_passwords};
 pub use codec::{
