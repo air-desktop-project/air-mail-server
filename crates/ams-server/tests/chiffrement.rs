@@ -1841,3 +1841,621 @@ fn le_registre_de_reception_consigne_ou_refuse() {
         "la session du message se consigne à sa fermeture : {enregistrements:?}"
     );
 }
+
+// ── LE `From:` D'UN DÉPOSANT, PAR LE BINAIRE LIVRÉ ──────────────────────────
+
+/// Le base64 de §4 de RFC 4648, pour `AUTH PLAIN`.
+fn base64(octets: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut sortie = String::new();
+    for bloc in octets.chunks(3) {
+        let mut trois = [0_u8; 3];
+        trois[..bloc.len()].copy_from_slice(bloc);
+        let mot = u32::from_be_bytes([0, trois[0], trois[1], trois[2]]);
+        for (rang, decalage) in [18_u32, 12, 6, 0].into_iter().enumerate() {
+            if rang <= bloc.len() {
+                let six = (mot >> decalage) & 0x3f;
+                sortie.push(char::from(ALPHABET[six as usize]));
+            } else {
+                sortie.push('=');
+            }
+        }
+    }
+    sortie
+}
+
+/// Comment un message arrive au serveur.
+#[derive(Debug, Clone, Copy)]
+enum Porte {
+    /// `DATA`, une ligne `.` au bout.
+    Data,
+    /// `BDAT`, en morceaux coupés tous les tant d'octets.
+    Bdat(usize),
+}
+
+/// Un serveur complet : deux comptes, une file, une clé DKIM, un registre.
+struct Banc {
+    atelier: Atelier,
+    /// Tenu pour sa vie : il s'arrête avec le banc.
+    serveur: Serveur,
+    port: u16,
+}
+
+/// Ce qu'un envoi a produit.
+#[derive(Debug)]
+struct Suite {
+    /// Le dialogue, vu du client.
+    dit: String,
+    /// Ce que la boîte de `marie` a reçu.
+    boite: Option<Vec<u8>>,
+    /// Ce qui est parti dans la file, vers l'extérieur.
+    file: Option<Vec<u8>>,
+}
+
+impl Banc {
+    fn neuf(nom: &str) -> Self {
+        let atelier = atelier(nom);
+        let Some((cert, cle)) = paire(&atelier.0) else {
+            panic!("{SANS_OPENSSL}");
+        };
+        let magasin = atelier.0.join("comptes.bin");
+        let empreinte =
+            ams_auth::hash_password(b"ouvre-toi", b"seize octets ici").expect("hachable");
+        let comptes: Vec<_> = ["jean", "marie"]
+            .iter()
+            .map(|login| ams_auth::Account {
+                login: (*login).to_string(),
+                hash: empreinte.clone(),
+                addresses: vec![format!("{login}@example.com")],
+            })
+            .collect();
+        std::fs::write(
+            &magasin,
+            ams_config::encode_accounts(&comptes).expect("encodable"),
+        )
+        .expect("écriture");
+        std::fs::set_permissions(&magasin, std::fs::Permissions::from_mode(0o600))
+            .expect("permissions");
+        let port = port_libre();
+        let mut config = configuration(
+            &atelier,
+            port,
+            Tls {
+                certificate_chain_path: cert.display().to_string(),
+                private_key_path: cle.display().to_string(),
+            },
+            &magasin.display().to_string(),
+        );
+        // La clé d'épreuve du dépôt : toute soumission acceptée part signée.
+        let dkim = atelier.0.join("dkim.pem");
+        std::fs::write(
+            &dkim,
+            "-----BEGIN PRIVATE KEY-----\n\
+             MC4CAQAwBQYDK2VwBCIEIPycWR71gsJjQjlyixhg1EFwd/RmkyoHfIBubnK3v8rE\n\
+             -----END PRIVATE KEY-----\n",
+        )
+        .expect("écriture");
+        std::fs::set_permissions(&dkim, std::fs::Permissions::from_mode(0o600))
+            .expect("permissions");
+        reecrire_avec_dkim(&mut config, &dkim);
+        let file = atelier.0.join("file");
+        std::fs::create_dir_all(&file).expect("dossier");
+        let mut lue =
+            ams_config::decode(&std::fs::read(&config).expect("relisible")).expect("décodable");
+        lue.registre = atelier.0.join("registre").display().to_string();
+        // Le relais est une porte close : ce qui sort RESTE en file, où on le
+        // lit, et rien ne quitte la machine.
+        lue.relay = ams_config::Relay {
+            enabled: true,
+            relayhost: String::from("127.0.0.1"),
+            relayhost_port: 9,
+            ..ams_config::Relay::default()
+        };
+        lue.queue.spool = file.display().to_string();
+        // Un résolveur est exigé dès qu'on émet ; celui-ci ne répond à personne.
+        lue.spf.resolvers = vec![String::from("127.0.0.1:9")];
+        lue.spf.timeout_millis = 100;
+        // Ces essais enchaînent les sessions : le garde n'est pas leur sujet.
+        lue.guard.connections_per_minute = 10_000;
+        lue.guard.commands_per_minute = 10_000;
+        lue.guard.invalid_frames_per_minute = 10_000;
+        std::fs::write(&config, ams_config::encode(&lue).expect("encodable")).expect("écriture");
+        let serveur = lancer(&config, port);
+        Self {
+            atelier,
+            serveur,
+            port,
+        }
+    }
+
+    /// Les messages d'un dossier, retirés à mesure qu'on les lit.
+    fn relever(dossier: &Path, extension: Option<&str>) -> Option<Vec<u8>> {
+        let mut lu = None;
+        for entree in std::fs::read_dir(dossier).into_iter().flatten().flatten() {
+            let chemin = entree.path();
+            if extension.is_some_and(|voulue| chemin.extension().is_none_or(|ext| ext != voulue)) {
+                continue;
+            }
+            lu = Some(std::fs::read(&chemin).expect("lisible"));
+            std::fs::remove_file(&chemin).expect("retirable");
+        }
+        lu
+    }
+
+    /// Envoie ce message, en `jean` authentifié ou en inconnu.
+    fn envoyer(&self, authentifie: bool, retour: &str, porte: Porte, message: &[u8]) -> Suite {
+        let mut dialogue = Vec::new();
+        dialogue.extend_from_slice(b"EHLO client.example\r\n");
+        if authentifie {
+            let jeton = base64(b"\0jean\0ouvre-toi");
+            dialogue.extend_from_slice(format!("AUTH PLAIN {jeton}\r\n").as_bytes());
+        }
+        dialogue.extend_from_slice(format!("MAIL FROM:<{retour}>\r\n").as_bytes());
+        dialogue.extend_from_slice(b"RCPT TO:<marie@example.com>\r\n");
+        if authentifie {
+            dialogue.extend_from_slice(b"RCPT TO:<tiers@ailleurs.test>\r\n");
+        }
+        match porte {
+            Porte::Data => {
+                dialogue.extend_from_slice(b"DATA\r\n");
+                dialogue.extend_from_slice(message);
+                dialogue.extend_from_slice(b".\r\n");
+            }
+            Porte::Bdat(taille) => {
+                for morceau in message.chunks(taille) {
+                    dialogue.extend_from_slice(format!("BDAT {}\r\n", morceau.len()).as_bytes());
+                    dialogue.extend_from_slice(morceau);
+                }
+                dialogue.extend_from_slice(b"BDAT 0 LAST\r\n");
+            }
+        }
+        let suite = self.dialoguer(&dialogue);
+        assert!(
+            !authentifie || suite.dit.contains("235 "),
+            "jean doit s'authentifier : {}",
+            suite.dit
+        );
+        suite
+    }
+
+    /// Joue ce dialogue sous TLS, et rend ce qui en résulte.
+    fn dialoguer(&self, dialogue: &[u8]) -> Suite {
+        let mut client = Command::new("openssl")
+            .args(["s_client", "-connect"])
+            .arg(format!("127.0.0.1:{}", self.port))
+            .args(["-starttls", "smtp", "-ign_eof"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect(SANS_OPENSSL);
+        client
+            .stdin
+            .as_mut()
+            .expect("entrée standard")
+            .write_all(&[dialogue, b"QUIT\r\n"].concat())
+            .expect("écriture");
+        let sortie = client.wait_with_output().expect("openssl s_client");
+        let dit = String::from_utf8_lossy(&sortie.stdout)
+            .lines()
+            .filter(|ligne| {
+                ligne.len() > 3
+                    && ligne.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+                    && matches!(ligne.as_bytes()[3], b' ' | b'-')
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            dit.contains("221 "),
+            "la session ne s'est pas conclue : {dit}"
+        );
+        Suite {
+            dit,
+            boite: Self::relever(
+                &self.atelier.0.join("boite").join("marie").join("new"),
+                None,
+            ),
+            file: Self::relever(&self.atelier.0.join("file"), Some("eml")),
+        }
+    }
+
+    /// Joue ce dialogue EN CLAIR sur le même port, et rend ce qui en résulte.
+    fn dialoguer_en_clair(&mut self, dialogue: &[u8]) -> Suite {
+        let mut flux = joindre(&mut self.serveur, self.port);
+        flux.write_all(&[dialogue, b"QUIT\r\n"].concat())
+            .expect("écriture");
+        let dit = lire_jusqu_au_conge(&mut flux, &mut self.serveur);
+        Suite {
+            dit: dit.lines().collect::<Vec<_>>().join("\n"),
+            boite: Self::relever(
+                &self.atelier.0.join("boite").join("marie").join("new"),
+                None,
+            ),
+            file: Self::relever(&self.atelier.0.join("file"), Some("eml")),
+        }
+    }
+
+    /// Les transactions que le registre a gardées.
+    fn transactions(&self) -> Vec<ams_config::registre::Transaction> {
+        let mut vues = Vec::new();
+        for entree in std::fs::read_dir(self.atelier.0.join("registre"))
+            .expect("lisible")
+            .flatten()
+        {
+            let octets = std::fs::read(entree.path()).expect("lisible");
+            let mut debut = 0;
+            while let Ok((quoi, apres)) = ams_config::registre::lire_trame(&octets, debut) {
+                if let ams_config::registre::Enregistrement::Transaction(vue) = quoi {
+                    vues.push(*vue);
+                }
+                debut = apres;
+            }
+        }
+        vues.sort_by_key(|vue| vue.recue);
+        vues
+    }
+}
+
+impl Suite {
+    /// La réponse au message : celle qui précède l'au revoir.
+    fn verdict(&self) -> &str {
+        self.dit.lines().rev().nth(1).unwrap_or_default()
+    }
+}
+
+/// Un en-tête de plus de 256 Kio, en lignes ordinaires.
+fn remplissage() -> String {
+    let mut lignes = String::new();
+    for rang in 0..4_500_u32 {
+        lignes.push_str(&format!("X-Remplissage-{rang}: {}\r\n", "x".repeat(48)));
+    }
+    lignes
+}
+
+/// Les formes d'en-tête que ces essais passent en revue, avec `auteur` pour
+/// auteur affirmé.
+fn formes(auteur: &str) -> Vec<(&'static str, String)> {
+    let long = remplissage();
+    vec![
+        (
+            "ordinaire",
+            format!("From: {auteur}\r\nSubject: a\r\n\r\ncorps\r\n"),
+        ),
+        ("sans corps", format!("From: {auteur}\r\nSubject: a\r\n")),
+        (
+            "plus de 256 Kio d'en-tête",
+            format!("From: {auteur}\r\n{long}Subject: a\r\n\r\ncorps\r\n"),
+        ),
+        (
+            "deux auteurs, jean d'abord",
+            format!("From: jean@example.com\r\nFrom: {auteur}\r\n\r\ncorps\r\n"),
+        ),
+        (
+            "deux auteurs, jean ensuite",
+            format!("From: {auteur}\r\nFrom: jean@example.com\r\n\r\ncorps\r\n"),
+        ),
+        (
+            "un blanc avant les deux-points",
+            format!("From : {auteur}\r\n\r\ncorps\r\n"),
+        ),
+        (
+            "deux auteurs, un blanc au second",
+            format!("From: jean@example.com\r\nFrom : {auteur}\r\n\r\ncorps\r\n"),
+        ),
+        ("replié", format!("From:\r\n {auteur}\r\n\r\ncorps\r\n")),
+        (
+            "première ligne malformée",
+            format!("nimporte quoi\r\nFrom: {auteur}\r\n\r\ncorps\r\n"),
+        ),
+        (
+            "première ligne repliée",
+            format!(" suite\r\nFrom: {auteur}\r\n\r\ncorps\r\n"),
+        ),
+        ("aucun auteur", "Subject: a\r\n\r\ncorps\r\n".into()),
+        ("aucun auteur ni corps", "Subject: a\r\n".into()),
+        (
+            "en-tête vide",
+            format!("\r\nFrom: {auteur}\r\n\r\ncorps\r\n"),
+        ),
+        (
+            "deux adresses",
+            format!("From: jean@example.com, {auteur}\r\n\r\ncorps\r\n"),
+        ),
+    ]
+}
+
+/// **RIEN D'UN DÉPOSANT NE S'ÉCRIT SANS QUE SON AUTEUR SOIT CONTRÔLÉ**, quelle
+/// que soit la forme du message, la commande qui le porte et son découpage — et
+/// le registre inscrit l'issue que le client a reçue.
+#[test]
+fn l_auteur_d_une_soumission_est_toujours_controle() {
+    let banc = Banc::neuf("auteur-controle");
+    let mut essais: Vec<(String, &str, Porte, String)> = Vec::new();
+    for (nom, message) in formes("marie@example.com") {
+        for porte in [Porte::Data, Porte::Bdat(64 * 1024)] {
+            essais.push((nom.into(), "jean@example.com", porte, message.clone()));
+        }
+    }
+    for (nom, message) in formes("marie@example.com").into_iter().take(2) {
+        // Sept octets, puis un seul : la ligne vide tombe à cheval.
+        for taille in [7, 1] {
+            essais.push((
+                nom.into(),
+                "jean@example.com",
+                Porte::Bdat(taille),
+                message.clone(),
+            ));
+        }
+        for porte in [Porte::Data, Porte::Bdat(4096)] {
+            essais.push((
+                format!("{nom}, fins de ligne nues"),
+                "jean@example.com",
+                porte,
+                message.replace("\r\n", "\n"),
+            ));
+        }
+    }
+    essais.push((
+        "sans fin de ligne".into(),
+        "jean@example.com",
+        Porte::Bdat(4096),
+        "From: marie@example.com\r\nSubject: a".into(),
+    ));
+    essais.push((
+        "enveloppe d'un tiers".into(),
+        "tiers@ailleurs.test",
+        Porte::Data,
+        "From: tiers@ailleurs.test\r\nSubject: a\r\n".into(),
+    ));
+
+    let mut consignees = 0_usize;
+    for (nom, retour, porte, message) in &essais {
+        let avant = banc.transactions().len();
+        let suite = banc.envoyer(true, retour, *porte, message.as_bytes());
+        assert!(
+            suite.verdict().starts_with('5'),
+            "{nom} par {porte:?} : {}",
+            suite.dit
+        );
+        assert!(suite.boite.is_none(), "{nom} par {porte:?} : remis");
+        assert!(suite.file.is_none(), "{nom} par {porte:?} : en file");
+        for vue in banc.transactions().iter().skip(avant) {
+            consignees += 1;
+            assert_eq!(
+                vue.issue,
+                ams_config::registre::IssueTransaction::RefuseeDefinitive,
+                "{nom} par {porte:?} : {}",
+                suite.dit
+            );
+        }
+    }
+    // Sans ce compte, un registre vide passerait pour un registre juste.
+    assert!(consignees > essais.len() / 2, "{consignees} consignées");
+}
+
+/// **CHAQUE REFUS DIT SON MOTIF**, au déposant et au journal, sans rien citer du
+/// message.
+#[test]
+fn chaque_refus_d_une_soumission_dit_son_motif() {
+    let banc = Banc::neuf("motifs");
+    let long = format!("From: jean@example.com\r\n{}\r\ncorps\r\n", remplissage());
+    for (message, motif, journal) in [
+        (
+            "Subject: secret\r\n\r\nx\r\n",
+            "no From header field",
+            "sans champ `From:`",
+        ),
+        (
+            "From: jean@example.com\r\nFrom: jean@example.com\r\n\r\nx\r\n",
+            "more than one From header field",
+            "plusieurs champs `From:`",
+        ),
+        (
+            "From: marie@example.com <jean@example.com>\r\n\r\nx\r\n",
+            "From must hold exactly one address",
+            "ne donne pas une seule adresse",
+        ),
+        (
+            "From: marie@example.com\r\n\r\nx\r\n",
+            "sender address not allowed for this account",
+            "USURPATION",
+        ),
+        (long.as_str(), "message header too long", "dépasse la borne"),
+        (
+            "secret\r\nFrom: jean@example.com\r\n\r\nx\r\n",
+            "message header not readable",
+            "ne se lit pas",
+        ),
+    ] {
+        assert!(
+            !banc.serveur.journal().contains(journal),
+            "déjà dit : {journal}"
+        );
+        let suite = banc.envoyer(true, "jean@example.com", Porte::Data, message.as_bytes());
+        assert_eq!(
+            suite.verdict(),
+            format!("554 5.7.1 Message rejected: {motif}")
+        );
+        let dit = banc.serveur.journal();
+        assert!(dit.contains(journal), "{journal} : {dit}");
+        assert!(!dit.contains("secret"), "{dit}");
+    }
+}
+
+/// **ET CE QUI EST EN RÈGLE PART**, signé, avec ou sans corps.
+#[test]
+fn une_soumission_en_regle_part_signee() {
+    let banc = Banc::neuf("auteur-en-regle");
+    for (rang, message) in [
+        "From: jean@example.com\r\nSubject: a\r\n\r\ncorps\r\n",
+        "From: jean@example.com\r\nSubject: a\r\n",
+        "From: jean@example.com\r\nSender: s@ailleurs.test\r\nSubject: a\r\n\r\ncorps\r\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for porte in [Porte::Data, Porte::Bdat(7)] {
+            let suite = banc.envoyer(true, "jean@example.com", porte, message.as_bytes());
+            assert!(suite.verdict().starts_with("250"), "{rang} : {}", suite.dit);
+            for (lieu, recu) in [("boîte", &suite.boite), ("file", &suite.file)] {
+                let recu = String::from_utf8_lossy(recu.as_deref().unwrap_or_default());
+                assert!(
+                    recu.contains("DKIM-Signature:"),
+                    "{rang}, {lieu}, {porte:?} : {recu}"
+                );
+                assert!(recu.contains("From: jean@example.com\r\n"), "{recu}");
+            }
+        }
+    }
+    assert!(
+        banc.transactions()
+            .iter()
+            .all(|vue| vue.issue == ams_config::registre::IssueTransaction::Acceptee)
+    );
+}
+
+/// **LE COURRIER ENTRANT NE CHANGE PAS D'UN OCTET** : ce qu'un inconnu envoie
+/// est remis tel quel sous les traces du serveur, quelle que soit sa forme.
+#[test]
+fn le_courrier_entrant_arrive_octet_pour_octet() {
+    let banc = Banc::neuf("entrant-intact");
+    for (nom, message) in formes("a@ailleurs.test") {
+        for porte in [Porte::Data, Porte::Bdat(64 * 1024)] {
+            let suite = banc.envoyer(false, "a@ailleurs.test", porte, message.as_bytes());
+            assert!(
+                suite.verdict().starts_with("250"),
+                "{nom} par {porte:?} : {}",
+                suite.dit
+            );
+            let recu = suite.boite.expect("remis");
+            assert!(
+                recu.ends_with(message.as_bytes()),
+                "{nom} par {porte:?} : {}",
+                String::from_utf8_lossy(&recu)
+            );
+            let traces = &recu[..recu.len() - message.len()];
+            assert!(
+                traces.windows(12).any(|f| f == b"Return-Path:"),
+                "{nom} : {}",
+                String::from_utf8_lossy(traces)
+            );
+            assert!(
+                !traces.windows(7).any(|f| f == b"\r\nFrom:"),
+                "{nom} : {}",
+                String::from_utf8_lossy(traces)
+            );
+        }
+    }
+}
+
+/// **UN MESSAGE ABANDONNÉ N'EN NOURRIT PAS UN AUTRE** : ce qu'un pair commence
+/// avant de s'authentifier ne sert pas de passage à ce qu'il soumet ensuite.
+#[test]
+fn une_soumission_ne_continue_pas_un_message_abandonne() {
+    let banc = Banc::neuf("abandon");
+    let jeton = base64(b"\0jean\0ouvre-toi");
+    let suite = banc.dialoguer(
+        format!(
+            "EHLO client.example\r\n\
+             MAIL FROM:<a@ailleurs.test>\r\n\
+             RCPT TO:<marie@example.com>\r\n\
+             BDAT 7\r\nA: un\r\n\
+             RSET\r\n\
+             AUTH PLAIN {jeton}\r\n\
+             MAIL FROM:<jean@example.com>\r\n\
+             RCPT TO:<marie@example.com>\r\n\
+             BDAT 25 LAST\r\nFrom: marie@example.com\r\n"
+        )
+        .as_bytes(),
+    );
+    assert!(suite.verdict().starts_with('5'), "{}", suite.dit);
+    assert!(suite.boite.is_none(), "{}", suite.dit);
+}
+
+/// **UN MESSAGE RÉDUIT À TROIS CHAMPS SE SOUMET**, sans `Date:` ni `Message-ID:`,
+/// quelles que soient ses fins de ligne : `CRLF`, `LF` nus, ou les deux mêlés.
+///
+/// La boîte le reçoit avec ses propres lignes ; ce qui part au dehors est complété
+/// (RFC 6409 §8) et signé.
+#[test]
+fn un_message_minimal_se_soumet_quelles_que_soient_ses_fins_de_ligne() {
+    let banc = Banc::neuf("message-minimal");
+    let attendu = "From: jean@example.com\r\nTo: tiers@ailleurs.test\r\nSubject: etat\r\n\
+                   \r\nTout va bien.\r\nFin.\r\n";
+    for (nom, message) in [
+        ("CRLF", attendu.to_string()),
+        ("LF nus", attendu.replace("\r\n", "\n")),
+        (
+            "mêlés",
+            "From: jean@example.com\r\nTo: tiers@ailleurs.test\nSubject: etat\r\n\
+             \nTout va bien.\nFin.\r\n"
+                .to_string(),
+        ),
+        (
+            "mêlés, ligne vide en CRLF",
+            "From: jean@example.com\nTo: tiers@ailleurs.test\nSubject: etat\n\
+             \r\nTout va bien.\r\nFin.\n"
+                .to_string(),
+        ),
+    ] {
+        let suite = banc.envoyer(true, "jean@example.com", Porte::Data, message.as_bytes());
+        assert!(suite.verdict().starts_with("250"), "{nom} : {}", suite.dit);
+        let boite = suite.boite.expect("remis");
+        assert!(
+            boite.ends_with(attendu.as_bytes()),
+            "{nom} : {}",
+            String::from_utf8_lossy(&boite)
+        );
+        let file = String::from_utf8(suite.file.expect("en file")).expect("ASCII");
+        for champ in ["DKIM-Signature:", "Date:", "Message-ID:"] {
+            assert!(
+                file.lines().any(|ligne| ligne.starts_with(champ)),
+                "{nom}, {champ} : {file}"
+            );
+        }
+        assert!(
+            file.ends_with("\r\n\r\nTout va bien.\r\nFin.\r\n"),
+            "{file}"
+        );
+    }
+}
+
+/// **UN PROGRAMME LOCAL ÉCRIT À UNE BOÎTE D'ICI SANS TLS NI COMPTE** : c'est du
+/// courrier en transit, remis octet pour octet. `AUTH` n'est pas servi en clair,
+/// et rien ne part au dehors.
+#[test]
+fn un_message_local_en_clair_est_du_courrier_en_transit() {
+    let mut banc = Banc::neuf("local-en-clair");
+    let message = "From: Releve ARC <releve@example.com>\r\nTo: marie@example.com\r\n\
+                   Subject: releve\r\n\r\nCompteur : 12\r\n";
+    let envoi = format!(
+        "MAIL FROM:<releve@example.com>\r\nRCPT TO:<marie@example.com>\r\nDATA\r\n{message}.\r\n"
+    );
+
+    let suite = banc.dialoguer_en_clair(format!("EHLO localhost\r\n{envoi}").as_bytes());
+    assert!(suite.verdict().starts_with("250"), "{}", suite.dit);
+    assert!(!suite.dit.contains("AUTH"), "{}", suite.dit);
+    let boite = suite.boite.expect("remis");
+    assert!(
+        boite.ends_with(message.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&boite)
+    );
+    assert!(suite.file.is_none());
+
+    let jeton = base64(b"\0jean\0ouvre-toi");
+    let suite = banc.dialoguer_en_clair(
+        format!(
+            "EHLO localhost\r\nAUTH PLAIN {jeton}\r\n\
+             MAIL FROM:<releve@example.com>\r\nRCPT TO:<tiers@ailleurs.test>\r\n"
+        )
+        .as_bytes(),
+    );
+    assert!(!suite.dit.contains("235 "), "{}", suite.dit);
+    assert!(suite.verdict().starts_with('5'), "{}", suite.dit);
+    assert!(suite.file.is_none());
+
+    let vues = banc.transactions();
+    assert_eq!(vues.len(), 1);
+    assert!(!vues[0].soumission);
+}

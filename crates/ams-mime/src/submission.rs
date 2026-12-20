@@ -81,6 +81,54 @@ pub fn missing_submission_fields(message: &Message<'_>) -> Missing {
     manque
 }
 
+/// Pourquoi un message soumis ne désigne pas UN auteur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorFault {
+    /// Aucun champ `From:`.
+    Missing,
+    /// Plusieurs champs `From:` (§3.6 de RFC 5322 n'en admet qu'un).
+    Repeated,
+    /// Un seul champ, d'où ne se lit pas UNE adresse sans ambiguïté — ou dont le
+    /// nom d'affichage en montre une autre.
+    Unreadable,
+}
+
+/// L'auteur d'un message soumis : l'adresse de son SEUL champ `From:`.
+///
+/// # UN SEUL CHAMP, ET UNE SEULE ADRESSE
+///
+/// §3.6 de RFC 5322 exige exactement un `From:`. Deux lecteurs d'un message qui
+/// en porterait deux n'en liraient pas forcément le même : l'un contrôlerait
+/// l'un, l'autre afficherait l'autre. On ne choisit donc pas — on refuse.
+///
+/// **C'EST LA SEULE LECTURE DE L'AUTEUR D'UNE SOUMISSION** : le contrôle, la
+/// porte HTTP et la signature DKIM passent tous ici, pour ne jamais désigner
+/// deux auteurs différents.
+///
+/// # LE NOM D'AFFICHAGE NE MONTRE PAS UNE AUTRE ADRESSE
+///
+/// Une arobase nue dans ce nom se refuse, sauf s'il est l'adresse elle-même, à
+/// la casse près. Entre guillemets, ou dans un commentaire, elle reste admise :
+/// `"jean@d.test (bureau)" <jean@d.test>` est du texte, et s'écrit comme tel.
+///
+/// `Sender:` et les champs `Resent-*` ne sont pas regardés : ils ne disent pas
+/// qui a écrit, et n'en tiennent jamais lieu.
+///
+/// # Errors
+///
+/// [`AuthorFault`].
+pub fn submission_author<'a>(message: &Message<'a>) -> Result<&'a [u8], AuthorFault> {
+    let mut auteurs = message.fields().filter(|champ| champ.name_is(b"from"));
+    let champ = auteurs.next().ok_or(AuthorFault::Missing)?;
+    if auteurs.next().is_some() {
+        return Err(AuthorFault::Repeated);
+    }
+    let valeur = champ.raw_value();
+    crate::bare_address(valeur)
+        .filter(|adresse| !crate::address::nom_montre_une_autre_adresse(valeur, adresse))
+        .ok_or(AuthorFault::Unreadable)
+}
+
 /// Écrit les champs manquants, à poser À LA FIN du bloc d'en-tête.
 ///
 /// # POURQUOI À LA FIN, ET NON EN TÊTE

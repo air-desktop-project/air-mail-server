@@ -8049,14 +8049,59 @@ Retirer un champ demande d'avoir vu l'en-tête ENTIER — il peut être n'import
 Tamponner le message coûterait sa taille par connexion, ce que C3 interdit et que
 la réserve de `Authentication-Results` évite déjà. **Tamponner le seul bloc
 d'en-tête** coûte au plus `max_header_octets`, tient en une passe, et n'ajoute
-aucune écriture disque. Au-delà de la borne, on renonce à retoucher et l'on écrit
-ce qu'on a : un en-tête sans fin n'est pas un en-tête.
+aucune écriture disque. Au-delà de la borne, la soumission est refusée : un
+en-tête sans fin n'est pas un en-tête.
 
-### C'EST `submitter` QUI DÉCIDE, ET C'EST STRUCTUREL
+### C'EST L'ORIGINE QUI DÉCIDE, ET C'EST STRUCTUREL
 
-La rétention ne s'ouvre que dans `Delivery::submitter`, que la boucle n'appelle que
-pour un pair **authentifié** — le `SA` d'`ESMTPSA` dans la trace. Un message en
-TRANSIT ne passe pas par là, et son en-tête n'est ni retenu ni retouché.
+La rétention ne s'ouvre que pour `Origin::Submission`, que la boucle ne donne à
+`Delivery::begin` que pour un pair **authentifié** — le `SA` d'`ESMTPSA` dans la
+trace. Un message en TRANSIT n'est ni retenu ni retouché.
+
+> **0.2.79 (2026-12-20) — une soumission ne s'écrit qu'une fois son auteur contrôlé, et le
+> code ne permet plus de l'oublier.** Le passage est une machine à états pure,
+> `ams_auth::Gate`, fermée par défaut. La remise d'une SOUMISSION — écrire dans
+> une boîte, déposer dans la file — demande un `Pass`, que seule une `Gate`
+> délivre, et seulement après le contrôle. Cela vaut pour `DATA`, `BDAT`, l'API et
+> l'envoi de ses brouillons. Les autres écritures ne sont pas des soumissions et
+> n'y passent pas : ce qu'un utilisateur range dans ses propres boîtes (`APPEND`
+> d'IMAP, copie dans « Envoyés », brouillon rangé), et les messages que le serveur
+> compose lui-même (avis de non-remise ou de retard, rapports).
+>
+> - **Un auteur, un seul** (§3.6 de RFC 5322) : une soumission doit porter
+>   exactement un `From:`, d'où se lit une seule adresse. Le contrôle, l'API et
+>   la signature DKIM le lisent par la même fonction,
+>   `ams_mime::submission_author`. Son nom d'affichage ne porte pas d'arobase
+>   nue, à moins d'être l'adresse elle-même (`jean@d.test <jean@d.test>`, à la
+>   casse près) ; entre guillemets ou en commentaire, elle reste du texte.
+> - **En SMTP, un message sans corps** reçoit la ligne vide qui lui manque, puis
+>   se contrôle et se signe comme les autres. L'API, elle, le refuse : son
+>   contrat veut un message complet.
+> - **Un refus dit son motif**, au déposant et au journal : aucun `From:`,
+>   plusieurs, sans adresse unique, adresse que ce compte ne peut pas employer
+>   (celle d'un autre compte ou de personne, sans dire laquelle), en-tête trop
+>   long, en-tête illisible. Le motif ne cite rien du message. Exception : par
+>   l'API, un brouillon à l'en-tête trop long ou sans corps est refusé sans ce
+>   motif.
+> - **Un en-tête de plus de 256 Kio, ou illisible, est refusé** (`554`). Un
+>   en-tête soumis est donc toujours relu avant d'être écrit, et son `Bcc:`
+>   toujours retiré.
+> - **L'origine est un argument de `Delivery::begin`**, et non un second appel :
+>   ne pas dire qui soumet ne se compile pas. Un déposant sans nom se refuse.
+> - **Un message `BDAT` quitté avant sa fin est abandonné** — `RSET`, `EHLO`,
+>   morceau refusé. Le message suivant ouvre toujours sa propre remise.
+> - **Le registre inscrit l'issue que le pair a reçue**, définitive ou
+>   temporaire.
+>
+> **`Sender:` et les champs `Resent-*` partent tels quels, sans contrôle.** Ils ne
+> désignent pas l'auteur, DMARC ne s'aligne pas sur eux, et notre signature ne
+> les couvre pas ; les refuser casserait des envois légitimes (secrétariat,
+> listes). Ils ne tiennent jamais lieu de `From:`. Certains clients affichent
+> « de la part de » d'après `Sender:` : ce nom-là n'est pas garanti par ce
+> serveur.
+>
+> **Le courrier en transit ne change pas d'un octet**, ce qu'un essai de bout en
+> bout vérifie sur les mêmes formes d'en-tête.
 
 Cela compte autant que le retrait : retirer un champ de l'en-tête d'un message
 qu'on n'a pas soumis casserait la signature DKIM de son expéditeur. **Ce `Bcc:`-là
@@ -8076,9 +8121,8 @@ Vérifié aussi sur le serveur réel, par les deux portes et dans les deux sens.
 
 ### CE QUI RESTE
 
-Un en-tête que `write_header_fields` ne sait pas relire passe **tel quel** : c'est
-le seul choix qui ne perde pas de message, mais rien ne garantit alors qu'un `Bcc:`
-illisible soit retiré. Le registre le dit plutôt que de le taire.
+Rien depuis le 2026-12-20 : un en-tête soumis qui ne se relit pas est refusé, et
+non plus écrit tel quel avec un `Bcc:` que rien ne garantissait retiré.
 
 ## La porte HTTP refusait l'usurpation sans le dire
 

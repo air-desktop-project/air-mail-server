@@ -28,6 +28,36 @@ fn chaque_raison_a_son_code_et_son_message() {
             "message déposé est refusé",
         ),
         (
+            Reason::MissingAuthor,
+            StatusCode::BAD_REQUEST,
+            "le message n'a pas de champ From",
+        ),
+        (
+            Reason::RepeatedAuthor,
+            StatusCode::BAD_REQUEST,
+            "le message a plusieurs champs From",
+        ),
+        (
+            Reason::UnreadableAuthor,
+            StatusCode::BAD_REQUEST,
+            "le champ From doit porter une seule adresse",
+        ),
+        (
+            Reason::AuthorNotAllowed,
+            StatusCode::BAD_REQUEST,
+            "ce compte ne peut pas écrire sous cette adresse",
+        ),
+        (
+            Reason::HeaderTooLong,
+            StatusCode::BAD_REQUEST,
+            "l'en-tête du message est trop long",
+        ),
+        (
+            Reason::UnreadableHeader,
+            StatusCode::BAD_REQUEST,
+            "l'en-tête du message ne se lit pas",
+        ),
+        (
             Reason::BadAccount,
             StatusCode::BAD_REQUEST,
             "compte n'est pas acceptable",

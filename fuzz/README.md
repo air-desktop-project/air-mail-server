@@ -94,7 +94,7 @@ deux fois, les deux fois en changeant un trait que les cibles implémentent ; la
 première, la cible ne compilait plus depuis deux commits sans que rien ne le
 dise.
 
-    scripts/check-fuzz.sh            # la liste, et la compilation des 69 cibles
+    scripts/check-fuzz.sh            # la liste, et la compilation des 70 cibles
     scripts/check-fuzz.sh --smoke    # et vingt secondes chacune
     AMS_FUZZ_SECONDES=300 scripts/check-fuzz.sh --smoke   # une vraie campagne
 
@@ -319,6 +319,7 @@ récits qui les nomment plus bas sont gardés tels qu'ils ont été écrits.
 | `fuzz_ams_index_name` | `seeds/index` | les noms Maildir — **aller-retour de l'UID** |
 | `fuzz_ams_config` | `seeds/config` | les trois formats binaires : configuration, comptes, index |
 | `fuzz_ams_sasl` | `seeds/sasl` | la réponse SASL — **décodage canonique** |
+| `fuzz_ams_submission` | `seeds/submission` | le passage d'un message soumis — **ce qui passe désigne un auteur, un seul, que le compte peut affirmer**, quel que soit le découpage |
 | `fuzz_ams_asl_fiche` | `seeds/asl-fiche` | la fiche d'identité d'une machine — **aucune troncature ne rend une autre clé** |
 
 **Ce tableau est vérifié, et non tenu à la main** : `check-fuzz.sh` confronte ses

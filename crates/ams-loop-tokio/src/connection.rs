@@ -20,7 +20,7 @@ use crate::dkim::{DkimChecker, DkimStream, DkimVerdict};
 use crate::dmarc::{Authenticated, DmarcChecker, DmarcResult, DmarcVerdict};
 use crate::journal::{Chiffrement, Compte};
 use crate::reports::{FailureObservation, Observation, ReportSpool, SignatureVue, SpfVu};
-use crate::{Delivery, DeliveryFailure, Error, SenderChecker, SharedGuard};
+use crate::{Delivery, DeliveryFailure, Error, Origin, SenderChecker, SharedGuard};
 use ams_dmarc::Policy as DmarcPolicy;
 use ams_dmarc::Verdict as DmarcVerdict2;
 use ams_dmarc::report::aggregate::{DkimAuthResult, SpfAuthResult, SpfScope};
@@ -902,6 +902,14 @@ where
             session.handle(&etat.lecture[..fin_ligne], &mut etat.sortie)?
         };
         let action = tour.action();
+        // **UN MESSAGE COMMENCÉ NE SURVIT PAS À SA TRANSACTION.** `RSET`, `EHLO`
+        // ou un morceau refusé l'ont quittée : la remise ouverte s'abandonne
+        // ici. La garder ferait du message suivant la suite de celui-ci, avec
+        // ses destinataires et son origine.
+        if etat.message.is_some() && !session.message_in_progress() {
+            etat.message = None;
+            delivery.abort();
+        }
         // Le résumé porte l'état de la SESSION, pas une déduction de la boucle —
         // et il est relevé AVANT le `match`, dont plusieurs bras rendent la main.
         // Le relever après en aurait perdu la dernière valeur sur un `QUIT`.
@@ -1028,12 +1036,18 @@ where
     // et non pour un destinataire : c'est à lui qu'un rapport de non-remise
     // reviendra, et une remise qui l'apprendrait après coup aurait déjà écrit
     // une entrée de file sans savoir à qui rendre compte.
-    delivery.begin(session.return_path());
+    //
     // **QUI ÉCRIT, ET NON SEULEMENT « QUELQU'UN D'AUTORISÉ »** : la remise doit
     // pouvoir refuser un `From:` que ce compte-là n'a pas le droit d'affirmer.
-    if let Some(compte) = session.submitter() {
-        delivery.submitter(compte);
-    }
+    // C'est l'AUTHENTIFICATION qui fait la soumission, non le nom : un pair
+    // authentifié sans nom retenu se déclare avec un nom vide, que la remise
+    // refuse, et ne passe jamais pour du courrier en transit.
+    let origine = if session.is_authenticated() {
+        Origin::Submission(session.submitter().unwrap_or_default())
+    } else {
+        Origin::Transit
+    };
+    delivery.begin(session.return_path(), origine);
     // **LA PLACE DE L'EN-TÊTE `Authentication-Results` SE RÉSERVE ICI**, avant
     // le premier octet. DKIM ne se juge qu'une fois le corps entier lu, et DMARC
     // en dépend : le verdict arrivera bien après. Voir `Delivery::reserve_trace`,
@@ -1811,7 +1825,9 @@ where
         } else {
             match echec {
                 None => IssueTransaction::Acceptee,
-                Some(DeliveryFailure::Permanent) => IssueTransaction::RefuseeDefinitive,
+                Some(DeliveryFailure::Permanent | DeliveryFailure::Submission(_)) => {
+                    IssueTransaction::RefuseeDefinitive
+                }
                 Some(DeliveryFailure::Temporary) => IssueTransaction::RefuseeTemporaire,
             }
         };
@@ -1901,6 +1917,10 @@ where
             Err(DeliveryFailure::Permanent) => {
                 delivery.abort();
                 DataOutcome::RejectedPermanent
+            }
+            Err(DeliveryFailure::Submission(faute)) => {
+                delivery.abort();
+                DataOutcome::RejectedSubmission(faute)
             }
             Err(DeliveryFailure::Temporary) => {
                 delivery.abort();

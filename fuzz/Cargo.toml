@@ -306,6 +306,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_ams_submission"
+path = "fuzz_targets/fuzz_ams_submission.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_ams_sasl"
 path = "fuzz_targets/fuzz_ams_sasl.rs"
 test = false

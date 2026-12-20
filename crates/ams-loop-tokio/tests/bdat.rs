@@ -243,3 +243,97 @@ async fn un_bdat_mal_forme_est_une_erreur_de_syntaxe() {
     assert!(dit.contains("500") || dit.contains("501"), "{dit}");
     assert_eq!(combien, 0);
 }
+
+// ── UN MESSAGE ABANDONNÉ N'EN NOURRIT PAS UN AUTRE ──────────────────────────
+
+/// Les remises, comme une boîte les voit : ouvertes, puis conclues ou non.
+#[derive(Default)]
+struct Boites {
+    /// Les destinataires de la remise en cours.
+    pour: std::vec::Vec<std::string::String>,
+    /// Ce qu'elle a reçu.
+    corps: std::vec::Vec<u8>,
+    /// Les remises conclues.
+    conclues: Arc<std::sync::Mutex<std::vec::Vec<(std::string::String, std::string::String)>>>,
+}
+
+impl Delivery for Boites {
+    fn begin(&mut self, _: Option<&[u8]>, _: ams_loop_tokio::Origin<'_>) {
+        self.pour.clear();
+        self.corps.clear();
+    }
+    fn add_recipient(&mut self, address: &[u8]) -> Result<(), DeliveryFailure> {
+        self.pour
+            .push(std::string::String::from_utf8_lossy(address).into_owned());
+        Ok(())
+    }
+    fn append(&mut self, chunk: &[u8]) -> Result<(), DeliveryFailure> {
+        self.corps.extend_from_slice(chunk);
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), DeliveryFailure> {
+        if let Ok(mut conclues) = self.conclues.lock() {
+            conclues.push((
+                self.pour.join(","),
+                std::string::String::from_utf8_lossy(&self.corps).into_owned(),
+            ));
+        }
+        Ok(())
+    }
+    fn abort(&mut self) {
+        self.pour.clear();
+        self.corps.clear();
+    }
+}
+
+/// Joue ce dialogue, et rend les remises conclues.
+async fn remises(envoi: &[u8]) -> std::vec::Vec<(std::string::String, std::string::String)> {
+    let boites = Boites::default();
+    let conclues = Arc::clone(&boites.conclues);
+    let (mut client, mut serveur) = tokio::io::duplex(64 * 1024);
+    client.write_all(envoi).await.expect("envoi");
+    client.shutdown().await.expect("fermeture");
+    let garde = SharedGuard::new(4, Thresholds::DEFAULT);
+    let service = Service {
+        config: Config::new(b"mail.example.com", 100, 1_048_576, Limits::DEFAULT)
+            .expect("configurable"),
+        guard: &garde,
+        timeouts: Timeouts::default(),
+        tls: None,
+        spf: None,
+        dkim: None,
+        dmarc: None,
+        reports: None,
+    };
+    let mut boites = boites;
+    let _ = serve_connection(&mut serveur, &service, NotreDomaine, &mut boites, PAIR).await;
+    conclues.lock().map(|vues| vues.clone()).unwrap_or_default()
+}
+
+/// **UN MESSAGE COMMENCÉ PUIS ABANDONNÉ NE SE CONTINUE PAS** : le suivant a ses
+/// destinataires, son origine et son contenu, quelle que soit la commande qui a
+/// quitté la transaction.
+#[tokio::test]
+async fn un_message_abandonne_ne_se_continue_pas() {
+    for abandon in [
+        &b"BDAT 8\r\nUN: un\r\nRSET\r\n"[..],
+        b"BDAT 8\r\nUN: un\r\nEHLO client.example.net\r\n",
+        // Un morceau que la grammaire refuse quitte la transaction, lui aussi.
+        b"BDAT 8\r\nUN: un\r\nBDAT 3\r\na\nb",
+        b"BDAT 3\r\na\nb",
+    ] {
+        let mut envoi = std::vec::Vec::from(OUVERTURE);
+        envoi.extend_from_slice(abandon);
+        envoi.extend_from_slice(
+            b"MAIL FROM:<joe@example.net>\r\n\
+              RCPT TO:<paul@example.com>\r\n\
+              BDAT 10 LAST\r\nDEUX: de\r\n\
+              QUIT\r\n",
+        );
+        let vues = remises(&envoi).await;
+        assert_eq!(vues.len(), 1, "{vues:?}");
+        assert_eq!(vues[0].0, "paul@example.com", "{vues:?}");
+        assert!(vues[0].1.ends_with("DEUX: de\r\n"), "{vues:?}");
+        assert!(!vues[0].1.contains("UN: un"), "{vues:?}");
+    }
+}

@@ -353,6 +353,17 @@ pub fn bare_address(value: &[u8]) -> Option<&[u8]> {
     (propre && nu.contains(&b'@')).then_some(nu)
 }
 
+/// Le nom d'affichage de cette valeur laisse-t-il voir une AUTRE adresse ?
+///
+/// Vrai s'il porte une arobase nue — hors guillemets et hors commentaire —, à
+/// moins d'être l'adresse elle-même, à la casse près : bien des clients écrivent
+/// `jean@d.test <jean@d.test>`. Vrai aussi pour ce qui ne se délimite pas.
+pub(crate) fn nom_montre_une_autre_adresse(value: &[u8], adresse: &[u8]) -> bool {
+    !delimiter_adresse(value).is_ok_and(|une| {
+        dernier_arobase(une.name).is_none() || une.name.trim_ascii().eq_ignore_ascii_case(adresse)
+    })
+}
+
 /// Les éléments d'un champ de LISTE d'adresses (`To:`, `Cc:`, `Bcc:`).
 ///
 /// Rend chaque élément tel qu'il est écrit — nom d'affichage compris. C'est à

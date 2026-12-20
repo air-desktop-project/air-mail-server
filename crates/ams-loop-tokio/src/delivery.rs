@@ -7,6 +7,28 @@ pub enum DeliveryFailure {
     Permanent,
     /// Temporaire : réessayer plus tard en a un.
     Temporary,
+    /// Définitif aussi, et pour un motif que le déposant peut corriger : sa
+    /// soumission n'est pas en règle.
+    Submission(ams_session::SubmissionFault),
+}
+
+/// D'où vient le message d'une transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin<'a> {
+    /// Du monde : personne ne s'est authentifié. Il se remet ici, et une remise
+    /// n'émet rien en son nom.
+    Transit,
+    /// D'un compte AUTHENTIFIÉ, sous son nom canonique.
+    ///
+    /// # POURQUOI LE NOM, ET NON UN BOOLÉEN
+    ///
+    /// « Authentifié » suffit à décider si l'on relaie. Il ne suffit pas à
+    /// décider au nom de QUI : un compte n'écrit qu'en son nom (RFC 6409 §6.1),
+    /// et la remise doit pouvoir confronter le `From:` à celui-ci.
+    ///
+    /// **UN NOM VIDE EST UN DÉPOSANT QU'ON N'A PAS SU NOMMER**, et non un
+    /// inconnu : il ne peut rien affirmer, et son message se refuse.
+    Submission(&'a [u8]),
 }
 
 /// Ce qui reçoit un message.
@@ -38,28 +60,14 @@ pub trait Delivery {
     /// l'implémenter revient donc à ne rien pouvoir mettre en file de
     /// réémission — puisqu'on ne saurait à qui rendre compte d'un échec — et
     /// c'est le bon sens du défaut.
-    fn begin(&mut self, return_path: Option<&[u8]>) {
-        let _ = return_path;
-    }
-
-    /// Le compte qui s'est authentifié, quand il y en a un.
     ///
-    /// Appelée juste après [`Delivery::begin`], et **seulement si un pair s'est
-    /// authentifié**. Une transaction anonyme n'appelle pas ceci — et une remise
-    /// qui ne l'a pas vue ne doit rien émettre au nom de personne.
+    /// # L'ORIGINE SE DIT ICI, ET NE PEUT PAS S'OUBLIER
     ///
-    /// # POURQUOI LE NOM, ET NON UN BOOLÉEN
-    ///
-    /// « Authentifié » suffit à décider si l'on relaie. Il ne suffit pas à
-    /// décider au nom de QUI : un compte qui écrit `From: patron@example.com`
-    /// obtiendrait, sans cela, notre signature DKIM sur une adresse qui n'est
-    /// pas la sienne — c'est-à-dire un hameçonnage interne que nous aurions
-    /// authentifié.
-    ///
-    /// **LE DÉFAUT L'OUBLIE**, ce qui ne peut que refuser davantage : une remise
-    /// qui ne retient rien ne saura affirmer aucune identité.
-    fn submitter(&mut self, login: &[u8]) {
-        let _ = login;
+    /// Elle tenait dans un second appel, que chaque appelant devait penser à
+    /// faire. Un argument ne s'oublie pas : toute transaction dit si elle est en
+    /// transit ou si un compte la soumet.
+    fn begin(&mut self, return_path: Option<&[u8]>, origin: Origin<'_>) {
+        let _ = (return_path, origin);
     }
 
     /// Combien d'octets réserver en tête pour un en-tête de trace.
