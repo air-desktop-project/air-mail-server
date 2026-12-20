@@ -461,6 +461,7 @@ fn statut_de(code: Code, texte: &[u8]) -> Option<Status> {
             Some(Status::BAD_PARAMETER)
         }
         b"Already authenticated"
+        | b"AUTH not permitted during a mail transaction"
         | b"Nested MAIL command"
         | b"Need MAIL before RCPT"
         | b"Need RCPT before DATA"
@@ -2403,6 +2404,16 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         if self.phase == Phase::Greeted {
             return self.refus(Code::BAD_SEQUENCE, b"Send EHLO first", out);
         }
+        // §4 de RFC 4954 : « The AUTH command is not permitted during a mail
+        // transaction. » La transaction continue, telle qu'elle était : `RSET`
+        // la quitte, et `AUTH` est alors servi.
+        if let Phase::Transaction { .. } = self.phase {
+            return self.refus(
+                Code::BAD_SEQUENCE,
+                b"AUTH not permitted during a mail transaction",
+                out,
+            );
+        }
         // `504` et non `502` : `AUTH` est servi, c'est le mecanisme qui ne l'est
         // pas. Un `502` laisserait croire qu'`AUTH` n'existe pas ici, et un
         // client qui sait faire `PLAIN` renoncerait pour rien.
@@ -4309,6 +4320,8 @@ mod tests {
         dire(&mut session, b"MAIL FROM:<a@b.co>\r\n");
         dire(&mut session, b"RCPT TO:<c@d.co>\r\n");
         assert_eq!(espionne.0.get(), Some(false), "avant l'AUTH");
+        // §4 de RFC 4954 : pas d'`AUTH` au milieu d'une transaction.
+        dire(&mut session, b"RSET\r\n");
 
         // `\0jean\0ouvre-toi` en base64.
         dire(&mut session, b"AUTH PLAIN AGplYW4Ab3V2cmUtdG9p\r\n");
@@ -5531,6 +5544,27 @@ mod tests {
         // `AGplYW4Ab3V2cmUtdG9p` est `\0jean\0ouvre-toi`.
         assert!(jouer(&mut session, b"AUTH PLAIN AGplYW4Ab3V2cmUtdG9p\r\n").starts_with("235"));
         assert_eq!(session.submitter(), Some(&b"jean"[..]));
+    }
+
+    /// **PAS D'`AUTH` AU MILIEU D'UNE TRANSACTION** (§4 de RFC 4954) : elle
+    /// continue sans compte, et `RSET` rouvre la porte.
+    #[test]
+    fn auth_se_refuse_pendant_une_transaction() {
+        let mut session = session_authentifiable();
+        assert!(jouer(&mut session, b"MAIL FROM:<joe@example.net>\r\n").starts_with("250"));
+        for commande in [
+            b"AUTH PLAIN AGplYW4Ab3V2cmUtdG9p\r\n".as_slice(),
+            b"AUTH SCRAM-SHA-256\r\n",
+        ] {
+            assert_eq!(
+                jouer(&mut session, commande),
+                "503 5.5.0 AUTH not permitted during a mail transaction\r\n"
+            );
+            assert_eq!(session.submitter(), None);
+        }
+        assert!(jouer(&mut session, b"RCPT TO:<marie@example.com>\r\n").starts_with("250"));
+        assert!(jouer(&mut session, b"RSET\r\n").starts_with("250"));
+        assert!(jouer(&mut session, b"AUTH PLAIN AGplYW4Ab3V2cmUtdG9p\r\n").starts_with("235"));
     }
 
     /// **UN REFUS NE NOMME PERSONNE**, et une authentification manquée ne laisse
