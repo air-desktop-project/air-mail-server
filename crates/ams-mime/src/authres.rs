@@ -15,25 +15,21 @@
 //! rien n'a été vérifié, §2.2 prévoit le mot `none`, et c'est celui-là qu'on
 //! écrit.
 //!
-//! # UN EN-TÊTE QU'ON NE SAIT PAS ÉCRIRE NE S'ÉCRIT PAS
+//! # UNE VALEUR QU'ON NE SAIT PAS ÉCRIRE SE LAISSE, ET LE RESTE S'ÉCRIT
 //!
 //! Les domaines et les sélecteurs viennent du MESSAGE, c'est-à-dire de
-//! n'importe qui. Un `CRLF` glissé dedans écrirait des en-têtes à notre place,
-//! dans un en-tête que les filtres du destinataire croient sur parole. On refuse
-//! de composer plutôt que d'échapper : le message part alors sans trace, ce qui
-//! ne ment sur rien.
+//! n'importe qui. Une valeur qui casserait la syntaxe ne s'échappe pas et ne
+//! fait pas renoncer à l'en-tête : sa méthode se rapporte par son résultat seul,
+//! ce que §2.2 permet. **Un `pass` fait exception** : sans ce qu'il désigne, il
+//! ne dit pas QUI a passé, et la méthode s'omet.
 //!
-//! # CE QUE CE MODULE NE FAIT PAS, ET QUI COMPTE
+//! # LE NÔTRE EST TOUJOURS LE PREMIER
 //!
-//! §7.1 demande de RETIRER les `Authentication-Results` déjà présents qui
-//! portent notre propre identifiant : sans quoi un pair en fabrique un, et un
-//! lecteur naïf le croit. **Ce n'est pas fait ici, et ce n'est pas faisable
-//! ici** : la boucle diffuse le message au fil de l'eau, et filtrer son bloc
-//! d'en-tête demanderait de le rassembler — exactement ce que C3 refuse.
-//!
-//! Ce qui protège à la place : le nôtre est TOUJOURS LE PREMIER, écrit avant que
-//! le moindre octet du pair n'atteigne la boîte. §5 dit au lecteur de prendre
-//! celui du haut, et c'est celui-là.
+//! §5 dit au lecteur de prendre l'en-tête du haut. Celui-ci s'écrit avant le
+//! moindre octet du pair, et il y en a TOUJOURS un : un message sans lui
+//! laisserait le premier rang à un en-tête venu d'ailleurs. Ceux qu'une
+//! soumission portait sont retirés par la remise ; un message en transit, lui,
+//! garde les siens, plus bas.
 
 use crate::Error;
 
@@ -192,7 +188,12 @@ pub struct Authentication<'a, 'd> {
     /// [`DmarcResult::PermError`] seulement : c'est le cas d'un `From:` dont on
     /// n'a pu tirer aucun domaine. Avec tout autre résultat, il est refusé.
     pub dmarc: Option<(DmarcResult, &'a [u8])>,
-    /// Le compte qui s'est authentifié en SMTP, s'il y en a un (§2.7.4).
+    /// L'adresse sous laquelle écrit le compte qui s'est authentifié en SMTP,
+    /// s'il y en a un (§2.7.4).
+    ///
+    /// **VIDE, OU IMPOSSIBLE À ÉCRIRE, ELLE DONNE `auth=pass` SEUL** : le pair
+    /// s'est bien authentifié, et l'on n'affirme pas d'adresse. Un nom de compte
+    /// n'en est pas une, et ne s'écrit jamais ici.
     ///
     /// # CE N'EST PAS UNE MÉTHODE D'AUTHENTIFICATION DE PLUS, C'EST L'AUTRE SENS
     ///
@@ -236,119 +237,125 @@ pub fn authres_max(authentication: &Authentication<'_, '_>) -> usize {
 
 /// Compose l'en-tête, terminé par `CRLF`.
 ///
+/// # CE QUI NE TIENT PAS EST LAISSÉ
+///
+/// Les signatures sont la seule partie dont le nombre suit ce qu'un tiers a
+/// écrit : au-delà de [`DKIM_MAX`], ou de la place offerte, les dernières ne sont
+/// pas rapportées. Le reste est borné, et tient toujours dans [`AUTHRES_MAX`].
+///
 /// # Errors
 ///
-/// [`Error::NotPrintable`] si une valeur porte un octet qu'on refuse d'écrire
-/// dans un en-tête, [`Error::TooManyFields`] s'il y a plus de [`DKIM_MAX`]
-/// signatures, [`Error::BufferTooSmall`] si `sortie` ne suffit pas — voir
-/// [`authres_max`].
+/// [`Error::NotPrintable`] si `serv_id` ne peut pas s'écrire,
+/// [`Error::BufferTooSmall`] si `sortie` ne suffit pas, même sans signature.
 pub fn write_authres<'b>(
     sortie: &'b mut [u8],
     authentication: &Authentication<'_, '_>,
 ) -> Result<&'b [u8], Error> {
-    if authentication.dkim.len() > DKIM_MAX {
-        return Err(Error::TooManyFields { limit: DKIM_MAX });
-    }
-    if !jeton_recevable(authentication.serv_id) {
+    if !jeton_recevable(authentication.serv_id, IDENTIFIANT_MAX) {
         return Err(Error::NotPrintable);
     }
-    for vue in authentication.dkim {
-        // **UNE SIGNATURE SANS PROPRIÉTÉS EST UN CAS PRÉVU, PAS UNE ERREUR.**
-        // §2.2 de RFC 8601 : « The "propspec" may be omitted if, for example,
-        // the method was unable to extract any properties to do its evaluation
-        // yet still has a result to report. » C'est exactement ce qui arrive à
-        // une signature dont la SYNTAXE est invalide : §6.1.1 de RFC 6376 exige
-        // d'en rendre compte en `permerror`, et l'on n'a alors ni `d=` ni `s=`
-        // à nommer.
-        if vue.domain.is_empty() && vue.selector.is_empty() {
-            continue;
+    let mut gardees = authentication.dkim.len().min(DKIM_MAX);
+    let ecrits = loop {
+        let dkim = authentication.dkim.get(..gardees).unwrap_or_default();
+        match composer(sortie, authentication, dkim) {
+            Ok(ecrits) => break ecrits,
+            Err(faute) if gardees == 0 => return Err(faute),
+            Err(_) => gardees = gardees.saturating_sub(1),
         }
-        // **UNE MOITIÉ DE PAIRE EST UNE ERREUR D'APPELANT.** `header.s` sans
-        // `header.d` ne désigne aucune clé : un sélecteur ne vaut que dans le
-        // DNS d'un domaine. On refuse plutôt que d'écrire une propriété qu'un
-        // lecteur ne pourrait pas résoudre.
-        if !jeton_recevable(vue.domain) || !jeton_recevable(vue.selector) {
-            return Err(Error::NotPrintable);
-        }
-    }
-    if let Some((_, _, domaine)) = authentication.spf
-        && !jeton_recevable(domaine)
-    {
-        return Err(Error::NotPrintable);
-    }
-    // UN `From:` QUI NE LIVRE PAS DE DOMAINE se rapporte par le résultat seul :
-    // c'est le même cas, prévu par §2.2, qu'une signature sans propriétés.
-    // **Et seulement en `permerror`** : un `pass` ou un `fail` sans le domaine
-    // jugé ne dirait pas QUI a passé ou échoué.
-    if let Some((resultat, domaine)) = authentication.dmarc
-        && !(domaine.is_empty() && resultat == DmarcResult::PermError)
-        && !jeton_recevable(domaine)
-    {
-        return Err(Error::NotPrintable);
-    }
-    if let Some(compte) = authentication.auth
-        && !jeton_recevable(compte)
-    {
-        return Err(Error::NotPrintable);
-    }
+    };
+    sortie.get(..ecrits).ok_or(Error::BufferTooSmall)
+}
 
+/// Écrit l'en-tête avec ces signatures-là, et rend ce qu'il occupe.
+fn composer(
+    sortie: &mut [u8],
+    authentication: &Authentication<'_, '_>,
+    signatures: &[DkimSeen<'_>],
+) -> Result<usize, Error> {
     let mut ecrits = pousser(sortie, 0, b"Authentication-Results: ")?;
     ecrits = pousser(sortie, ecrits, authentication.serv_id)?;
-
-    // §2.2 : quand RIEN n'a été vérifié, le mot est `none`. Écrire un
-    // identifiant seul ne serait pas un en-tête valable.
-    if authentication.spf.is_none()
-        && authentication.dmarc.is_none()
-        && authentication.dkim.is_empty()
-        && authentication.auth.is_none()
-    {
-        ecrits = pousser(sortie, ecrits, b"; none\r\n")?;
-        return sortie.get(..ecrits).ok_or(Error::BufferTooSmall);
-    }
+    let sans_resultat = ecrits;
 
     // **CHAQUE RÉSULTAT SUR SA LIGNE**, repliée par un blanc de continuation.
     // §2.2 de RFC 5322 borne une ligne à 998 octets, et huit signatures avec
     // leurs domaines la dépasseraient.
     // **`auth` VIENT EN PREMIER**, parce qu'il dit sous quelle autorité tout le
     // reste a été accepté. §2.7.4 : `auth=pass` avec la propriété `smtp.auth`.
-    if let Some(compte) = authentication.auth {
-        ecrits = pousser(sortie, ecrits, b";\r\n\tauth=pass smtp.auth=")?;
-        ecrits = pousser(sortie, ecrits, compte)?;
+    if let Some(adresse) = authentication.auth {
+        ecrits = pousser(sortie, ecrits, b";\r\n\tauth=pass")?;
+        if adresse_recevable(adresse) {
+            ecrits = pousser(sortie, ecrits, b" smtp.auth=")?;
+            ecrits = pousser(sortie, ecrits, adresse)?;
+        }
     }
     if let Some((resultat, identite, domaine)) = authentication.spf {
-        ecrits = pousser(sortie, ecrits, b";\r\n\tspf=")?;
-        ecrits = pousser(sortie, ecrits, resultat.name().as_bytes())?;
-        ecrits = pousser(sortie, ecrits, b" ")?;
-        ecrits = pousser(sortie, ecrits, identite.property().as_bytes())?;
-        ecrits = pousser(sortie, ecrits, b"=")?;
-        ecrits = pousser(sortie, ecrits, domaine)?;
+        ecrits = resultat_de(
+            sortie,
+            ecrits,
+            (b"spf", resultat.name(), resultat == SpfResult::Pass),
+            &[(identite.property(), domaine)],
+        )?;
     }
-    for vue in authentication.dkim {
-        ecrits = pousser(sortie, ecrits, b";\r\n\tdkim=")?;
-        ecrits = pousser(sortie, ecrits, vue.result.name().as_bytes())?;
-        // Le résultat seul, quand il n'y avait rien à extraire — voir plus haut.
-        if vue.domain.is_empty() {
-            continue;
-        }
-        ecrits = pousser(sortie, ecrits, b" header.d=")?;
-        ecrits = pousser(sortie, ecrits, vue.domain)?;
-        ecrits = pousser(sortie, ecrits, b" header.s=")?;
-        ecrits = pousser(sortie, ecrits, vue.selector)?;
+    for vue in signatures {
+        // **`header.s` NE VAUT QU'AVEC `header.d`** : un sélecteur ne désigne une
+        // clé que dans le DNS d'un domaine. Les deux s'écrivent, ou aucun — ce
+        // dernier cas est celui d'une signature dont la SYNTAXE est invalide, que
+        // §6.1.1 de RFC 6376 fait rapporter en `permerror`.
+        ecrits = resultat_de(
+            sortie,
+            ecrits,
+            (b"dkim", vue.result.name(), vue.result == DkimResult::Pass),
+            &[("header.d", vue.domain), ("header.s", vue.selector)],
+        )?;
     }
     if let Some((resultat, domaine)) = authentication.dmarc {
-        ecrits = pousser(sortie, ecrits, b";\r\n\tdmarc=")?;
-        ecrits = pousser(sortie, ecrits, resultat.name().as_bytes())?;
-        // **LE RÉSULTAT SEUL, quand le `From:` n'a livré aucun domaine** —
-        // ambigu, multiple ou illisible (0.2.78, M1). `dmarc=permerror` dit
-        // alors que le message n'a pas pu être jugé ; un `header.from=` vide
-        // ne serait pas un en-tête valable, et en inventer un serait pire.
-        if !domaine.is_empty() {
-            ecrits = pousser(sortie, ecrits, b" header.from=")?;
-            ecrits = pousser(sortie, ecrits, domaine)?;
-        }
+        // `dmarc=permerror` seul dit qu'un `From:` n'a livré aucun domaine et que
+        // le message n'a pas pu être jugé (0.2.78, M1).
+        ecrits = resultat_de(
+            sortie,
+            ecrits,
+            (b"dmarc", resultat.name(), resultat == DmarcResult::Pass),
+            &[("header.from", domaine)],
+        )?;
     }
-    ecrits = pousser(sortie, ecrits, b"\r\n")?;
-    sortie.get(..ecrits).ok_or(Error::BufferTooSmall)
+    // §2.2 : quand RIEN n'est rapporté, le mot est `none`. Écrire un identifiant
+    // seul ne serait pas un en-tête valable.
+    if ecrits == sans_resultat {
+        ecrits = pousser(sortie, ecrits, b"; none")?;
+    }
+    pousser(sortie, ecrits, b"\r\n")
+}
+
+/// Écrit un résultat et ses propriétés, et rend le nouveau compte.
+///
+/// `resultat` porte la méthode, le mot, et si ce mot est un `pass`. Si l'une des
+/// propriétés ne peut pas s'écrire, aucune ne l'est ; et un `pass` qui ne dirait
+/// plus pour qui ne s'écrit pas du tout.
+fn resultat_de(
+    sortie: &mut [u8],
+    ecrits: usize,
+    resultat: (&[u8], &str, bool),
+    proprietes: &[(&str, &[u8])],
+) -> Result<usize, Error> {
+    let (methode, mot, passe) = resultat;
+    let entieres = proprietes
+        .iter()
+        // Un domaine ou un sélecteur : jamais une adresse.
+        .all(|(_, valeur)| jeton_recevable(valeur, VALEUR_MAX) && !valeur.contains(&b'@'));
+    if passe && !entieres {
+        return Ok(ecrits);
+    }
+    let mut ecrits = pousser(sortie, ecrits, b";\r\n\t")?;
+    ecrits = pousser(sortie, ecrits, methode)?;
+    ecrits = pousser(sortie, ecrits, b"=")?;
+    ecrits = pousser(sortie, ecrits, mot.as_bytes())?;
+    for (nom, valeur) in proprietes.iter().filter(|_| entieres) {
+        ecrits = pousser(sortie, ecrits, b" ")?;
+        ecrits = pousser(sortie, ecrits, nom.as_bytes())?;
+        ecrits = pousser(sortie, ecrits, b"=")?;
+        ecrits = pousser(sortie, ecrits, valeur)?;
+    }
+    Ok(ecrits)
 }
 
 /// La place qu'on RÉSERVE en tête d'un message pour cet en-tête.
@@ -368,152 +375,104 @@ pub fn write_authres<'b>(
 /// l'en-tête une fois le verdict connu. Le surcoût est constant, borné, et payé
 /// une fois par message plutôt qu'à proportion de sa taille.
 ///
-/// La valeur : deux domaines de deux cent cinquante-trois octets — la borne d'un
-/// nom — plus les mots des verdicts et les noms de propriété tiennent sous six
-/// cents. Le reste est pour les signatures.
+/// La valeur : un identifiant et deux domaines à leur borne, plus les mots des
+/// verdicts et les noms de propriété, tiennent sous neuf cents. Le reste est
+/// pour les signatures.
 pub const AUTHRES_RESERVE: usize = 1024;
 
-/// Compose l'en-tête en occupant EXACTEMENT `sortie.len()` octets.
+/// Ce que le plus petit remplissage ajoute à un champ : un pli, une tabulation
+/// et un commentaire vide.
+const REMPLISSAGE_MIN: usize = b"\r\n\t()".len();
+
+/// Le plus long en-tête qui tienne dans [`AUTHRES_RESERVE`] une fois rempli.
+pub const AUTHRES_MAX: usize = AUTHRES_RESERVE.saturating_sub(REMPLISSAGE_MIN);
+
+/// Le pli qui termine une ligne du remplissage.
+const PLI: [u8; 3] = *b"\r\n\t";
+
+/// Ce qu'occupe une ligne du remplissage, son pli compris : 75 points.
 ///
-/// # LE REMPLISSAGE EST UN PLI, PAS UN BOURRAGE
+/// Avec la tabulation et une parenthèse, elle reste sous les 78 colonnes que
+/// §2.1.1 de RFC 5322 recommande.
+const LIGNE: usize = 78;
+
+/// Recopie `champ` et le complète pour qu'il occupe EXACTEMENT `sortie`.
 ///
-/// §3.2.2 de RFC 5322 : une ligne d'en-tête se continue par un `CRLF` suivi d'un
-/// blanc. Le remplissage est donc une continuation de ce champ, faite d'espaces
-/// — pas un octet qui traîne, et rien qu'un lecteur puisse prendre pour autre
-/// chose.
+/// # LE REMPLISSAGE EST UN COMMENTAIRE
 ///
-/// # CE QUI NE TIENT PAS EST LAISSÉ, ET C'EST DIT
-///
-/// Les signatures sont la seule partie dont la longueur suit ce qu'un tiers a
-/// écrit. Celles qui ne tiennent pas dans la place réservée ne sont pas
-/// rapportées — l'alternative serait une place qui croît avec ce qu'un pair
-/// décide. SPF et DMARC, eux, tiennent toujours : leurs domaines sont bornés.
+/// §3.2.2 de RFC 5322 interdit qu'un pli laisse une ligne faite seulement de
+/// blancs : des espaces n'auraient pas pu occuper une telle place. Un
+/// commentaire, si, et §2.2 de RFC 8601 en admet un après le dernier résultat
+/// comme après `none`. Il ne porte que des points — rien qu'une recherche de
+/// texte prenne pour un résultat —, et commence sur sa propre ligne.
 ///
 /// # Errors
 ///
-/// Comme [`write_authres`], plus [`Error::BufferTooSmall`] si `sortie` est trop
-/// petite pour même l'en-tête minimal.
-pub fn write_authres_padded<'b>(
-    sortie: &'b mut [u8],
-    authentication: &Authentication<'_, '_>,
-) -> Result<&'b [u8], Error> {
-    // On compose SANS le `CRLF` final, pour pouvoir replier derrière.
-    let mut essai = *authentication;
-    loop {
-        match mesurer(sortie, &essai) {
-            // Il faut la place du pli : `CRLF`, un blanc, et le `CRLF` final.
-            Ok(ecrits) if ecrits.saturating_add(5) <= sortie.len() => {
-                return Ok(remplir(sortie, ecrits));
-            }
-            // Trop long, d'un cheveu ou de beaucoup : dans les deux cas, on
-            // retire une signature et l'on recommence.
-            Ok(_) | Err(Error::BufferTooSmall) => {}
-            // **UNE VALEUR QU'ON REFUSE D'ÉCRIRE N'EST PAS UNE QUESTION DE
-            // PLACE**, et retirer des signatures n'y changerait rien.
-            Err(autre) => return Err(autre),
+/// [`Error::BufferTooSmall`] si le champ et le plus petit commentaire ne tiennent
+/// pas. `sortie` est alors à jeter.
+pub fn pad_authres(sortie: &mut [u8], champ: &[u8]) -> Result<(), Error> {
+    let nu = champ.strip_suffix(b"\r\n").unwrap_or(champ);
+    let nu = pousser(sortie, 0, nu)?;
+    let ouvert = pousser(sortie, nu, b"\r\n\t(")?;
+    let ferme = sortie.len().saturating_sub(b")\r\n".len());
+    let points = sortie.get_mut(ouvert..ferme).ok_or(Error::BufferTooSmall)?;
+    points.fill(b'.');
+    // Chaque ligne se replie, SAUF LA DERNIÈRE : un pli suivi de la seule
+    // parenthèse fermante ne servirait à rien.
+    for ligne in points.chunks_mut(LIGNE).rev().skip(1) {
+        for (octet, pli) in ligne.iter_mut().rev().zip(PLI.iter().rev()) {
+            *octet = *pli;
         }
-        // **ON RETIRE UNE SIGNATURE, ET L'ON RECOMMENCE.** C'est la seule partie
-        // dont la longueur ne dépend pas de nous.
-        let Some((_, reste)) = essai.dkim.split_last() else {
-            // Sans signature, il ne reste que SPF et DMARC, qui tiennent
-            // toujours : la place offerte est simplement trop petite.
-            return Err(Error::BufferTooSmall);
-        };
-        essai.dkim = reste;
     }
+    pousser(sortie, ferme, b")\r\n").map(|_| ())
 }
 
-/// Écrit l'en-tête sans son `CRLF` final, et rend ce qu'il occupe.
-fn mesurer(sortie: &mut [u8], authentication: &Authentication<'_, '_>) -> Result<usize, Error> {
-    let ecrit = write_authres(sortie, authentication)?.len();
-    // `write_authres` termine toujours par un `CRLF`.
-    Ok(ecrit.saturating_sub(2))
-}
+/// Le plus long identifiant de serveur : la borne de sa configuration.
+const IDENTIFIANT_MAX: usize = 255;
 
-/// La plus longue ligne qu'un message ait le droit de porter.
-///
-/// §2.1.1 de RFC 5322 : 998 caractères, `CRLF` non compris. C'est un `MUST`, et
-/// non la recommandation de 78 qui l'accompagne — voir [`remplir`] pour ce qui
-/// distingue les deux ici.
-const LIGNE_MAX: usize = 998;
+/// La plus longue valeur de propriété : la borne d'un nom de domaine.
+const VALEUR_MAX: usize = 253;
 
-/// Replie le champ jusqu'à occuper toute la place.
-///
-/// **AUCUNE GARDE ICI**, et ce n'est pas une négligence : l'appelant a vérifié
-/// qu'il reste au moins cinq octets — de quoi ouvrir la continuation et fermer
-/// le champ. Les écritures ci-dessous ne peuvent donc pas manquer, et une garde
-/// qui le dirait serait une garde que rien n'atteindrait.
-///
-/// # LE BOURRAGE SE REPLIE AUTANT DE FOIS QU'IL LE FAUT
-///
-/// Un seul pli suffisait tant que [`AUTHRES_RESERVE`] valait 1 024 : la plus
-/// longue ligne produite mesurait alors 906 octets, sous les 998 de §2.1.1. À
-/// 1 200 elle en mesurerait 1 082, et le message deviendrait invalide — sans
-/// qu'aucun essai le dise, puisqu'ils vérifiaient que le champ occupe EXACTEMENT
-/// la place, jamais qu'il tienne dans des lignes légales.
-///
-/// La correction ne conserve pas cette dépendance à la valeur d'une constante :
-/// le nombre de plis se déduit de la place à remplir. Mesuré le 2026-09-06.
-///
-/// **ON REPLIE AU `MUST`, ET NON AU `SHOULD`.** §2.1.1 recommande aussi de s'en
-/// tenir à 78 caractères. Le respecter ici découperait le bourrage d'une réserve
-/// de mille octets en treize lignes vides, sans qu'aucun lecteur y gagne : ces
-/// espaces ne portent rien. C'est la validité du message qui est en jeu, pas sa
-/// lisibilité.
-fn remplir(sortie: &mut [u8], ecrits: usize) -> &[u8] {
-    let voulu = sortie.len();
-    // D'abord des espaces partout où il reste de la place…
-    for octet in sortie.get_mut(ecrits..).unwrap_or_default() {
-        *octet = b' ';
-    }
-    // …puis le pli qui ouvre la continuation…
-    plier(sortie, ecrits);
-    // …puis autant de plis que la longueur d'une ligne l'exige. `debut` est
-    // l'octet où commence le contenu de la ligne courante : le blanc du pli.
-    let mut debut = ecrits.saturating_add(2);
-    while voulu.saturating_sub(2).saturating_sub(debut) > LIGNE_MAX {
-        // Au plus loin que la ligne le permette, et jamais si loin qu'il ne
-        // resterait pas la place du pli lui-même et du terminateur.
-        let ou = debut.saturating_add(LIGNE_MAX).min(voulu.saturating_sub(5));
-        plier(sortie, ou);
-        debut = ou.saturating_add(2);
-    }
-    // …et le terminateur du champ, tout au bout.
-    for (place, octet) in sortie
-        .get_mut(voulu.saturating_sub(2)..)
-        .unwrap_or_default()
-        .iter_mut()
-        .zip(b"\r\n")
-    {
-        *place = *octet;
-    }
-    sortie
-}
-
-/// Écrit un pli — `CRLF` et le blanc de continuation — à `position`.
-fn plier(sortie: &mut [u8], position: usize) {
-    for (place, octet) in sortie
-        .get_mut(position..)
-        .unwrap_or_default()
-        .iter_mut()
-        .zip(b"\r\n ")
-    {
-        *place = *octet;
-    }
-}
+/// La plus longue adresse (§4.5.3.1 de RFC 5321) : 64, l'arobase, et 255.
+const ADRESSE_MAX: usize = 320;
 
 /// Cette valeur peut-elle s'écrire dans un en-tête ?
 ///
-/// De l'ASCII imprimable **sans espace**, ni vide, et pas plus long qu'un nom de
-/// domaine. Un espace couperait la propriété en deux, et un `CRLF` écrirait un
-/// en-tête à notre place.
-fn jeton_recevable(valeur: &[u8]) -> bool {
+/// De l'ASCII imprimable **sans espace**, ni vide, et bornée. Un espace couperait
+/// la propriété en deux, et un `CRLF` écrirait un en-tête à notre place.
+fn jeton_recevable(valeur: &[u8], max: usize) -> bool {
     !valeur.is_empty()
-        && valeur.len() <= 253
-        && valeur.iter().all(u8::is_ascii_graphic)
-        // **NI POINT-VIRGULE**, qui sépare les résultats : un domaine qui en
-        // porterait un ferait lire deux résultats là où on en écrit un.
-        && !valeur.contains(&b';')
+        && valeur.len() <= max
+        && valeur.iter().all(|octet| {
+            octet.is_ascii_graphic()
+                // **NI CE QUI STRUCTURE LE CHAMP** : le point-virgule sépare les
+                // résultats, une parenthèse ouvre un commentaire, un guillemet
+                // une chaîne, et la contre-oblique échappe ce qui la suit.
+                && !matches!(octet, b';' | b'(' | b')' | b'"' | b'\\' | b',')
+        })
+}
+
+/// Cette adresse s'écrit-elle sans guillemets (`dot-atom`, §3.4.1 de RFC 5322) ?
+fn adresse_recevable(adresse: &[u8]) -> bool {
+    let mut moities = adresse.rsplitn(2, |octet| *octet == b'@');
+    let domaine = moities.next().unwrap_or_default();
+    let locale = moities.next().unwrap_or_default();
+    adresse.len() <= ADRESSE_MAX
+        && points_bien_places(locale)
+        && points_bien_places(domaine)
+        && locale
+            .iter()
+            .all(|octet| octet.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(octet))
+        && domaine
+            .iter()
+            .all(|octet| octet.is_ascii_alphanumeric() || b".-".contains(octet))
+}
+
+/// Aucune étiquette vide : ni au bord, ni entre deux points.
+fn points_bien_places(valeur: &[u8]) -> bool {
+    valeur
+        .split(|octet| *octet == b'.')
+        .all(|etiquette| !etiquette.is_empty())
 }
 
 /// Recopie `morceau`, et rend le nouveau compte.

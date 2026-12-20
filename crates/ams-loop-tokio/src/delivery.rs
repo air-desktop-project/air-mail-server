@@ -93,11 +93,25 @@ pub trait Delivery {
 
     /// L'en-tête de trace, une fois les verdicts connus.
     ///
-    /// **IL DOIT FAIRE EXACTEMENT la taille réservée** : un octet de trop
-    /// écraserait le premier en-tête du pair, un de moins laisserait un trou au
-    /// milieu du message.
+    /// **IL ARRIVE NON REMPLI**, avec son `CRLF` final, et tient dans
+    /// `ams_mime::AUTHRES_MAX`. C'est à la remise de le compléter à la place
+    /// qu'elle a réservée, EXACTEMENT (`ams_mime::pad_authres`) : elle seule sait
+    /// ce qu'elle y écrit d'autre.
     fn trace(&mut self, entete: &[u8]) {
         let _ = entete;
+    }
+
+    /// L'adresse sous laquelle le déposant écrit, si elle est la SIENNE.
+    ///
+    /// Lue après le dernier [`Delivery::append`], pour composer
+    /// `smtp.auth=` : c'est la remise qui tient les comptes, et qui a lu le
+    /// `From:`. `None` pour un message en transit, pour une adresse déléguée, et
+    /// pour un message sans ligne vide, dont l'auteur ne se contrôle qu'à
+    /// [`Delivery::finish`].
+    ///
+    /// **LE DÉFAUT N'AFFIRME AUCUNE ADRESSE.**
+    fn submitter_address(&self) -> Option<&[u8]> {
+        None
     }
 
     /// **Met ce message de côté** : une politique DMARC le met en quarantaine.

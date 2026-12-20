@@ -19,7 +19,7 @@ use ams_loop_tokio::{
     Delivery, DeliveryFailure, DmarcChecker, Resolver, Service, SharedGuard, Timeouts,
     serve_connection,
 };
-use ams_mime::AUTHRES_RESERVE;
+use ams_mime::{AUTHRES_MAX, AUTHRES_RESERVE};
 use ams_proto_smtp::Limits;
 use ams_session::Config;
 use commun::{NotreDomaine, PAIR, resolveur_par_nom};
@@ -150,36 +150,22 @@ async fn transaction(
 
 // ── L'EN-TÊTE ───────────────────────────────────────────────────────────────
 
-/// **L'EN-TÊTE OCCUPE EXACTEMENT LA PLACE RÉSERVÉE.**
+/// **LA BOUCLE RÉSERVE LA PLACE, PUIS DONNE L'EN-TÊTE NON REMPLI.**
 ///
-/// Un octet de trop écraserait le premier en-tête du pair ; un de moins
-/// laisserait un trou au milieu du message.
+/// C'est la remise qui le complète : elle seule sait ce que la place porte
+/// d'autre.
 #[tokio::test]
-async fn l_en_tete_occupe_exactement_la_place_reservee() {
+async fn la_boucle_reserve_puis_donne_l_en_tete_non_rempli() {
     let table: &[(&str, &str)] = &[("_dmarc.example.com", "v=DMARC1; p=none")];
     let resolveur = resolveur_par_nom(table).await;
     let (temoin, reponse) = transaction(Some(checker(resolveur)), false).await;
 
     assert!(reponse.starts_with("250"), "{reponse}");
     assert_eq!(temoin.reserve, AUTHRES_RESERVE);
-    assert_eq!(temoin.trace.len(), AUTHRES_RESERVE);
-    // Il commence par le champ, se replie sur des espaces, et finit par une
-    // fin de ligne : c'est UN champ RFC 5322 valable, du premier octet au
-    // dernier.
-    let trace = std::string::String::from_utf8(temoin.trace).expect("ASCII");
-    assert!(
-        trace.starts_with(
-            "Authentication-Results: mail.example.com;\r\n\tdmarc=fail header.from=example.com\r\n "
-        ),
-        "{trace:?}"
-    );
-    assert!(trace.ends_with("\r\n"), "{trace:?}");
-    assert!(
-        trace[..trace.len() - 2]
-            .rsplit("\r\n ")
-            .next()
-            .is_some_and(|fin| fin.bytes().all(|octet| octet == b' ')),
-        "le remplissage n'est pas fait d'espaces : {trace:?}"
+    assert!(temoin.trace.len() <= AUTHRES_MAX);
+    assert_eq!(
+        std::string::String::from_utf8(temoin.trace).expect("ASCII"),
+        "Authentication-Results: mail.example.com;\r\n\tdmarc=fail header.from=example.com\r\n"
     );
     // ET LE MESSAGE DU PAIR N'EST PAS TOUCHÉ — il suit les deux en-têtes que
     // §4.4 exige, dans l'ordre où ce paragraphe les place : le `Return-Path:`
@@ -208,10 +194,7 @@ async fn sans_rien_a_verifier_l_en_tete_dit_none() {
 
     assert!(reponse.starts_with("250"), "{reponse}");
     let trace = std::string::String::from_utf8(temoin.trace).expect("ASCII");
-    assert!(
-        trace.starts_with("Authentication-Results: mail.example.com; none\r\n "),
-        "{trace:?}"
-    );
+    assert_eq!(trace, "Authentication-Results: mail.example.com; none\r\n");
     assert!(!temoin.ecarte, "rien n'est mis de côté sans DMARC");
 }
 

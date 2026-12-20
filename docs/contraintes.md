@@ -2189,6 +2189,29 @@ Ils vivent maintenant dans le même registre, IMAP compris.
 
 ### `Authentication-Results`, depuis le 2026-09-02
 
+> **0.2.80 (2026-12-20) — une adresse, et non un nom de compte.** Cet encadré prime sur ce
+> que la suite en dit autrement.
+>
+> - **Une soumission porte `auth=pass smtp.auth=<adresse>`** (RFC 8601 §2.7.4) : l'adresse
+>   du `From:`, quand elle appartient au compte qui s'est authentifié, dans la graphie de sa
+>   configuration. Envoyée au nom d'un autre compte (délégation), elle porte `auth=pass`
+>   seul ; de même si l'adresse demanderait des guillemets, ou si le message n'a pas de ligne
+>   vide. Le compte est toujours au registre (`deposant`).
+> - **L'API écrit `none`** : `auth=` ne parle que d'une authentification SMTP. Ce qu'elle
+>   remet à une boîte d'ici est désormais signé en DKIM, comme une soumission SMTP. Les avis
+>   de non-remise et de retard portent `none` aussi.
+> - **Le nôtre est toujours écrit, et toujours le premier.** Une valeur venue du message qui
+>   ne peut pas s'écrire (un `d=` qui porte un blanc, une parenthèse…) se laisse, et sa
+>   méthode se rapporte sans elle ; un `pass` qui ne dirait plus pour qui ne s'écrit pas. Si
+>   l'en-tête ne peut pas se poser, le message n'est pas remis, et le pair reçoit un `451`.
+> - **Une soumission n'apporte pas ses propres `Authentication-Results`** : ils sont retirés,
+>   comme son `Bcc:`. Le courrier ENTRANT garde les siens, sous le nôtre.
+> - **Le remplissage est un commentaire de points**, plié à 78 colonnes, et non plus un pli
+>   d'espaces : §3.2.2 de RFC 5322 interdit une ligne faite seulement de blancs. La
+>   `DKIM-Signature:` garde sa taille naturelle ; le commentaire occupe tout le reste.
+> - **Ce qui ne porte pas le nôtre** : ce qu'un utilisateur range lui-même (`APPEND`
+>   d'IMAP, copie dans « Envoyés », brouillon rangé).
+
 Un verdict que personne ne voit ne protège personne. En IMAP, un dossier de
 quarantaine se voit ; en POP3, où il n'y a qu'une boîte, **rien** ne se voyait :
 le message arrivait, et ce qu'on en avait pensé restait dans le journal du
@@ -13902,6 +13925,8 @@ APRÈS que le message a été diffusé sur le disque. Rassembler le message pour
 l'écrire dans l'ordre coûterait sa taille en mémoire par connexion, ce que C3
 interdit ; le recopier coûterait une seconde écriture. On réserve donc 1 024
 octets en tête, et l'on remplit ce qui reste. `authres.rs` le dit et l'explique.
+
+> **Depuis la 0.2.80**, ce remplissage est un commentaire de points, et non plus des espaces.
 
 ### L'écart réel : une validité qui tenait à la valeur d'une constante
 

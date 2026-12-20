@@ -332,11 +332,14 @@ pub struct MaildirDelivery {
     /// signer ce qu'on n'écrit pas produirait une signature qui échoue chez
     /// tout le monde.
     entete_signe: Vec<u8>,
-    /// L'en-tête `Authentication-Results` que la boucle a composé.
+    /// L'en-tête `Authentication-Results` reçu de l'appelant, non rempli.
     ///
-    /// Il est RETENU plutôt qu'écrit tout de suite, parce que la place réservée
-    /// porte alors deux en-têtes et que `set_prologue` les veut d'un seul bloc.
+    /// Il est RETENU plutôt qu'écrit tout de suite : la place réservée peut
+    /// porter deux en-têtes, et `set_prologue` les veut d'un seul bloc.
     authres: Vec<u8>,
+    /// L'adresse du `From:`, si elle est l'une des SIENNES, dans la graphie de
+    /// son compte. Voir [`Delivery::submitter_address`].
+    adresse_du_deposant: Option<String>,
     /// La place réservée pour le champ `DKIM-Signature:`, ou zéro.
     reserve_dkim: usize,
     /// Le dossier où mettre de côté ce que `p=quarantine` vise.
@@ -426,6 +429,7 @@ impl MaildirDelivery {
             hacheur: None,
             entete_signe: Vec::new(),
             authres: Vec::new(),
+            adresse_du_deposant: None,
             reserve_dkim: 0,
             trace: 0,
             quarantaine: None,
@@ -615,6 +619,7 @@ impl Delivery for MaildirDelivery {
         self.hacheur = None;
         self.entete_signe.clear();
         self.authres.clear();
+        self.adresse_du_deposant = None;
         self.reserve_dkim = 0;
         self.constat = None;
         self.routes.clear();
@@ -665,20 +670,14 @@ impl Delivery for MaildirDelivery {
     }
 
     fn trace(&mut self, entete: &[u8]) {
-        // **QUAND ON SIGNE, LA PLACE PORTE DEUX EN-TÊTES** et `set_prologue` les
-        // veut d'un seul bloc : on retient celui-ci, et `finish` composera.
-        if self.reserve_dkim > 0 {
-            self.authres.clear();
-            self.authres.extend_from_slice(entete);
-            return;
-        }
-        for (_, arrivee) in &mut self.arrivees {
-            // **UN EN-TÊTE QU'ON NE SAIT PAS POSER NE FAIT PAS ÉCHOUER LA
-            // REMISE.** Le message arrive alors avec une place réservée remplie
-            // d'espaces plutôt qu'avec un en-tête ; c'est laid, et c'est bien
-            // moins grave que de perdre le message.
-            let _ = arrivee.set_prologue(entete);
-        }
+        // **RETENU, PUIS POSÉ PAR `finish`** : la place peut porter deux
+        // en-têtes, et c'est elle qui dit combien de remplissage il faut.
+        self.authres.clear();
+        self.authres.extend_from_slice(entete);
+    }
+
+    fn submitter_address(&self) -> Option<&[u8]> {
+        self.adresse_du_deposant.as_deref().map(str::as_bytes)
     }
 
     fn add_recipient(&mut self, address: &[u8]) -> Result<(), DeliveryFailure> {
@@ -722,10 +721,15 @@ impl Delivery for MaildirDelivery {
         // **LE PASSAGE EST PRIS, PUIS RENDU** : le contrôle a besoin de `self`.
         // Ce qui reste entre-temps est le défaut, un passage FERMÉ.
         let mut passage = core::mem::take(&mut self.passage);
+        let mut adresse = None;
         let vu = passage.admit(chunk, |compte, auteur| {
+            adresse = self.adresse_propre(compte, auteur);
             self.ecrit_bien_en_son_nom(compte, auteur)
         });
         self.passage = passage;
+        // Le contrôle n'a lieu qu'une fois : les morceaux suivants ne disent
+        // plus rien de l'auteur.
+        self.adresse_du_deposant = adresse.or_else(|| self.adresse_du_deposant.take());
         match vu {
             Ok(ams_auth::Step::Waiting) => Ok(()),
             Ok(ams_auth::Step::Through { pass, octets }) => self.ecrire_le_corps(pass, octets),
@@ -808,7 +812,7 @@ impl Delivery for MaildirDelivery {
     }
 }
 
-/// Le même bloc d'en-tête, sans son `Bcc:`.
+/// Le même bloc d'en-tête, sans son `Bcc:` ni aucun `Authentication-Results`.
 ///
 /// # UNE COPIE CACHÉE EST CACHÉE (§3.6.3 de RFC 5322)
 ///
@@ -817,19 +821,54 @@ impl Delivery for MaildirDelivery {
 /// C'est mot pour mot ce que fait la porte HTTP, et les deux portes doivent dire
 /// la même chose.
 ///
+/// # UNE SOUMISSION N'APPORTE PAS SES RÉSULTATS D'AUTHENTIFICATION
+///
+/// §5 de RFC 8601 : un `Authentication-Results` dit ce qu'un SERVEUR a vérifié.
+/// Ce message-ci n'en a traversé aucun ; le seul qu'il doive porter est celui que
+/// la remise écrit. Le courrier en TRANSIT, lui, garde les siens.
+///
 /// # UN EN-TÊTE QU'ON NE SAIT PAS RELIRE N'EST PAS ÉCRIT
 ///
 /// `None` si `write_header_fields` refuse. Le passage l'a pourtant déjà relu :
 /// cela ne devrait pas arriver, et laisser partir l'original risquerait de
 /// montrer une copie cachée.
-fn sans_le_bcc(entete: &[u8]) -> Option<Vec<u8>> {
+fn sans_bcc_ni_resultats(entete: &[u8]) -> Option<Vec<u8>> {
     let bornes = ams_mime::Limits::DEFAULT;
     // On retire un champ et l'on réécrit les autres tels quels : le résultat ne
     // grandit pas. La marge ne coûte rien, et ce tampon meurt avec le message.
     let mut sortie = vec![0_u8; entete.len().saturating_add(64)];
-    let ecrits = ams_mime::write_header_fields(entete, b"bcc", true, &mut sortie, &bornes).ok()?;
+    let ecrits = ams_mime::write_header_fields(
+        entete,
+        b"bcc authentication-results",
+        true,
+        &mut sortie,
+        &bornes,
+    )
+    .ok()?;
     sortie.truncate(ecrits);
     Some(sortie)
+}
+
+/// L'`Authentication-Results` d'un message dont aucune méthode n'a été évaluée :
+/// `none` (§2.2 de RFC 8601).
+///
+/// Celui de l'API, où l'on ne s'authentifie pas en SMTP — `auth=` ne parle que
+/// de cela (§2.7.4) —, et des avis que ce serveur compose. Vide si `nous` ne
+/// s'écrit pas ; la remise refuse alors le message.
+pub fn resultats_absents(nous: &[u8]) -> Vec<u8> {
+    let mut place = [0_u8; ams_mime::AUTHRES_MAX];
+    ams_mime::write_authres(
+        &mut place,
+        &ams_mime::Authentication {
+            serv_id: nous,
+            spf: None,
+            dkim: &[],
+            dmarc: None,
+            auth: None,
+        },
+    )
+    .map(<[u8]>::to_vec)
+    .unwrap_or_default()
 }
 
 impl MaildirDelivery {
@@ -878,12 +917,13 @@ impl MaildirDelivery {
             .constat
             .as_ref()
             .map(|constat| (constat.session, constat.numero));
+        // **LE PROLOGUE SE POSE AVANT LE `commit`**, pendant que les fichiers
+        // sont encore ouverts — et AVANT LE CONSTAT : il peut échouer, et le
+        // registre n'inscrit pas un accord que le pair ne recevra pas.
+        self.poser_le_prologue()?;
         if self.consigner_le_constat(None).is_err() {
             return Err(DeliveryFailure::Temporary);
         }
-        // **LE PROLOGUE SE POSE AVANT LE `commit`**, pendant que les fichiers
-        // sont encore ouverts : après, il n'y a plus rien à réécrire.
-        self.poser_le_prologue();
         let arrivees = core::mem::take(&mut self.arrivees);
         // **LES BOÎTES D'ABORD, LA FILE ENSUITE**, et l'ordre n'est pas
         // indifférent. Si le second échoue après le premier, le pair réessaie et
@@ -970,9 +1010,10 @@ impl MaildirDelivery {
         })
     }
 
-    /// Écrit l'en-tête contrôlé d'une soumission, sans son `Bcc:`.
+    /// Écrit l'en-tête contrôlé d'une soumission, tel que
+    /// [`sans_bcc_ni_resultats`] le rend.
     fn ecrire_l_entete(&mut self, pass: Pass, entete: &[u8]) -> Result<(), DeliveryFailure> {
-        let sans_bcc = sans_le_bcc(entete).ok_or(DeliveryFailure::Permanent)?;
+        let nettoye = sans_bcc_ni_resultats(entete).ok_or(DeliveryFailure::Permanent)?;
         let final_retenu = core::mem::take(&mut self.final_retenu);
         self.ecrire_aux_boites(pass, &final_retenu)?;
         // **ON RETIENT L'EN-TÊTE TEL QU'ON L'ÉCRIT**, `Bcc:` déjà retiré : signer
@@ -981,12 +1022,12 @@ impl MaildirDelivery {
         // `ams_auth::HEADER_MAX`.
         if self.reserve_dkim > 0 {
             self.entete_signe.clear();
-            self.entete_signe.extend_from_slice(&sans_bcc);
+            self.entete_signe.extend_from_slice(&nettoye);
             // Le condensat du corps s'ouvre ICI et se nourrit à chaque morceau :
             // rien du corps n'est jamais retenu.
             self.hacheur = Some(ams_dkim::BodyHasher::new(ams_dkim::Canon::Relaxed, None));
         }
-        self.ecrire(pass, &sans_bcc)
+        self.ecrire(pass, &nettoye)
     }
 
     /// Écrit ces octets aux boîtes d'ici, et à elles seules.
@@ -1036,8 +1077,8 @@ impl MaildirDelivery {
         Ok(())
     }
 
-    /// Compose la place réservée : le champ `DKIM-Signature:`, puis
-    /// l'`Authentication-Results`.
+    /// Remplit la place réservée : le champ `DKIM-Signature:` s'il y en a un, puis
+    /// l'`Authentication-Results`, qui occupe tout le reste.
     ///
     /// # POURQUOI LA SIGNATURE VIENT EN PREMIER
     ///
@@ -1048,32 +1089,47 @@ impl MaildirDelivery {
     ///
     /// # CE QUI ARRIVE QUAND ON NE SAIT PAS SIGNER
     ///
-    /// **Le message part quand même**, avec son seul `Authentication-Results` et
-    /// le reste de la place en blancs. Une soumission refusée parce qu'une clé
-    /// n'a pas voulu signer serait une punition infligée au déposant pour une
-    /// faute qui n'est pas la sienne — la même règle que pour les rapports.
-    fn poser_le_prologue(&mut self) {
-        if self.reserve_dkim == 0 {
-            return;
-        }
+    /// **Le message part quand même**, avec son seul `Authentication-Results`.
+    /// Une soumission refusée parce qu'une clé n'a pas voulu signer serait une
+    /// punition infligée au déposant pour une faute qui n'est pas la sienne — la
+    /// même règle que pour les rapports.
+    ///
+    /// # SANS `Authentication-Results`, EN REVANCHE, RIEN N'EST REMIS
+    ///
+    /// Un message qui n'aurait pas le nôtre en tête laisserait son lecteur
+    /// prendre celui d'un autre, et une place laissée en blancs n'est pas un
+    /// en-tête. C'est notre faute, jamais celle du message : le pair reçoit un
+    /// refus TEMPORAIRE, et l'incident se dit.
+    fn poser_le_prologue(&mut self) -> Result<(), DeliveryFailure> {
         let place = self.trace.saturating_add(self.reserve_dkim);
-        let mut prologue = self.champ_dkim().unwrap_or_default();
-        prologue.extend_from_slice(&self.authres);
-        // Ce qui manque se comble par des blancs : ils ne sont pas un en-tête,
-        // et c'est exactement ce que la place réservée portait déjà.
-        if prologue.len() < place {
-            prologue.resize(place, b' ');
+        if place == 0 || self.arrivees.is_empty() {
+            return Ok(());
         }
-        if prologue.len() != place {
-            return;
+        let pose = self.prologue(place).is_some_and(|prologue| {
+            self.arrivees
+                .iter_mut()
+                .all(|(_, arrivee)| arrivee.set_prologue(&prologue).is_ok())
+        });
+        if !pose {
+            self.incident(crate::incidents::Cause::Ecriture);
+            return Err(DeliveryFailure::Temporary);
         }
-        for (_, arrivee) in &mut self.arrivees {
-            // Un en-tête qu'on ne sait pas poser ne fait pas échouer la remise.
-            let _ = arrivee.set_prologue(&prologue);
-        }
+        Ok(())
     }
 
-    /// Le champ `DKIM-Signature:`, replié pour occuper la place qui lui est due.
+    /// De quoi remplir ces `place` octets, exactement.
+    fn prologue(&self, place: usize) -> Option<Vec<u8>> {
+        if self.authres.is_empty() {
+            return None;
+        }
+        let mut prologue = self.champ_dkim().unwrap_or_default();
+        let signature = prologue.len();
+        prologue.resize(place, 0);
+        ams_mime::pad_authres(prologue.get_mut(signature..)?, &self.authres).ok()?;
+        Some(prologue)
+    }
+
+    /// Le champ `DKIM-Signature:`, si ce message se signe.
     fn champ_dkim(&self) -> Option<Vec<u8>> {
         let signataire = self.dkim.as_ref()?;
         let hacheur = self.hacheur.clone()?;
@@ -1094,9 +1150,7 @@ impl MaildirDelivery {
         {
             return None;
         }
-        let compose =
-            signataire.champ_depuis(&self.entete_signe, &condensat, &auteur, Self::maintenant())?;
-        ams_loop_tokio::replier_la_signature(&compose, self.reserve_dkim)
+        signataire.champ_depuis(&self.entete_signe, &condensat, &auteur, Self::maintenant())
     }
 
     /// Le dossier de quarantaine de ce compte, ouvert ou créé.
@@ -1207,6 +1261,26 @@ impl MaildirDelivery {
             eprintln!("air-mail-server : délégation — `{compte}` soumet au nom de `{auteur}`");
         }
         permis
+    }
+
+    /// Cette adresse, telle que le magasin l'écrit, si elle est à CE compte.
+    ///
+    /// # `None` POUR CELLE D'UN AUTRE, MÊME DÉLÉGUÉE
+    ///
+    /// Un compte peut avoir le droit d'écrire au nom d'autrui. L'en-tête dirait
+    /// alors d'une adresse qu'elle s'est authentifiée, quand c'est une autre
+    /// personne qui l'a fait : on n'y écrit donc que `auth=pass`, et le registre
+    /// garde le compte.
+    ///
+    /// **LA GRAPHIE EST LA NÔTRE** : le pair a pu écrire `Jean@`, et ce qu'on
+    /// affirme est l'adresse que l'on connaît.
+    fn adresse_propre(&self, compte: &str, adresse: &[u8]) -> Option<String> {
+        ams_auth::route(&self.comptes.vue(), adresse)
+            .filter(|titulaire| titulaire.login == compte)?
+            .addresses
+            .iter()
+            .find(|connue| connue.as_bytes().eq_ignore_ascii_case(adresse))
+            .cloned()
     }
 
     /// Retient une adresse qui n'est pas d'ici, pour la file.
@@ -2274,6 +2348,11 @@ mod tests {
             b"support@example.com",
             "support@example.com"
         ));
+        assert_eq!(
+            remise.submitter_address(),
+            None,
+            "l'adresse d'un autre ne se dit pas la sienne"
+        );
         assert!(
             !essai(&mut remise, b"marie@example.com", "support@example.com"),
             "un `From:` de support@ dont les rebonds reviendraient à marie@"
@@ -2281,8 +2360,13 @@ mod tests {
         assert!(essai(
             &mut remise,
             b"marie@example.com",
-            "marie@example.com"
+            "Marie@example.com"
         ));
+        assert_eq!(
+            remise.submitter_address(),
+            Some(&b"marie@example.com"[..]),
+            "la graphie est celle du compte"
+        );
     }
 
     /// **ET UN ENTRANT ANONYME N'EST PAS CONCERNÉ.**
@@ -2779,10 +2863,10 @@ mod copie_cachee {
 }
 
 #[cfg(test)]
-mod signature_locale {
+pub(crate) mod signature_locale {
     use super::tests::{Ephemere, remise};
     use ams_loop_tokio::{Delivery as _, Origin};
-    use ams_mime::AUTHRES_RESERVE;
+    use ams_mime::{AUTHRES_MAX, AUTHRES_RESERVE};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -2791,12 +2875,12 @@ mod signature_locale {
          MC4CAQAwBQYDK2VwBCIEIPycWR71gsJjQjlyixhg1EFwd/RmkyoHfIBubnK3v8rE\n\
          -----END PRIVATE KEY-----\n";
 
-    pub(super) fn signataire() -> ams_loop_tokio::DkimSigner {
+    pub(crate) fn signataire() -> ams_loop_tokio::DkimSigner {
         let cle = ams_dkim::SigningKey::from_pem(CLE_PRIVEE.as_bytes()).expect("la clé se lit");
         ams_loop_tokio::DkimSigner::new(String::from("epreuve"), Arc::new(cle))
     }
 
-    pub(super) fn enregistrement() -> Vec<u8> {
+    pub(crate) fn enregistrement() -> Vec<u8> {
         ams_dkim::SigningKey::from_pem(CLE_PRIVEE.as_bytes())
             .expect("la clé se lit")
             .public_record()
@@ -2817,7 +2901,7 @@ mod signature_locale {
     ///
     /// Repris du banc d'`ams-loop-tokio` : la clé lue de l'enregistrement, le
     /// condensat du corps, celui des en-têtes signés, et la signature dépliée.
-    pub(super) fn verifier(message: &[u8], enregistrement: &[u8]) -> Result<(), ams_dkim::Error> {
+    pub(crate) fn verifier(message: &[u8], enregistrement: &[u8]) -> Result<(), ams_dkim::Error> {
         let bornes = ams_mime::Limits::DEFAULT;
         let lu = ams_mime::Message::parse(message, &bornes).expect("lisible");
         let champ = lu
@@ -2859,6 +2943,24 @@ mod signature_locale {
         )
     }
 
+    /// Donne à la remise l'en-tête de trace que la boucle composerait.
+    fn tracer(remise: &mut super::MaildirDelivery) {
+        let mut place = [0_u8; AUTHRES_MAX];
+        let adresse = remise.submitter_address().unwrap_or_default().to_vec();
+        let trace = ams_mime::write_authres(
+            &mut place,
+            &ams_mime::Authentication {
+                serv_id: b"mail.example.com",
+                spf: None,
+                dkim: &[],
+                dmarc: None,
+                auth: Some(&adresse),
+            },
+        )
+        .expect("composable");
+        remise.trace(trace);
+    }
+
     /// Dépose une soumission authentifiée dans une boîte d'ici.
     pub(super) fn soumettre(racine: &Path, corps: &[u8], signe: bool) -> Vec<u8> {
         let (_boites, remise) = remise(racine);
@@ -2872,21 +2974,7 @@ mod signature_locale {
             .add_recipient(b"marie@example.com")
             .expect("destinataire");
         remise.append(corps).expect("corps");
-        // La boucle écrit toujours son en-tête de trace, rempli à la taille exacte.
-        let mut trace = [0_u8; AUTHRES_RESERVE];
-        let ecrit = ams_mime::write_authres_padded(
-            &mut trace,
-            &ams_mime::Authentication {
-                serv_id: b"mail.example.com",
-                spf: None,
-                dkim: &[],
-                dmarc: None,
-                auth: Some(b"marie"),
-            },
-        )
-        .expect("composable")
-        .to_vec();
-        remise.trace(&ecrit);
+        tracer(&mut remise);
         remise.finish().expect("remis");
         remis(racine)
     }
@@ -2934,12 +3022,92 @@ Le corps.\r\n";
         assert!(texte.contains("d=example.com"), "{texte}");
         assert!(texte.contains("s=epreuve"), "{texte}");
         // L'en-tête de trace est là lui aussi, dans la même place réservée.
-        assert!(texte.contains("auth=pass smtp.auth=marie"), "{texte}");
+        assert!(
+            texte.contains("auth=pass smtp.auth=marie@example.com\r\n\t(."),
+            "{texte}"
+        );
         // Et le message suit, intact.
         assert!(texte.contains("Subject: bonjour\r\n"), "{texte}");
 
         // **LE VERDICT** : la cryptographie, pas la forme.
         assert_eq!(verifier(&ecrit, &enregistrement()), Ok(()));
+    }
+
+    /// **LES DEUX EN-TÊTES REMPLISSENT LA PLACE, SANS TOUCHER AU MESSAGE.** Il
+    /// commence exactement là où elle finit, et aucune ligne du prologue n'est
+    /// faite seulement de blancs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn le_prologue_s_arrete_ou_le_message_commence() {
+        for (signe, place) in [
+            (true, ams_dkim::SIGNATURE_FIELD_MAX + AUTHRES_RESERVE),
+            (false, AUTHRES_RESERVE),
+        ] {
+            let temporaire = Ephemere::nouveau();
+            let ecrit = soumettre(&temporaire.0, MESSAGE, signe);
+            let (prologue, message) = ecrit.split_at(place);
+            assert_eq!(message, MESSAGE, "signé : {signe}");
+            let prologue = std::str::from_utf8(prologue).expect("ASCII");
+            assert!(prologue.ends_with(".)\r\n"), "{prologue}");
+            for ligne in prologue.lines() {
+                assert!(!ligne.trim().is_empty(), "{prologue}");
+                assert!(ligne.len() <= 998, "{prologue}");
+            }
+        }
+    }
+
+    /// **LES RÉSULTATS QU'UNE SOUMISSION APPORTE SONT RETIRÉS**, tous et quelle
+    /// que soit leur casse : elle n'a traversé aucun serveur avant nous.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn une_soumission_n_apporte_pas_ses_resultats() {
+        let temporaire = Ephemere::nouveau();
+        let message = [
+            b"authentication-results: mail.example.com;\r\n dkim=pass header.d=a.test\r\n"
+                .as_slice(),
+            b"AUTHENTICATION-RESULTS: mail.example.com; dmarc=pass\r\n",
+            MESSAGE,
+        ]
+        .concat();
+        let ecrit = soumettre(&temporaire.0, &message, true);
+        assert!(ecrit.ends_with(MESSAGE));
+        let texte = String::from_utf8_lossy(&ecrit).to_ascii_lowercase();
+        assert_eq!(
+            texte.matches("authentication-results:").count(),
+            1,
+            "{texte}"
+        );
+        assert!(!texte.contains("dkim=") && !texte.contains("dmarc="));
+        assert_eq!(verifier(&ecrit, &enregistrement()), Ok(()));
+    }
+
+    /// **SANS EN-TÊTE À METTRE EN TÊTE, RIEN N'EST REMIS**, et l'incident se dit :
+    /// c'est notre faute, donc un refus temporaire.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn une_place_reservee_sans_entete_ne_se_remet_pas() {
+        let trop_long = [b'a'; AUTHRES_RESERVE];
+        for trace in [None, Some(&b""[..]), Some(&trop_long[..])] {
+            let temporaire = Ephemere::nouveau();
+            let (_boites, mut remise) = remise(&temporaire.0);
+            remise.begin(None, Origin::Transit);
+            remise.reserve_trace(AUTHRES_RESERVE);
+            remise
+                .add_recipient(b"marie@example.com")
+                .expect("destinataire");
+            remise.append(MESSAGE).expect("corps");
+            if let Some(trace) = trace {
+                remise.trace(trace);
+            }
+            assert_eq!(
+                remise.finish(),
+                Err(ams_loop_tokio::DeliveryFailure::Temporary)
+            );
+            remise.abort();
+            assert_eq!(
+                remise.incidents.bilan(),
+                std::vec![(crate::incidents::Cause::Ecriture, 1)]
+            );
+            let nouveaux = temporaire.0.join("marie").join("new");
+            assert_eq!(std::fs::read_dir(nouveaux).expect("lisible").count(), 0);
+        }
     }
 
     /// **ON NE SIGNE PAS UN MESSAGE QUI PORTE DEUX AUTEURS** (§3.6 de RFC 5322 :
@@ -2957,20 +3125,8 @@ Le corps.\r\n";
             .add_recipient(b"marie@example.com")
             .expect("destinataire");
         let message = b"From: marie@example.com\r\nFrom: patron@example.com\r\n\r\ncorps\r\n";
-        let mut trace = [0_u8; AUTHRES_RESERVE];
-        ams_mime::write_authres_padded(
-            &mut trace,
-            &ams_mime::Authentication {
-                serv_id: b"mail.example.com",
-                spf: None,
-                dkim: &[],
-                dmarc: None,
-                auth: Some(b"marie"),
-            },
-        )
-        .expect("composable");
         let issue = remise.append(message).and_then(|()| {
-            remise.trace(&trace);
+            tracer(&mut remise);
             remise.finish()
         });
         assert_eq!(
@@ -2991,7 +3147,10 @@ Le corps.\r\n";
         let ecrit = soumettre(&temporaire.0, MESSAGE, false);
         let texte = String::from_utf8_lossy(&ecrit).into_owned();
         assert!(!texte.contains("DKIM-Signature:"), "{texte}");
-        assert!(texte.contains("auth=pass smtp.auth=marie"), "{texte}");
+        assert!(
+            texte.contains("auth=pass smtp.auth=marie@example.com\r\n\t(."),
+            "{texte}"
+        );
         assert!(texte.contains("Subject: bonjour\r\n"), "{texte}");
     }
 }

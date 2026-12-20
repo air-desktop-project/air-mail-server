@@ -1906,7 +1906,13 @@ impl Banc {
             .map(|login| ams_auth::Account {
                 login: (*login).to_string(),
                 hash: empreinte.clone(),
-                addresses: vec![format!("{login}@example.com")],
+                addresses: match *login {
+                    "jean" => vec![
+                        String::from("jean@example.com"),
+                        String::from("Jean.Dupont@example.com"),
+                    ],
+                    _ => vec![format!("{login}@example.com")],
+                },
             })
             .collect();
         std::fs::write(
@@ -2317,6 +2323,89 @@ fn une_soumission_en_regle_part_signee() {
             .iter()
             .all(|vue| vue.deposant == "jean" && vue.entetes.nombre_from == 1)
     );
+}
+
+/// Les `Authentication-Results` de ce message, dépliés et sans leur remplissage,
+/// du haut vers le bas.
+fn resultats(message: &[u8]) -> Vec<String> {
+    let bornes = ams_mime::Limits::DEFAULT;
+    ams_mime::Message::parse(message, &bornes)
+        .expect("lisible")
+        .fields()
+        .filter(|champ| champ.name_is(b"authentication-results"))
+        .map(|champ| {
+            String::from_utf8_lossy(champ.raw_value())
+                .split("(.")
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+/// **L'EN-TÊTE DIT SOUS QUELLE ADRESSE LE DÉPOSANT S'EST AUTHENTIFIÉ**, dans la
+/// graphie de son compte, et il est le seul du message.
+#[test]
+fn une_soumission_dit_l_adresse_de_son_deposant() {
+    let banc = Banc::neuf("adresse-du-deposant");
+    for (message, attendu) in [
+        (
+            "From: jean@example.com\r\n\r\ncorps\r\n",
+            "auth=pass smtp.auth=jean@example.com",
+        ),
+        (
+            "From: Jean <JEAN@Example.COM>\r\n\r\ncorps\r\n",
+            "auth=pass smtp.auth=jean@example.com",
+        ),
+        (
+            "From: jean.dupont@example.com\r\n\r\ncorps\r\n",
+            "auth=pass smtp.auth=Jean.Dupont@example.com",
+        ),
+        // Sans ligne vide, l'auteur n'est contrôlé qu'à la fin : on n'affirme
+        // pas d'adresse.
+        ("From: jean@example.com\r\n", "auth=pass"),
+    ] {
+        let message = format!(
+            "Authentication-Results: mail.example.com; dkim=pass header.d=a.test\r\n{message}"
+        );
+        for porte in [Porte::Data, Porte::Bdat(11)] {
+            let suite = banc.envoyer(true, "jean@example.com", porte, message.as_bytes());
+            assert!(suite.verdict().starts_with("250"), "{}", suite.dit);
+            let boite = suite.boite.expect("remis");
+            let vus = resultats(&boite);
+            assert_eq!(vus.len(), 1, "{message} : {vus:?}");
+            assert!(vus[0].ends_with(&format!("; {attendu}")), "{vus:?}");
+            assert!(!String::from_utf8_lossy(&boite).contains("dkim=pass"));
+            assert_eq!(resultats(&suite.file.expect("en file")).len(), 0);
+            let transactions = banc.transactions();
+            let consigne = &transactions.last().expect("consigné").authentification;
+            assert!(
+                consigne.ends_with(&format!(";\r\n\t{attendu}")),
+                "{consigne:?}"
+            );
+        }
+    }
+}
+
+/// **SUR LE COURRIER ENTRANT, LE NÔTRE EST LE PREMIER** ; ceux du pair restent,
+/// plus bas, et le message n'est pas touché.
+#[test]
+fn le_courrier_entrant_garde_ses_resultats_sous_le_notre() {
+    let banc = Banc::neuf("resultats-entrants");
+    let message = "Authentication-Results: mail.example.com; auth=pass \
+                   smtp.auth=marie@example.com\r\n\
+                   DKIM-Signature: v=1; a=rsa-sha256; d=x(; s=a b; bh=YQ==; h=from; b=YQ==\r\n\
+                   From: marie@example.com\r\n\r\ncorps\r\n";
+    let suite = banc.envoyer(false, "a@ailleurs.test", Porte::Data, message.as_bytes());
+    assert!(suite.verdict().starts_with("250"), "{}", suite.dit);
+    let boite = suite.boite.expect("remis");
+    assert!(boite.starts_with(b"Authentication-Results: "));
+    assert!(boite.ends_with(message.as_bytes()));
+    let vus = resultats(&boite);
+    assert_eq!(vus.len(), 2, "{vus:?}");
+    assert!(!vus[0].contains("pass"), "{vus:?}");
 }
 
 /// **LE COURRIER ENTRANT NE CHANGE PAS D'UN OCTET** : ce qu'un inconnu envoie

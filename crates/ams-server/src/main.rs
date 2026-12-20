@@ -2855,6 +2855,7 @@ async fn servir(fichier: &Path) -> Result<(), String> {
             let spool = std::sync::Arc::clone(spool);
             let relay = relay.clone();
             let rendre = RapportsLocaux {
+                nous: domaine.to_vec(),
                 boites: Arc::clone(&boites),
                 comptes: Arc::clone(&comptes),
                 incidents: Arc::clone(&incidents_pour_les_rapports),
@@ -3206,6 +3207,8 @@ async fn servir(fichier: &Path) -> Result<(), String> {
 /// tiers a écrite dans un `MAIL FROM:` usurpé ferait de nous l'instrument de son
 /// envoi.
 struct RapportsLocaux {
+    /// L'identité de ce serveur, pour l'`Authentication-Results` de l'avis.
+    nous: Vec<u8>,
     boites: Arc<Boites>,
     comptes: Arc<crate::comptes::Comptes>,
     incidents: Arc<crate::incidents::Incidents>,
@@ -3225,9 +3228,12 @@ impl ams_loop_tokio::Bounced for RapportsLocaux {
         );
         // EN TRANSIT : aucun compte ne soumet un rapport, et il ne s'émet pas.
         remise.begin(None, ams_loop_tokio::Origin::Transit);
+        remise.reserve_trace(ams_mime::AUTHRES_RESERVE);
         if remise.add_recipient(recipient.as_bytes()).is_err() {
             return false;
         }
+        // Rien n'a été évalué : `none` (§2.2 de RFC 8601).
+        remise.trace(&crate::delivery::resultats_absents(&self.nous));
         if remise.append(message).is_err() || remise.finish().is_err() {
             remise.abort();
             return false;

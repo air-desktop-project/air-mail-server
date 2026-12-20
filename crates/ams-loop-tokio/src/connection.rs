@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use ams_guard::{Event as GuardEvent, Source, Verdict};
-use ams_mime::{AUTHRES_RESERVE, RECEIVED_MAX, RETURN_PATH_MAX};
+use ams_mime::{AUTHRES_MAX, AUTHRES_RESERVE, RECEIVED_MAX, RETURN_PATH_MAX};
 use ams_proto_smtp::{ChunkEvent, DataEvent};
 use ams_session::{
     Action, Config, DataOutcome, Identity as SpfIdentity, Mecanisme, Policy, RECEIVED_SPF_MAX,
@@ -1884,11 +1884,10 @@ where
 
     // ── L'EN-TÊTE `Authentication-Results` (RFC 8601) ───────────────────────
     //
-    // Il occupe EXACTEMENT la place réservée : un octet de trop écraserait le
-    // premier en-tête du pair, un de moins laisserait un trou au milieu du
-    // message. Quand rien n'a été vérifié, §2.2 prévoit le mot `none`, et c'est
-    // celui-là qu'on écrit — un en-tête absent laisserait croire qu'un autre,
-    // fabriqué par le pair, vient de nous.
+    // Il tient dans la place réservée, et la remise l'y complète. Quand rien n'a
+    // été vérifié, §2.2 prévoit le mot `none`, et c'est celui-là qu'on écrit — un
+    // en-tête absent laisserait croire qu'un autre, fabriqué par le pair, vient
+    // de nous.
     let signatures: Vec<ams_mime::DkimSeen<'_>> = dkim_vus
         .iter()
         .map(|(resultat, domaine, selecteur)| ams_mime::DkimSeen {
@@ -1914,9 +1913,9 @@ where
                 vue.domain,
             ))
         });
-    let mut trace = [0_u8; AUTHRES_RESERVE];
+    let mut trace = [0_u8; AUTHRES_MAX];
     let mut authentification = String::new();
-    if ams_mime::write_authres_padded(
+    if let Ok(entete) = ams_mime::write_authres(
         &mut trace,
         &ams_mime::Authentication {
             serv_id: service.config.domain(),
@@ -1925,15 +1924,14 @@ where
             dmarc: dmarc_vu
                 .as_ref()
                 .map(|(resultat, domaine)| (*resultat, domaine.as_bytes())),
-            // Le compte est celui que la POLITIQUE a canonisé, jamais ce que le
-            // pair a écrit — même règle que pour le journal.
-            auth: session.submitter(),
+            // **UNE ADRESSE QUE LA REMISE A CONTRÔLÉE, OU RIEN** : vide, il
+            // s'écrit `auth=pass` seul. Le nom du compte n'est pas une adresse,
+            // et n'est dit qu'au registre.
+            auth: soumission.then(|| delivery.submitter_address().unwrap_or_default()),
         },
-    )
-    .is_ok()
-    {
-        delivery.trace(&trace);
-        authentification = String::from(String::from_utf8_lossy(&trace).trim_end());
+    ) {
+        authentification = String::from(String::from_utf8_lossy(entete).trim_end());
+        delivery.trace(entete);
     }
 
     // ── LE CONSTAT, POUR LE REGISTRE (0.2.44) ───────────────────────────────

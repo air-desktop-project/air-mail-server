@@ -124,7 +124,7 @@ pub use connection::{
 pub use delivery::{Delivery, DeliveryFailure, Origin};
 pub use dkim::{
     DkimChecker, DkimResult, DkimSigner, DkimStream, DkimVerdict, PublicationDkim, Urandom,
-    publication_dkim, replier_la_signature,
+    publication_dkim,
 };
 pub use dmarc::{
     Authenticated, DOMAINES_JUGES_MAX, DmarcChecker, DmarcResult, DmarcVerdict, PourRapport,

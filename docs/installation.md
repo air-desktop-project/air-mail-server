@@ -1014,8 +1014,20 @@ la place ce qu'il a réellement vérifié, et au nom de qui (RFC 8601 §2.7.4) :
 
 ```
 Authentication-Results: mail.narro.ch;
-	auth=pass smtp.auth=ofrou-sierre
+	auth=pass smtp.auth=alertes@narro.ch
+	(......)
 ```
+
+Depuis la 0.2.80, `smtp.auth` est **l'adresse du `From:`**, si elle appartient au
+compte authentifié, écrite comme dans sa configuration — et non plus le nom du
+compte, que seul le registre donne (`deposant`). Un message envoyé au nom d'un
+autre compte, par délégation, porte `auth=pass` seul. Par l'API, où personne ne
+s'authentifie en SMTP, l'en-tête dit `none`. Les points entre parenthèses sont un
+commentaire : il remplit la place réservée avant que le message n'arrive.
+
+**Ne vous fiez qu'au premier `Authentication-Results` d'un message**, celui que ce
+serveur écrit. Une soumission n'en porte pas d'autre ; un message entrant garde,
+plus bas, ceux qu'il avait.
 
 **Pourquoi ce n'est pas un affaiblissement.** Ce qui empêche un compte
 d'usurper une autre adresse n'est pas DMARC : c'est la règle « un compte
@@ -1044,7 +1056,8 @@ d'établir qu'il venait de nous si on l'exportait ou le faisait suivre.
 ```
 DKIM-Signature: v=1; a=ed25519-sha256; d=narro.ch; s=ams202609; ...
 Authentication-Results: mail.narro.ch;
-	auth=pass smtp.auth=ofrou-sierre
+	auth=pass smtp.auth=alertes@narro.ch
+	(......)
 ```
 
 **Rien n'est rassemblé en mémoire pour autant** (C3) : le condensat du corps se
