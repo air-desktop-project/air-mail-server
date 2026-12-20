@@ -311,8 +311,10 @@ fn les_identifiants_de_test_sont_bien_ceux_qu_on_croit() {
 // ── CE QUE L'EN-TÊTE DE TRACE DIT D'UNE SOUMISSION ──────────────────────────
 
 /// Un témoin qui ne retient qu'une chose : l'en-tête `Authentication-Results`.
+///
+/// Le second champ est l'adresse qu'il dit avoir contrôlée.
 #[derive(Clone, Default)]
-struct Trace(Arc<std::sync::Mutex<Vec<u8>>>);
+struct Trace(Arc<std::sync::Mutex<Vec<u8>>>, Option<&'static str>);
 
 impl ams_loop_tokio::Delivery for Trace {
     fn add_recipient(&mut self, _address: &[u8]) -> Result<(), ams_loop_tokio::DeliveryFailure> {
@@ -331,15 +333,24 @@ impl ams_loop_tokio::Delivery for Trace {
             place.extend_from_slice(entete);
         }
     }
+    fn submitter_address(&self) -> Option<&[u8]> {
+        self.1.map(str::as_bytes)
+    }
 }
 
 /// Conduit un dialogue chiffré et rend l'en-tête de trace qui en est sorti.
-async fn trace_chiffree(nom: &str, dialogue: &'static str) -> Option<String> {
+///
+/// `deposant` est l'adresse que la remise dit avoir contrôlée.
+async fn trace_chiffree(
+    nom: &str,
+    deposant: Option<&'static str>,
+    dialogue: &'static str,
+) -> Option<String> {
     let materiel = materiel(nom)?;
     let ecouteur = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
     let adresse = ecouteur.local_addr().expect("adresse");
     let tls = Arc::clone(&materiel.tls);
-    let vu = Trace::default();
+    let vu = Trace(Arc::default(), deposant);
     let copie = vu.clone();
 
     let serveur = tokio::spawn(async move {
@@ -397,32 +408,37 @@ async fn trace_chiffree(nom: &str, dialogue: &'static str) -> Option<String> {
 /// **Sans le correctif, cet en-tête dirait `none`** — car rien n'aurait été
 /// vérifié et le compte ne serait pas nommé.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn une_soumission_authentifiee_ne_porte_que_le_compte() {
-    let Some(trace) = trace_chiffree(
-        "sasl-authres-soumission",
-        concat!(
-            "EHLO client.example\r\n",
-            "AUTH PLAIN AGplYW4Ab3V2cmUtdG9p\r\n",
-            "MAIL FROM:<jean@example.com>\r\n",
-            "RCPT TO:<jean@example.com>\r\n",
-            "DATA\r\n",
-            "From: jean@example.com\r\nSubject: alerte\r\n\r\ncorps\r\n.\r\n",
-            "QUIT\r\n",
+async fn une_soumission_authentifiee_ne_porte_que_auth() {
+    for (nom, adresse, attendu) in [
+        (
+            "sasl-authres-soumission",
+            Some("jean@example.com"),
+            "\r\n\tauth=pass smtp.auth=jean@example.com\r\n",
         ),
-    )
-    .await
-    else {
-        return;
-    };
-    assert!(
-        trace.contains("auth=pass smtp.auth=jean"),
-        "le compte doit être nommé : {trace}"
-    );
-    // **AUCUNE DES TROIS MÉTHODES D'ENTRANT**, puisqu'aucune n'a été conduite.
-    for absent in ["dmarc=", "spf=", "dkim=", "none"] {
-        assert!(
-            !trace.contains(absent),
-            "`{absent}` n'a rien à faire sur une soumission : {trace}"
-        );
+        // **SANS ADRESSE CONTRÔLÉE, AUCUNE N'EST DITE** : pas même le nom du
+        // compte, qui n'en est pas une.
+        ("sasl-authres-sans", None, "\r\n\tauth=pass\r\n"),
+    ] {
+        let Some(trace) = trace_chiffree(
+            nom,
+            adresse,
+            concat!(
+                "EHLO client.example\r\n",
+                "AUTH PLAIN AGplYW4Ab3V2cmUtdG9p\r\n",
+                "MAIL FROM:<jean@example.com>\r\n",
+                "RCPT TO:<jean@example.com>\r\n",
+                "DATA\r\n",
+                "From: jean@example.com\r\nSubject: alerte\r\n\r\ncorps\r\n.\r\n",
+                "QUIT\r\n",
+            ),
+        )
+        .await
+        else {
+            return;
+        };
+        // **AUCUNE DES TROIS MÉTHODES D'ENTRANT**, puisqu'aucune n'a été
+        // conduite.
+        let debut = "Authentication-Results: mail.example.com;";
+        assert_eq!(trace, format!("{debut}{attendu}"));
     }
 }

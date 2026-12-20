@@ -1371,6 +1371,25 @@ async fn un_append_vers_une_boite_inconnue_se_refuse_avant_le_message() {
     assert!(apres.contains("a004 OK"), "{apres}");
 }
 
+/// **Non synchronisant, le message part sans attendre** : refusé, il se jette, et
+/// ce qu'il contient n'est pas lu comme des commandes.
+#[tokio::test]
+async fn un_append_refuse_jette_le_message_deja_parti() {
+    let Some(materiel) = materiel("imap-append-refuse") else {
+        return;
+    };
+    let mut lecteur = authentifiee(&materiel).await;
+    lecteur
+        .get_mut()
+        .write_all(b"a003 APPEND Archives {19+}\r\na666 CREATE Autre\r\n\r\na004 NOOP\r\n")
+        .await
+        .expect("écriture");
+    let dit = jusqu_a(&mut lecteur, "a004 ").await;
+    assert!(dit.contains("a003 NO [TRYCREATE]"), "{dit}");
+    assert!(!dit.contains("a666"), "{dit}");
+    assert!(dit.contains("a004 OK"), "{dit}");
+}
+
 /// **Un message plus gros que ce qu'on accepte ferme la connexion**, plutôt que
 /// de laisser ses octets se lire comme des commandes.
 #[tokio::test]

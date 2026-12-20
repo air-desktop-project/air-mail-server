@@ -24,19 +24,19 @@
 //! 4. **IL N'Y A QU'UN CHAMP** : une seule ligne qui ne commence pas par un
 //!    blanc, et c'est la première. Toute autre serait un en-tête que le pair
 //!    aurait écrit à travers nous.
-//! 5. **LE REMPLISSAGE OCCUPE EXACTEMENT LA PLACE**, ni plus ni moins : un octet
-//!    de trop écraserait le premier en-tête du pair, un de moins laisserait un
-//!    trou au milieu du message.
-//! 6. **AUCUNE VALEUR N'AJOUTE UN RÉSULTAT** : autant de `;` que de résultats
-//!    annoncés, pas un de plus. Sur le champ NU seulement — le rembourrage
-//!    abandonne les signatures qui ne tiennent pas, et leur nombre ne se déduit
-//!    pas de l'entrée.
+//! 5. **LE REMPLISSAGE OCCUPE EXACTEMENT LA PLACE**, ni plus ni moins, et ne
+//!    change rien au champ qui le précède.
+//! 6. **AUCUNE VALEUR N'AJOUTE UN RÉSULTAT** : jamais plus de `;` que de
+//!    résultats annoncés. Il peut y en avoir moins — un `pass` qu'on ne sait pas
+//!    attribuer s'omet, les signatures en trop aussi.
+//! 7. **UN IDENTIFIANT RECEVABLE SUFFIT** : quoi qu'apporte le message, le champ
+//!    s'écrit, et tient dans la place réservée une fois rempli.
 
 #![no_main]
 
 use ams_mime::{
-    Authentication, DkimResult, DkimSeen, DmarcResult, SpfIdentity, SpfResult, authres_max,
-    write_authres, write_authres_padded,
+    AUTHRES_MAX, AUTHRES_RESERVE, Authentication, DkimResult, DkimSeen, DmarcResult, SpfIdentity,
+    SpfResult, authres_max, pad_authres, write_authres,
 };
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -153,41 +153,39 @@ fuzz_target!(|entree: Entree| {
             // il a son `;` devant lui, et l'oublier ici ferait croire qu'un
             // résultat est apparu de nulle part.
             + usize::from(entree.auth.is_some());
-        verifier(ecrit, (annonces > 0).then_some(annonces));
+        verifier(ecrit, annonces);
+
+        // ── LE MÊME, REMPLI À UNE PLACE QUELCONQUE ──────────────────────────
+        let place = usize::from(entree.place % 4096);
+        let mut fixe = vec![GARDE; place.saturating_add(64)];
+        let rempli = pad_authres(&mut fixe[..place], ecrit).is_ok();
+        assert!(
+            fixe[place..].iter().all(|octet| *octet == GARDE),
+            "le remplissage écrit au-delà de la place réservée"
+        );
+        // 5. EXACTEMENT LA PLACE : le plus petit commentaire ajoute cinq octets.
+        assert_eq!(rempli, place >= ecrit.len().saturating_add(5));
+        if rempli {
+            let fixe = &fixe[..place];
+            assert!(fixe.starts_with(&ecrit[..ecrit.len() - 2]));
+            assert!(fixe.ends_with(b")\r\n"), "le champ ne se termine pas");
+            verifier(fixe, annonces);
+        }
     }
 
-    // ── LE CHAMP REMBOURRÉ, DANS UNE PLACE FIXE ─────────────────────────────
-    //
-    // C'est la forme que la remise emploie : la place est réservée avant que le
-    // message n'arrive, et le champ doit l'occuper EXACTEMENT.
-    let place = usize::from(entree.place % 2048);
-    let mut fixe = vec![GARDE; place.saturating_add(64)];
-    let issue = {
-        let dedans = &mut fixe[..place];
-        write_authres_padded(dedans, &authentification).map(<[u8]>::len)
+    // 7. UN IDENTIFIANT RECEVABLE SUFFIT.
+    let mut place = [0_u8; AUTHRES_MAX];
+    let notre = Authentication {
+        serv_id: b"mail.example.com",
+        ..authentification
     };
-    assert!(
-        fixe[place..].iter().all(|octet| *octet == GARDE),
-        "le rembourrage écrit au-delà de la place réservée"
-    );
-    let Ok(combien) = issue else {
-        return;
-    };
-
-    // 5. LE REMPLISSAGE OCCUPE EXACTEMENT LA PLACE.
-    assert_eq!(combien, place, "la place réservée n'est pas remplie");
-    let ecrit = &fixe[..combien];
-    assert!(ecrit.ends_with(b"\r\n"), "le champ ne se termine pas");
-    // **LE COMPTE DES RÉSULTATS NE S'EXIGE PAS ICI**, et le fuzz l'a rappelé :
-    // le rembourrage abandonne les signatures qui ne tiennent pas dans la place
-    // réservée, et leur nombre n'est pas prévisible depuis l'entrée. La
-    // propriété 6 s'éprouve donc sur le champ nu, plus haut, où rien n'est
-    // abandonné.
-    verifier(ecrit, None);
+    let champ = write_authres(&mut place, &notre).expect("toujours composable");
+    let mut reserve = [0_u8; AUTHRES_RESERVE];
+    pad_authres(&mut reserve, champ).expect("toujours assez de place");
 });
 
 /// Les propriétés que les deux formes partagent.
-fn verifier(ecrit: &[u8], annonces: Option<usize>) {
+fn verifier(ecrit: &[u8], annonces: usize) {
     // 3. TOUT CE QUI SORT EST ÉMETTABLE.
     assert!(
         emettable(ecrit),
@@ -213,14 +211,11 @@ fn verifier(ecrit: &[u8], annonces: Option<usize>) {
     // 6. AUCUNE VALEUR N'AJOUTE UN RÉSULTAT.
     //
     // Un `;` sépare l'identifiant du serveur du premier résultat, puis chaque
-    // résultat du suivant : il y en a donc exactement autant que de résultats.
-    if let Some(annonces) = annonces {
-        assert_eq!(
-            ecrit.iter().filter(|octet| **octet == b';').count(),
-            annonces,
-            "un résultat est apparu ou a disparu"
-        );
-    }
+    // résultat du suivant ; sans aucun, il précède `none`.
+    assert!(
+        ecrit.iter().filter(|octet| **octet == b';').count() <= annonces.max(1),
+        "un résultat est apparu"
+    );
 }
 
 /// Ces octets peuvent-ils passer sur le fil tels quels ?

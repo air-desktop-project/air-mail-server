@@ -97,8 +97,8 @@ pub use address::{
     named_addresses, sole_address, write_addr_spec, write_display_name,
 };
 pub use authres::{
-    AUTHRES_RESERVE, Authentication, DKIM_MAX, DkimResult, DkimSeen, DmarcResult, SpfIdentity,
-    SpfResult, authres_max, write_authres, write_authres_padded,
+    AUTHRES_MAX, AUTHRES_RESERVE, Authentication, DKIM_MAX, DkimResult, DkimSeen, DmarcResult,
+    SpfIdentity, SpfResult, authres_max, pad_authres, write_authres,
 };
 pub use base64::{BASE64_LINE, base64_max, encode_base64, encode_base64_line};
 pub use bounce::{Action, Bounce, Failure, bounce_max, write_bounce};

@@ -2310,7 +2310,14 @@ impl ApiMaildir {
         // puisqu'il n'y avait pas un seul endroit à lire. `une_remise` est
         // désormais cet endroit.
         let mut remise = self.une_remise();
-        let issue = deposer(&mut remise, compte, expediteur, &destinataires, &remis);
+        let issue = deposer(
+            &mut remise,
+            compte,
+            expediteur,
+            &destinataires,
+            &remis,
+            &self.domaine,
+        );
         if issue.is_err() {
             // **CE N'EST PAS LA FAUTE DU DÉPOSANT**, et ce n'est pas définitif :
             // plus d'UID, disque plein. §15.6.4 de RFC 9110 dit exactement cela,
@@ -2527,20 +2534,14 @@ impl ApiMaildir {
         // **LE COMPTE AUTHENTIFIÉ, ET NON LE TITULAIRE DU `From:`** : c'est ce
         // que la boucle SMTP nomme, et `auteur_permis` a déjà dit, juste
         // au-dessus, que ce compte a le droit d'écrire sous cette adresse.
-        remise.begin(
-            Some(expediteur),
-            ams_loop_tokio::Origin::Submission(compte.as_bytes()),
-        );
-        for adresse in &destinataires {
-            if remise.add_recipient(adresse).is_err() {
-                remise.abort();
-                return indisponible(sortie);
-            }
+        if ouvrir(&mut remise, compte, expediteur, &destinataires).is_err() {
+            remise.abort();
+            return indisponible(sortie);
         }
         let ecoule = crate::brouillons::composer(&remis, &pieces, &frontiere, &mut |morceau| {
             remise.append(morceau).is_ok()
         });
-        if !ecoule || remise.finish().is_err() {
+        if !ecoule || conclure(&mut remise, &self.domaine).is_err() {
             remise.abort();
             return indisponible(sortie);
         }
@@ -4690,6 +4691,7 @@ fn deposer(
     expediteur: &[u8],
     destinataires: &[Vec<u8>],
     message: &[u8],
+    nous: &[u8],
 ) -> Result<(), ams_loop_tokio::DeliveryFailure> {
     use ams_loop_tokio::Delivery as _;
 
@@ -4699,14 +4701,42 @@ fn deposer(
     //
     // **ET LE NOM DU DÉPOSANT AVEC LUI** : la remise contrôle l'auteur et n'émet
     // que pour un compte.
+    ouvrir(remise, compte, expediteur, destinataires)?;
+    remise.append(message)?;
+    conclure(remise, nous)
+}
+
+/// Ouvre la soumission d'un compte vers ces destinataires.
+///
+/// **LES DEUX PORTES DE L'API PASSENT ICI** — `/v1/submissions` et l'envoi d'un
+/// brouillon —, et se concluent par [`conclure`]. La place de
+/// l'`Authentication-Results` se demande avant le premier destinataire, comme
+/// la boucle SMTP le fait ; la remise y joint celle de la signature.
+fn ouvrir(
+    remise: &mut crate::delivery::MaildirDelivery,
+    compte: &str,
+    expediteur: &[u8],
+    destinataires: &[Vec<u8>],
+) -> Result<(), ams_loop_tokio::DeliveryFailure> {
+    use ams_loop_tokio::Delivery as _;
     remise.begin(
         Some(expediteur),
         ams_loop_tokio::Origin::Submission(compte.as_bytes()),
     );
+    remise.reserve_trace(ams_mime::AUTHRES_RESERVE);
     for adresse in destinataires {
         remise.add_recipient(adresse)?;
     }
-    remise.append(message)?;
+    Ok(())
+}
+
+/// Remet ce qu'[`ouvrir`] a commencé, son `Authentication-Results` en tête.
+fn conclure(
+    remise: &mut crate::delivery::MaildirDelivery,
+    nous: &[u8],
+) -> Result<(), ams_loop_tokio::DeliveryFailure> {
+    use ams_loop_tokio::Delivery as _;
+    remise.trace(&crate::delivery::resultats_absents(nous));
     remise.finish()
 }
 
@@ -4718,7 +4748,9 @@ fn deposer(
 /// message remis — **à tous**, y compris à celui qui y figure : il sait déjà
 /// qu'il l'a reçu, et lui montrer la liste révélerait les autres.
 ///
-/// Rien d'autre ne change. L'en-tête se réécrit champ par champ, dans l'ordre où
+/// `Resent-Bcc:` aussi, qui dit la même chose d'un message renvoyé (§3.6.6).
+///
+/// Rien d'autre ne change ici. L'en-tête se réécrit champ par champ, dans l'ordre où
 /// il est venu, et le corps se recopie tel quel : un message que l'on remanierait
 /// davantage ne serait plus celui que l'expéditeur a signé.
 fn message_a_remettre(
@@ -4734,7 +4766,8 @@ fn message_a_remettre(
     // **LE TAMPON NE GRANDIT PAS, MAIS LA MARGE NE COÛTE RIEN** : on retire un
     // champ, et l'on réécrit les autres tels quels. Il meurt avec la requête.
     let mut remis = std::vec![0_u8; brut.len().saturating_add(64)];
-    let ecrits = ams_mime::write_header_fields(brut, b"bcc", true, &mut remis, bornes).ok()?;
+    let ecrits =
+        ams_mime::write_header_fields(brut, b"bcc resent-bcc", true, &mut remis, bornes).ok()?;
     remis.truncate(ecrits);
     remis.extend_from_slice(message.body());
     Some(remis)
@@ -5098,7 +5131,8 @@ mod porte_http {
                 ams_guard::Thresholds::default(),
             )),
             Arc::clone(&incidents),
-        );
+        )
+        .avec_domaine(b"mail.example.com");
         (Ephemere(racine), api, incidents)
     }
 
@@ -5403,6 +5437,56 @@ mod porte_http {
         }
     }
 
+    /// **CE QUE L'API REMET ICI PORTE NOS DEUX EN-TÊTES**, par ses deux portes :
+    /// une signature qui se vérifie, et `none` — personne ne s'est authentifié
+    /// en SMTP. Les résultats que le message apportait sont retirés.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn une_remise_de_l_api_est_signee_et_dit_none() {
+        use crate::delivery::signature_locale::{enregistrement, signataire, verifier};
+        for brouillon in [false, true] {
+            let (ephemere, api, _) = api("resultats");
+            let api = api.avec_dkim(signataire()).avec_brouillons(Arc::new(
+                crate::brouillons::Brouillons::new(ephemere.0.join("brouillons"), 1_048_576),
+            ));
+            let lettre = b"Authentication-Results: mail.example.com; dmarc=pass\r\n\
+                From: jean@example.com\r\nTo: marie@example.com\r\n\r\nbonjour\r\n";
+            let mut sortie = std::vec![0_u8; 4096];
+            let statut = if brouillon {
+                let rendu = api.creer_un_brouillon("jean", lettre, &mut sortie);
+                let corps = std::string::String::from_utf8_lossy(rendu.body).into_owned();
+                let id = corps
+                    .split("\"id\":\"")
+                    .nth(1)
+                    .and_then(|reste| reste.split('"').next())
+                    .expect("le brouillon porte un identifiant")
+                    .to_string();
+                api.envoyer_le_brouillon("jean", &id, &mut sortie).status
+            } else {
+                api.submissions("jean", lettre, &mut sortie).status
+            };
+            assert_eq!(statut, StatusCode::OK, "brouillon : {brouillon}");
+            let dossier = ephemere.0.join("marie").join("new");
+            let recu = std::fs::read_dir(&dossier)
+                .expect("dossier")
+                .flatten()
+                .map(|entree| std::fs::read(entree.path()).expect("lisible"))
+                .next()
+                .expect("remis");
+            let texte = std::string::String::from_utf8_lossy(&recu);
+            assert!(texte.starts_with("DKIM-Signature: "), "{texte}");
+            assert_eq!(
+                texte.matches("Authentication-Results:").count(),
+                1,
+                "{texte}"
+            );
+            assert!(
+                texte.contains("\r\nAuthentication-Results: mail.example.com; none\r\n\t(."),
+                "{texte}"
+            );
+            assert_eq!(verifier(&recu, &enregistrement()), Ok(()));
+        }
+    }
+
     /// **L'API DIT LE MOTIF DE SON REFUS**, au déposant comme au journal.
     #[tokio::test(flavor = "multi_thread")]
     async fn chaque_refus_d_une_soumission_dit_son_motif() {
@@ -5571,7 +5655,8 @@ mod ecritures {
                 ams_guard::Thresholds::DEFAULT,
             )),
             Arc::new(crate::incidents::Incidents::new()),
-        );
+        )
+        .avec_domaine(b"mail.example.com");
         (boites, api)
     }
 
@@ -5731,6 +5816,7 @@ mod ecritures {
             )),
             Arc::new(crate::incidents::Incidents::new()),
         )
+        .avec_domaine(b"mail.example.com")
         .avec_delegations(Arc::clone(&table));
         (api, table)
     }

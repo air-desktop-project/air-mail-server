@@ -244,6 +244,101 @@ async fn un_bdat_mal_forme_est_une_erreur_de_syntaxe() {
     assert_eq!(combien, 0);
 }
 
+/// Une transaction entière, telle qu'un morceau refusé peut la contenir.
+const TRANSACTION: &[u8] = b"MAIL FROM:<autre@example.net>\r\n\
+                             RCPT TO:<paul@example.com>\r\n\
+                             BDAT 11 LAST\r\n\r\nbonjour\r\n";
+
+/// Les réponses qui suivent la bannière, par leur code.
+fn codes(dit: &str) -> std::vec::Vec<&str> {
+    dit.lines()
+        .skip(1)
+        .filter(|ligne| ligne.as_bytes().get(3) == Some(&b' '))
+        .filter_map(|ligne| ligne.get(..3))
+        .collect()
+}
+
+/// **UN MORCEAU REFUSÉ SE JETTE, ET LA SESSION CONTINUE** (RFC 3030 §2) : ce
+/// qu'il contient n'est pas lu comme des commandes, et la commande qui le suit
+/// l'est.
+#[tokio::test]
+async fn les_octets_d_un_morceau_refuse_ne_sont_pas_des_commandes() {
+    let annonce = std::format!("BDAT {} LAST\r\n", TRANSACTION.len());
+    for (nom, avant, attendus) in [
+        ("sans EHLO", &b""[..], &["503", "221"][..]),
+        (
+            "sans MAIL",
+            b"EHLO client.example.net\r\n",
+            &["250", "503", "221"],
+        ),
+        (
+            "sans RCPT accepté",
+            b"EHLO client.example.net\r\nMAIL FROM:<joe@example.net>\r\n\
+              RCPT TO:<marie@ailleurs.example>\r\n",
+            &["250", "250", "550", "503", "221"],
+        ),
+        (
+            "après un morceau fautif",
+            b"EHLO client.example.net\r\nMAIL FROM:<joe@example.net>\r\n\
+              RCPT TO:<marie@example.com>\r\nBDAT 3\r\na\rb",
+            &["250", "250", "250", "554", "503", "221"],
+        ),
+    ] {
+        let envoi = [avant, annonce.as_bytes(), TRANSACTION, b"QUIT\r\n"].concat();
+        let (dit, _, combien) = session(&envoi).await;
+        assert_eq!(codes(&dit), attendus, "{nom} : {dit}");
+        assert_eq!(combien, 0, "{nom} : {dit}");
+    }
+}
+
+/// Ensemble, les morceaux dépassent la borne ; seul, celui-ci tient dessous : il
+/// se jette comme les autres.
+#[tokio::test]
+async fn un_morceau_de_trop_se_jette_aussi() {
+    let mut envoi = std::vec::Vec::from(OUVERTURE);
+    envoi.extend_from_slice(b"BDAT 1048570\r\n");
+    envoi.extend_from_slice(&b"01234567\r\n".repeat(104_857));
+    envoi.extend_from_slice(std::format!("BDAT {} LAST\r\n", TRANSACTION.len()).as_bytes());
+    envoi.extend_from_slice(TRANSACTION);
+    envoi.extend_from_slice(b"QUIT\r\n");
+    let (dit, _, combien) = session(&envoi).await;
+    assert_eq!(
+        codes(&dit),
+        ["250", "250", "250", "250", "552", "221"],
+        "{dit}"
+    );
+    assert_eq!(combien, 0);
+}
+
+/// **SANS LONGUEUR QU'ON PUISSE SUIVRE, LA CONNEXION SE FERME** : une seule
+/// réponse, et rien de ce qui vient ensuite n'est lu.
+#[tokio::test]
+async fn un_morceau_qu_on_ne_peut_pas_jeter_ferme_la_connexion() {
+    for (annonce, code) in [
+        ("BDAT 1048577 LAST", "552"),
+        ("BDAT 18446744073709551616 LAST", "501"),
+        ("BDAT", "501"),
+        ("BDAT abc", "501"),
+        ("BDAT 12 ", "501"),
+        ("bdat 12 LAST LAST", "501"),
+        ("BDAT  12", "501"),
+        ("BDAT 12\nLAST", "500"),
+    ] {
+        let mut envoi = std::vec::Vec::from(OUVERTURE);
+        envoi.extend_from_slice(annonce.as_bytes());
+        envoi.extend_from_slice(b"\r\n");
+        envoi.extend_from_slice(TRANSACTION);
+        envoi.extend_from_slice(b"QUIT\r\n");
+        let (dit, _, combien) = session(&envoi).await;
+        assert_eq!(
+            codes(&dit),
+            ["250", "250", "250", code],
+            "{annonce:?} : {dit}"
+        );
+        assert_eq!(combien, 0, "{annonce:?}");
+    }
+}
+
 // ── UN MESSAGE ABANDONNÉ N'EN NOURRIT PAS UN AUTRE ──────────────────────────
 
 /// Les remises, comme une boîte les voit : ouvertes, puis conclues ou non.

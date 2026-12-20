@@ -1577,7 +1577,8 @@ Elle ne dépend pas de `--dmarc enforce` : celui-ci gouverne le REFUS d'un
 **Et tout ce qui arrive porte un `Authentication-Results`** (RFC 8601), écrit en
 tête : c'est la seule façon, en POP3, de voir ce que SPF, DKIM et DMARC ont
 donné. On y écrit le VERDICT, jamais ce qu'on en a fait — `dmarc=fail` même en
-observation, où rien n'est opposé.
+observation, où rien n'est opposé. Une soumission y porte l'adresse de son déposant
+(`auth=pass smtp.auth=…`), et ce que l'API remet, `none`.
 
 `ams-dns` : le codec d'un message DNS — une question encodée, une réponse
 décodée. **Un client stub, et rien de plus** : ce serveur pose des questions, il
