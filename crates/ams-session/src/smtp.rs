@@ -447,6 +447,7 @@ fn statut_de(code: Code, texte: &[u8]) -> Option<Status> {
         b"Recipient address rejected: need fully-qualified address" => {
             Some(Status::RECIPIENT_SYNTAX)
         }
+        b"Temporary authentication failure" => Some(Status::SECURITY_TEMP),
         b"Unrecognized authentication type" | b"Authentication aborted" => Some(Status::SECURITY),
         b"Mailbox busy, try again later" => Some(Status::MAILBOX_BUSY),
         b"Too many recipients" => Some(Status::TOO_MANY_RECIPIENTS),
@@ -2424,6 +2425,14 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
                 out,
             );
         }
+        // Aucun compte ne s'ouvre : une panne d'ici, et non une faute du pair.
+        if !self.policy.available() {
+            return self.simple(
+                Code::AUTH_TEMPORARY,
+                b"Temporary authentication failure",
+                out,
+            );
+        }
         // `504` et non `502` : `AUTH` est servi, c'est le mecanisme qui ne l'est
         // pas. Un `502` laisserait croire qu'`AUTH` n'existe pas ici, et un
         // client qui sait faire `PLAIN` renoncerait pour rien.
@@ -2904,6 +2913,10 @@ mod tests {
     }
 
     impl crate::Authenticator for Verdict {
+        fn available(&self) -> bool {
+            self.1 != AvecScram::Ferme
+        }
+
         fn authenticate(&self, credentials: &ams_sasl::Credentials<'_>) -> bool {
             credentials.authentication_identity == COMPTE && credentials.password == SECRET
         }
@@ -4560,6 +4573,34 @@ mod tests {
         assert!(session.is_authenticated());
         // Et l'on ne s'authentifie pas deux fois.
         assert!(jouer(&mut session, b"AUTH PLAIN\r\n").starts_with("503"));
+    }
+
+    /// **QUAND AUCUN COMPTE NE S'OUVRE, TOUS LISENT LA MÊME ERREUR TEMPORAIRE**
+    /// (RFC 4954 §6), avant d'avoir rien présenté, et sans faute.
+    #[test]
+    fn quand_rien_ne_s_ouvre_auth_echoue_pour_l_instant_et_sans_faute() {
+        let mut session = SmtpSession::new(
+            config(),
+            Verdict(RecipientVerdict::Accept, AvecScram::Ferme),
+        );
+        session.on_tls_established(None);
+        identifier(&mut session);
+        for commande in [
+            &b"AUTH PLAIN\r\n"[..],
+            b"AUTH PLAIN AGplYW4Ab3V2cmUtdG9p\r\n",
+            b"AUTH PLAIN AGplYW4AYXV0cmU=\r\n",
+            b"AUTH SCRAM-SHA-256\r\n",
+        ] {
+            let mut tampon = [0_u8; 128];
+            let tour = session.handle(commande, &mut tampon).expect("réponse");
+            assert_eq!(
+                tour.reply(),
+                b"454 4.7.0 Temporary authentication failure\r\n"
+            );
+            assert!(!tour.peer_fault());
+        }
+        // Le courrier, lui, arrive.
+        assert!(jouer(&mut session, b"MAIL FROM:<a@b.co>\r\n").starts_with("250"));
     }
 
     #[test]

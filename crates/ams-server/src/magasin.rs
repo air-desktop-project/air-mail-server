@@ -122,6 +122,9 @@ pub enum Faute {
     /// sans rien modifier —, et une variante qu'aucun chemin ne construit serait
     /// une garde inatteignable.
     Introuvable(&'static str),
+    /// L'état demandé en contredirait un autre : un nom de compte qui serait
+    /// l'adresse d'un autre.
+    Conflit(String),
     /// Le disque n'a pas voulu. **Ce n'est pas la faute du demandeur.**
     Ecriture(String),
 }
@@ -134,6 +137,7 @@ impl core::fmt::Display for Faute {
                 "le magasin qui en résulterait n'en serait pas un : {cause}"
             ),
             Self::Introuvable(quoi) => write!(f, "{quoi} n'existe pas"),
+            Self::Conflit(quoi) => f.write_str(quoi),
             Self::Ecriture(cause) => write!(f, "le disque n'a pas voulu : {cause}"),
         }
     }
@@ -176,7 +180,7 @@ struct Veille {
 /// La date SEULE ne suffirait pas : deux écritures dans la même granularité
 /// d'horodatage porteraient la même, et la seconde passerait inaperçue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Marque {
+pub(crate) struct Marque {
     inode: u64,
     date: i64,
     date_nanos: i64,
@@ -349,7 +353,7 @@ impl<C: Contenu> Magasin<C> {
 ///
 /// **UN FICHIER ABSENT EST UNE EMPREINTE, ET NON UNE PANNE** : `None` se compare
 /// comme le reste, si bien qu'un magasin effacé puis recréé se voit.
-fn marque_de(chemin: &Path) -> Option<Marque> {
+pub(crate) fn marque_de(chemin: &Path) -> Option<Marque> {
     let etat = std::fs::metadata(chemin).ok()?;
     Some(Marque {
         inode: etat.ino(),

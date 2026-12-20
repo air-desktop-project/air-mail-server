@@ -29,6 +29,8 @@ pub enum AvecScram {
     /// Elle le commence et ne sait pas le conclure — `scram_final` reste celui
     /// du trait, qui refuse.
     SansConclure,
+    /// Elle le conduirait, et n'ouvre aucun compte pour l'instant.
+    Ferme,
 }
 
 /// Le seul compte que les bancs connaissent.

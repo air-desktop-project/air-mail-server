@@ -135,12 +135,39 @@ pub fn route<'a>(accounts: &'a [Account], address: &[u8]) -> Option<&'a Account>
 /// **Le repliement de casse est ASCII seulement**, comme pour [`route`] : replier
 /// de l'Unicode demanderait des tables, et deux formes normalisées différemment
 /// ne sont pas le même nom.
-pub(crate) fn est_ce_compte(compte: &Account, identite: &[u8]) -> bool {
+pub fn est_ce_compte(compte: &Account, identite: &[u8]) -> bool {
     compte.login.as_bytes() == identite
         || compte
             .addresses
             .iter()
             .any(|adresse| adresse.as_bytes().eq_ignore_ascii_case(identite))
+}
+
+/// L'autre compte avec qui ce nom et ces adresses se confondraient.
+///
+/// Un compte s'ouvre sous son nom et sous ses adresses. Si le NOM de l'un était
+/// une ADRESSE de l'autre, ce qu'on tape désignerait deux comptes, et l'ordre du
+/// magasin choisirait. On le refuse donc à la création d'un compte et à l'ajout
+/// d'une adresse, **dans les deux sens** ; la casse ASCII ne distingue pas.
+///
+/// `decode_accounts` ne le refuse PAS : un magasin écrit avant cette règle doit
+/// se charger, et le courrier continuer.
+#[must_use]
+pub fn homonyme<'a>(
+    accounts: &'a [Account],
+    login: &str,
+    addresses: &[String],
+) -> Option<&'a Account> {
+    accounts.iter().find(|autre| {
+        autre.login != login
+            && (autre
+                .addresses
+                .iter()
+                .any(|adresse| adresse.eq_ignore_ascii_case(login))
+                || addresses
+                    .iter()
+                    .any(|adresse| adresse.eq_ignore_ascii_case(&autre.login)))
+    })
 }
 
 /// Ce qui rend un magasin ou une empreinte irrecevable.
@@ -288,7 +315,7 @@ pub fn authenticate(accounts: &[Account], credentials: &Credentials<'_>) -> bool
 mod tests {
     use super::{
         Account, DUMMY_HASH, Error, MEMORY_KIB, PARALLELISM, TIME_COST, authenticate, check_login,
-        check_stored, hash_password, route,
+        check_stored, hash_password, homonyme, route,
     };
     use alloc::string::{String, ToString as _};
     use alloc::{format, vec};
@@ -297,6 +324,33 @@ mod tests {
     /// Un sel de test — fixe, parce qu'un test reproductible vaut mieux qu'un
     /// test qui échoue une fois sur mille.
     const SEL: &[u8] = b"seize octets ici";
+
+    /// Le nom de l'un ne peut pas être une adresse de l'autre, quel que soit
+    /// celui qu'on pose.
+    #[test]
+    fn un_nom_ne_peut_pas_etre_l_adresse_d_un_autre() {
+        let mut comptes = magasin();
+        comptes.push(Account {
+            login: String::from("paul@example.com"),
+            hash: String::new(),
+            addresses: vec![],
+        });
+        let avec = |login: &str, adresses: &[&str]| {
+            let adresses: vec::Vec<String> = adresses.iter().map(|a| String::from(*a)).collect();
+            homonyme(&comptes, login, &adresses).map(|compte| compte.login.clone())
+        };
+        // Le nom posé est une adresse de `jean`.
+        assert_eq!(avec("Jean@Example.com", &[]).as_deref(), Some("jean"));
+        // L'adresse posée est le nom d'un compte.
+        assert_eq!(
+            avec("marc", &["marc@example.com", "PAUL@example.com"]).as_deref(),
+            Some("paul@example.com")
+        );
+        // Son propre nom pour adresse, et rien de commun : rien à redire.
+        assert_eq!(avec("paul@example.com", &["paul@example.com"]), None);
+        assert_eq!(avec("jean", &["jean@example.com"]), None);
+        assert_eq!(avec("marc", &["marc@example.com"]), None);
+    }
 
     /// Une empreinte FAIBLE, écrite à la main : c'est exactement ce que
     /// `check_stored` doit refuser, et la fabriquer avec les vrais paramètres

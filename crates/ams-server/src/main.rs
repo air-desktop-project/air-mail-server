@@ -29,6 +29,7 @@
 //! que ce que son administrateur croit avoir demandé. Le fichier se produit avec
 //! `air-mail-admin config write`.
 
+mod acces;
 mod api;
 mod apns;
 mod appareils;
@@ -49,6 +50,7 @@ mod journal;
 mod magasin;
 mod policy;
 mod pop3;
+mod recentes;
 mod registre;
 mod reveil;
 mod scram;
@@ -218,6 +220,7 @@ fn monter_l_api(
     scram: Option<Arc<crate::scram::Verificateurs>>,
     applicatifs: Option<Arc<crate::applicatifs::Applicatifs>>,
     delegations: Option<Arc<crate::delegations::Delegations>>,
+    acces: Option<Arc<crate::acces::Acces>>,
     reveil: Option<Arc<crate::reveil::Reveil>>,
     vapid: Option<String>,
     audit: Option<Arc<crate::audit::Audit>>,
@@ -337,6 +340,10 @@ fn monter_l_api(
             // s'atteint, et leurs routes d'administration rendent 501.
             let api = match delegations {
                 Some(magasin) => api.avec_delegations(magasin),
+                None => api,
+            };
+            let api = match acces {
+                Some(acces) => api.avec_acces(acces),
                 None => api,
             };
             // **ET LE RÉVEIL** : ce que l'API remet localement réveille les
@@ -1281,6 +1288,8 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         ("le magasin des comptes", Path::new(&options.accounts)),
         // IL NE PORTE QUE DES CLEFS PUBLIQUES : on avertit, on ne refuse pas.
         ("le magasin des appareils", Path::new(&options.devices)),
+        // QUI L'ÉCRIT LÈVE LES RESTRICTIONS, OU FERME TOUS LES COMPTES.
+        ("les adresses permises", Path::new(&options.access)),
     ]);
 
     if options.hosted.is_empty() {
@@ -1337,6 +1346,18 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         std::path::PathBuf::from(&options.accounts),
         charges,
     ));
+    // **UN NOM QUI EST AUSSI L'ADRESSE D'UN AUTRE SE DIT, ET N'ARRÊTE RIEN** : le
+    // magasin date peut-être d'avant ce refus, et le courrier passe d'abord.
+    for compte in comptes.vue().iter() {
+        if let Some(autre) = ams_auth::homonyme(&comptes.vue(), &compte.login, &compte.addresses) {
+            eprintln!(
+                "air-mail-server : ALERTE comptes-homonymes — entre `{}` et `{}`, le nom de l'un \
+                 est une adresse de l'autre : ce nom n'ouvre que le premier des deux dans le \
+                 magasin. Renommez le compte, ou retirez l'adresse.",
+                compte.login, autre.login
+            );
+        }
+    }
     // **LE MÊME TRAITEMENT POUR LES APPAREILS** : un enrôlement fait depuis un
     // terminal doit être vu par le serveur sans qu'on l'arrête, et une
     // révocation surtout — c'est elle qui presse.
@@ -1360,6 +1381,21 @@ async fn servir(fichier: &Path) -> Result<(), String> {
             std::path::PathBuf::from(&options.delegations),
             chargees,
         )))
+    };
+    // **LES ADRESSES PERMISES** se relisent aussi en marche. Un fichier
+    // illisible n'arrête pas le serveur — voir `acces`.
+    let acces = if options.access.is_empty() {
+        None
+    } else {
+        let acces = crate::acces::Acces::ouvrir(PathBuf::from(&options.access))
+            .map_err(|erreur| format!("adresses permises `{}` : {erreur}", options.access))?;
+        for nom in acces.sans_compte(&comptes.vue()) {
+            eprintln!(
+                "air-mail-server : ATTENTION — une règle d'adresses permises vise `{nom}`, qui \
+                 n'est pas un compte : elle ne restreint personne."
+            );
+        }
+        Some(Arc::new(acces))
     };
     // **ET POUR LES MOTS DE PASSE APPLICATIFS** : une révocation faite depuis
     // l'API ou le terminal vaut tout de suite, sur les trois protocoles.
@@ -2292,6 +2328,10 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         Some(audit) => politique.avec_audit(Arc::clone(audit)),
         None => politique,
     };
+    let politique = match &acces {
+        Some(acces) => politique.avec_acces(Arc::clone(acces)),
+        None => politique,
+    };
     let registre = registre_de_reception(&options)?;
     // **L'ATTACHE VIT AUSSI LONGTEMPS QUE CE SERVEUR**, et c'est la raison de
     // ce `let` : la connexion EST le bail, cette valeur la possède, et sa
@@ -2692,6 +2732,7 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         verificateurs_scram.clone(),
         applicatifs.clone(),
         delegations.clone(),
+        acces.clone(),
         reveil.clone(),
         vapid_publique.clone(),
         audit.clone(),

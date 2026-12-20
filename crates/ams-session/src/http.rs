@@ -267,6 +267,20 @@ pub enum Next<'o> {
         /// La signature annoncée, en base64url.
         signature: &'o str,
     },
+    /// **Répondre ce qui est écrit, SI cette session est admise** — sinon, ce
+    /// qu'on répond à une session fermée.
+    ///
+    /// Le jeton était juste, et la requête ne se sert pas : un verbe, un type
+    /// de corps, un paramètre, une portée. Cette réponse-là dit que le jeton
+    /// est juste ; elle attend donc le même contrôle qu'un service rendu.
+    RespondTo {
+        /// Pour qui.
+        account: &'o str,
+        /// Sa session. Voir [`Next::Serve`].
+        nonce: u64,
+        /// Ce que le jeton ouvre. Voir [`Next::Serve`].
+        scope: Scope,
+    },
     /// Servir cette ressource, pour ce compte.
     ///
     /// L'autorisation est déjà faite : si l'appelant reçoit ceci, le jeton
@@ -322,6 +336,18 @@ pub struct Turn<'o> {
 }
 
 impl<'o> Turn<'o> {
+    /// La même réponse, qui ne part que si la session de ce jeton est admise.
+    fn pour(self, jeton: &Token<'o>) -> Self {
+        Self {
+            next: Next::RespondTo {
+                account: jeton.login,
+                nonce: jeton.nonce,
+                scope: jeton.scope,
+            },
+            ..self
+        }
+    }
+
     /// Le code d'état.
     #[must_use]
     pub const fn status(&self) -> StatusCode {
@@ -524,7 +550,22 @@ impl Http {
         maintenant: u64,
         sortie: &'o mut [u8],
     ) -> Turn<'o> {
-        match self.decider(tete, corps, maintenant, sortie) {
+        self.request_when(true, tete, corps, maintenant, sortie)
+    }
+
+    /// [`Http::request`], quand l'appelant sait si un compte peut s'ouvrir.
+    ///
+    /// À `false`, toutes les portes qui se passent de jeton rendent `503` —
+    /// **avant de lire ce qu'on y présente**, donc la même chose à tous.
+    pub fn request_when<'o>(
+        &'o self,
+        ouvert: bool,
+        tete: &RequestHead<'_>,
+        corps: &'o [u8],
+        maintenant: u64,
+        sortie: &'o mut [u8],
+    ) -> Turn<'o> {
+        match self.decider(ouvert, tete, corps, maintenant, sortie) {
             Ok(tour) => tour,
             Err((raison, place)) => refus(self.alt_svc(), raison, place),
         }
@@ -533,6 +574,7 @@ impl Http {
     /// Le corps de la décision, dont chaque refus remonte en faute.
     fn decider<'o>(
         &'o self,
+        ouvert: bool,
         tete: &RequestHead<'_>,
         corps: &'o [u8],
         maintenant: u64,
@@ -626,6 +668,11 @@ impl Http {
             if matches!(resolu.resource, Resource::OpenApi) {
                 return Ok(le_document(self.alt_svc(), tete, place_de_la_reponse));
             }
+            // **SI AUCUN COMPTE NE S'OUVRE, ON LE DIT ICI**, avant de lire un
+            // défi, une invitation ou un mot de passe.
+            if !ouvert {
+                return Err((Reason::AccountsUnavailable, place_de_la_reponse));
+            }
             // **LE TYPE DU CORPS SE VÉRIFIE ICI AUSSI**, et il n'y a rien à
             // cacher en le faisant : cette ressource-ci est la porte publique,
             // celle qu'on atteint sans rien présenter. Son existence n'est pas
@@ -666,28 +713,31 @@ impl Http {
             }
             return echanger_un_jeton(self.alt_svc(), corps, place_de_la_reponse);
         };
-        let jeton = match self.authentifier(tete, maintenant, voulue, place_du_sceau) {
+        let jeton = match self.authentifier(tete, maintenant, place_du_sceau) {
             Ok(jeton) => jeton,
             Err(raison) => return Err((raison, place_de_la_reponse)),
         };
+        // **À PARTIR D'ICI, TOUTE RÉPONSE DIT QUE LE JETON EST JUSTE** : elle ne
+        // part que si sa session est admise ([`Next::RespondTo`]).
+        if let Err(faute) = authorize(&jeton, Some(voulue)) {
+            return Ok(refus(self.alt_svc(), faute.reason(), place_de_la_reponse).pour(&jeton));
+        }
 
         // 6. Le verbe, maintenant qu'on a le droit d'apprendre qu'il ne va pas.
         if !resolu.serves {
-            return Ok(methode_refusee(
-                self.alt_svc(),
-                resolu.resource,
-                place_de_la_reponse,
-            ));
+            return Ok(
+                methode_refusee(self.alt_svc(), resolu.resource, place_de_la_reponse).pour(&jeton),
+            );
         }
 
         // 7. Le type du corps, maintenant qu'on sait ce qu'il alimente.
         if let Err(raison) = verifier_le_type(tete, corps, resolu.resource) {
-            return Err((raison, place_de_la_reponse));
+            return Ok(refus(self.alt_svc(), raison, place_de_la_reponse).pour(&jeton));
         }
 
         // 8. Les paramètres, maintenant qu'on sait ce qu'ils visent.
         if !resolu.resource.requete_permise(resolu.method, &requete) {
-            return Err((Reason::BadQuery, place_de_la_reponse));
+            return Ok(refus(self.alt_svc(), Reason::BadQuery, place_de_la_reponse).pour(&jeton));
         }
 
         Ok(Turn {
@@ -838,7 +888,7 @@ impl Http {
         self.duree
     }
 
-    /// Vérifie le jeton porteur et la portée qu'il ouvre.
+    /// Vérifie le jeton porteur. Ce qu'il OUVRE se juge après.
     ///
     /// `place` reçoit le jeton déchiffré : le nom de compte y pointe, et vit donc
     /// aussi longtemps que la réponse. Le déchiffrer dans un tampon local
@@ -848,16 +898,13 @@ impl Http {
         &self,
         tete: &RequestHead<'_>,
         maintenant: u64,
-        voulue: Scope,
         place: &'o mut [u8],
     ) -> Result<Token<'o>, Reason> {
         let porte = tete
             .field(b"authorization")
             .ok_or(Reason::BadToken)
             .and_then(|valeur| bearer(valeur).map_err(ApiError::reason))?;
-        let jeton = verify(&self.clef, porte, maintenant, place).map_err(ApiError::reason)?;
-        authorize(&jeton, Some(voulue)).map_err(ApiError::reason)?;
-        Ok(jeton)
+        verify(&self.clef, porte, maintenant, place).map_err(ApiError::reason)
     }
 
     /// Écrit le jeton d'un échange réussi, ou le refus.

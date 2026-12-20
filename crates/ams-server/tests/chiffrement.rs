@@ -277,6 +277,7 @@ fn configuration_pop3(
         devices: String::new(),
         app_passwords: String::new(),
         delegations: String::new(),
+        access: String::new(),
         drafts: String::new(),
         push_vapid_key: String::new(),
         push_contact: String::new(),
@@ -1571,6 +1572,289 @@ fn pop3_ecrit_au_journal_d_audit_et_regroupe() {
     assert!(
         !repertoire.join("paul.jsonl").exists(),
         "un compte inconnu a laissé un fichier à son nom"
+    );
+}
+
+/// Un client SCRAM-SHA-256 en SMTP : rend la dernière réponse du serveur.
+fn scram_smtp(port: u16, login: &str, mot_de_passe: &[u8]) -> String {
+    use std::io::{BufRead as _, BufReader};
+    let mut processus = Command::new("openssl")
+        .args(["s_client", "-quiet", "-starttls", "smtp", "-connect"])
+        .arg(format!("127.0.0.1:{port}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect(SANS_OPENSSL);
+    let mut entree = processus.stdin.take().expect("entrée");
+    let mut sortie = BufReader::new(processus.stdout.take().expect("sortie"));
+    // Écrit une ligne, et rend la dernière ligne de la réponse.
+    let mut dire = |ligne: &str| -> String {
+        entree
+            .write_all(format!("{ligne}\r\n").as_bytes())
+            .expect("écriture");
+        loop {
+            let mut lue = String::new();
+            assert_ne!(sortie.read_line(&mut lue).expect("lecture"), 0, "{ligne}");
+            // `-starttls` peut laisser une ligne de son propre échange.
+            if lue.as_bytes().get(3) == Some(&b' ') && !lue.starts_with("220 ") {
+                return String::from(lue.trim_end());
+            }
+        }
+    };
+    assert!(dire("EHLO client.example.com").starts_with("250 "));
+    let bare = format!("n={login},r=client");
+    let defi = dire(&format!(
+        "AUTH SCRAM-SHA-256 {}",
+        base64(format!("n,,{bare}").as_bytes())
+    ));
+    let defi = defi.strip_prefix("334 ").expect("un défi").to_string();
+    let mut place = [0_u8; 512];
+    let lus = ams_sasl::decode_base64(defi.as_bytes(), &mut place).expect("du base64");
+    let premier = String::from_utf8(place[..lus].to_vec()).expect("de l'UTF-8");
+    let champ = |nom: &str| {
+        premier
+            .split(',')
+            .find_map(|un| un.strip_prefix(nom))
+            .expect("un champ")
+            .to_string()
+    };
+    let mut sel = [0_u8; 64];
+    let lus = ams_sasl::decode_base64(champ("s=").as_bytes(), &mut sel).expect("le sel");
+    let iterations = champ("i=").parse().expect("des itérations");
+    let sale = ams_sasl::derive_salted_password(mot_de_passe, &sel[..lus], iterations);
+    let sans_preuve = format!("c=biws,r={}", champ("r="));
+    let message = format!("{bare},{premier},{sans_preuve}");
+    let preuve = {
+        let clef = ams_sasl::client_key(&sale);
+        ams_sasl::client_proof(&clef, &ams_sasl::stored_key(&clef), message.as_bytes())
+    };
+    let fin = dire(&base64(
+        format!("{sans_preuve},p={}", base64(&preuve)).as_bytes(),
+    ));
+    let fin = match fin.starts_with("334 ") {
+        true => dire(""),
+        false => fin,
+    };
+    let _ = processus.kill();
+    let _ = processus.wait();
+    fin
+}
+
+/// **QUAND LE SERVEUR NE SAIT PAS LIRE SES RÈGLES, C'EST LUI QUI EST EN PANNE** :
+/// aucun compte ne s'ouvre, tous lisent la même erreur temporaire, et nos
+/// propres clients ne se font pas bannir — ni la réception avec eux.
+#[test]
+fn un_fichier_d_acces_illisible_ne_bannit_personne_et_laisse_arriver_le_courrier() {
+    let atelier = atelier("acces-panne");
+    let Some((cert, cle)) = paire(&atelier.0) else {
+        panic!("{SANS_OPENSSL}");
+    };
+    let comptes = atelier.0.join("comptes.bin");
+    let jean = ams_auth::Account {
+        login: String::from("jean"),
+        hash: ams_auth::hash_password(b"ouvre-toi", b"seize octets ici").expect("hachable"),
+        addresses: vec![String::from("jean@example.com")],
+    };
+    let octets = ams_config::encode_accounts(&[jean]).expect("encodable");
+    ams_fichier::poser(&comptes, &octets).expect("posé");
+    std::fs::set_permissions(&comptes, std::fs::Permissions::from_mode(0o600))
+        .expect("permissions");
+    let acces = atelier.0.join("acces.bin");
+    std::fs::write(&acces, b"ceci n'est pas un fichier d'acces").expect("écrit");
+    std::fs::set_permissions(&acces, std::fs::Permissions::from_mode(0o666)).expect("permissions");
+
+    let port_smtp = port_libre();
+    let port_pop3 = port_libre();
+    let config = configuration_pop3(
+        &atelier,
+        port_smtp,
+        Tls {
+            certificate_chain_path: cert.display().to_string(),
+            private_key_path: cle.display().to_string(),
+        },
+        &comptes.display().to_string(),
+        &format!("127.0.0.1:{port_pop3}"),
+    );
+    let mut lue =
+        ams_config::decode(&std::fs::read(&config).expect("relisible")).expect("décodable");
+    lue.access = acces.display().to_string();
+    // La troisième faute bannirait.
+    lue.guard.invalid_frames_per_minute = 2;
+    std::fs::write(&config, ams_config::encode(&lue).expect("encodable")).expect("écriture");
+    let mut serveur = lancer(&config, port_smtp);
+    serveur.attendre_l_ecoute(port_pop3);
+
+    let ouvrir = |secret: &str| {
+        pop3(
+            port_pop3,
+            &format!("USER jean\r\nPASS {secret}\r\nQUIT\r\n"),
+        )
+    };
+    for secret in ["autre", "ouvre-toi", "autre", "autre", "ouvre-toi"] {
+        let dit = ouvrir(secret);
+        assert!(
+            dit.contains("-ERR [SYS/TEMP] Temporary authentication failure"),
+            "{dit}"
+        );
+    }
+    let journal = serveur.journal();
+    assert!(journal.contains("ALERTE acces-illisible"), "{journal}");
+    // Un fichier que tous peuvent écrire se signale.
+    assert!(journal.contains("les adresses permises `"), "{journal}");
+
+    let mut flux = joindre(&mut serveur, port_smtp);
+    flux.write_all(
+        b"EHLO client.example.com\r\nMAIL FROM:<ailleurs@example.net>\r\n\
+          RCPT TO:<jean@example.com>\r\nDATA\r\nSubject: essai\r\n\r\nbonjour\r\n.\r\nQUIT\r\n",
+    )
+    .expect("écriture");
+    let dit = lire_jusqu_au_conge(&mut flux, &mut serveur);
+    assert!(dit.contains("250 2.0.0 Message accepted"), "{dit}");
+
+    // Réparé, il rouvre sans redémarrage.
+    ams_fichier::poser(&acces, &ams_config::encode_access(&[]).expect("encodable")).expect("posé");
+    std::thread::sleep(Duration::from_millis(1_200));
+    let dit = ouvrir("ouvre-toi");
+    assert!(dit.contains("+OK Mailbox open"), "{dit}");
+}
+
+/// **LES ADRESSES PERMISES VALENT AU COURRIER**, quelle que soit la forme du nom
+/// et le mécanisme, sans redémarrage.
+#[test]
+fn un_compte_restreint_se_refuse_hors_de_ses_reseaux_comme_un_mauvais_mot_de_passe() {
+    const CLEF_SCRAM: [u8; 32] = [5; 32];
+    let atelier = atelier("acces-courrier");
+    let Some((cert, cle)) = paire(&atelier.0) else {
+        panic!("{SANS_OPENSSL}");
+    };
+    let empreinte = ams_auth::hash_password(b"ouvre-toi", b"seize octets ici").expect("hachable");
+    let compte = |login: &str, adresses: &[&str]| ams_auth::Account {
+        login: String::from(login),
+        hash: empreinte.clone(),
+        addresses: adresses.iter().map(|une| String::from(*une)).collect(),
+    };
+    let verificateur = ams_auth::scram_deriver(
+        b"ouvre-toi",
+        "jean",
+        &empreinte,
+        [3; 16],
+        4_096,
+        [9; 12],
+        &CLEF_SCRAM,
+    )
+    .expect("dérivation");
+    let pose = |nom: &str, octets: &[u8]| {
+        let chemin = atelier.0.join(nom);
+        ams_fichier::poser(&chemin, octets).expect("posé");
+        std::fs::set_permissions(&chemin, std::fs::Permissions::from_mode(0o600))
+            .expect("permissions");
+        chemin.display().to_string()
+    };
+    let comptes = pose(
+        "comptes.bin",
+        &ams_config::encode_accounts(&[
+            compte("jean", &["jean@example.com", "alertes@example.com"]),
+            compte("paul", &["paul@example.com"]),
+        ])
+        .expect("encodable"),
+    );
+    let clef_scram = pose("scram.key", &CLEF_SCRAM);
+    let scram = pose(
+        "scram.bin",
+        &ams_config::encode_scram(&[verificateur]).expect("encodable"),
+    );
+    let acces = pose(
+        "acces.bin",
+        &ams_config::encode_access(&[]).expect("encodable"),
+    );
+
+    let port_smtp = port_libre();
+    let port_pop3 = port_libre();
+    let config = configuration_pop3(
+        &atelier,
+        port_smtp,
+        Tls {
+            certificate_chain_path: cert.display().to_string(),
+            private_key_path: cle.display().to_string(),
+        },
+        &comptes,
+        &format!("127.0.0.1:{port_pop3}"),
+    );
+    let mut lue =
+        ams_config::decode(&std::fs::read(&config).expect("relisible")).expect("décodable");
+    lue.access = acces;
+    lue.scram_key = clef_scram;
+    lue.scram_store = scram;
+    lue.guard.invalid_frames_per_minute = 1_000;
+    std::fs::write(&config, ams_config::encode(&lue).expect("encodable")).expect("écriture");
+    let serveur = lancer(&config, port_smtp);
+    serveur.attendre_l_ecoute(port_pop3);
+    // La seule ligne qui répond à `PASS` ; le reste du tuyau parle de TLS.
+    let ouvrir = |nom: &str, secret: &str| {
+        let dit = pop3(
+            port_pop3,
+            &format!("USER {nom}\r\nPASS {secret}\r\nQUIT\r\n"),
+        );
+        dit.lines()
+            .filter(|ligne| ligne.starts_with("-ERR") || ligne.contains("Mailbox open"))
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    const REFUS: &str = "-ERR Authentication failed";
+    let refus = ouvrir("jean", "autre");
+    assert!(refus.starts_with(REFUS), "{refus}");
+    // ── UNE RÈGLE POSÉE S'APPLIQUE, sans redémarrage ────────────────────────
+    let regler = |mode, reseau: &str| {
+        let regle = ams_config::AccessRule {
+            login: String::from("jean"),
+            mode,
+            networks: vec![ams_guard::Network::parse(reseau).expect("un réseau")],
+        };
+        pose(
+            "acces.bin",
+            &ams_config::encode_access(&[regle]).expect("encodable"),
+        );
+        std::thread::sleep(Duration::from_millis(1_200));
+    };
+    regler(ams_config::AccessMode::Enforce, "192.0.2.0/24");
+    assert_eq!(ouvrir("paul", "ouvre-toi"), "+OK Mailbox open");
+    for nom in [
+        "jean",
+        "jean@example.com",
+        "JEAN@EXAMPLE.COM",
+        "Alertes@example.com",
+    ] {
+        assert_eq!(ouvrir(nom, "ouvre-toi"), refus, "{nom}");
+    }
+    let refus_scram = scram_smtp(port_smtp, "jean", b"autre");
+    assert!(refus_scram.starts_with("535 "), "{refus_scram}");
+    for nom in ["jean", "jean@example.com", "Alertes@example.com"] {
+        assert_eq!(scram_smtp(port_smtp, nom, b"ouvre-toi"), refus_scram);
+    }
+    let journal = serveur.journal();
+    for preuve in ["pop3", "smtp"] {
+        assert!(
+            journal.contains(&format!(
+                "ALERTE adresse-non-permise compte=\"jean\" source=127.0.0.1 preuve={preuve} \
+                 suite=refusee"
+            )),
+            "{preuve} : {journal}"
+        );
+    }
+
+    regler(ams_config::AccessMode::Enforce, "127.0.0.1");
+    // **SOUS N'IMPORTE LEQUEL DE SES NOMS, LE COMPTE OUVRE** — et lui seul.
+    for nom in ["jean", "jean@example.com", "Alertes@example.com"] {
+        assert_eq!(ouvrir(nom, "ouvre-toi"), "+OK Mailbox open", "{nom}");
+        let ouverte = scram_smtp(port_smtp, nom, b"ouvre-toi");
+        assert!(ouverte.starts_with("235 "), "{nom} : {ouverte}");
+    }
+    // Une adresse que `jean` n'a pas rend le sel de `jean`, et n'ouvre rien.
+    assert_eq!(
+        scram_smtp(port_smtp, "jean@ailleurs.example", b"ouvre-toi"),
+        refus_scram
     );
 }
 

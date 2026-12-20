@@ -271,7 +271,7 @@ fn au_dela_de_sa_taille_le_fichier_tourne() {
         racine: racine.clone(),
         envoi,
         perdues: AtomicU64::new(0),
-        recentes: std::sync::Mutex::new(std::collections::HashMap::new()),
+        recentes: crate::recentes::Recentes::default(),
     };
     let lues = audit.lire("marie", 3);
     assert_eq!(lues.len(), 3);
@@ -289,7 +289,7 @@ fn une_file_fermee_perd_et_le_compte() {
         racine: atelier("perte"),
         envoi,
         perdues: AtomicU64::new(0),
-        recentes: std::sync::Mutex::new(std::collections::HashMap::new()),
+        recentes: crate::recentes::Recentes::default(),
     };
     audit.noter("marie", Evenement::InvitationEmise, None, 1);
     audit.noter("marie", Evenement::InvitationEmise, None, 2);
@@ -365,28 +365,29 @@ fn ce_qui_se_repete_se_regroupe() {
 /// d'une heure, puis tout — une entrée de trop, jamais une de moins.
 #[test]
 fn la_table_de_regroupement_est_bornee() {
-    let (envoi, _reception) = std::sync::mpsc::sync_channel(super::RECENTES_MAX.saturating_mul(2));
+    let (envoi, _reception) =
+        std::sync::mpsc::sync_channel(crate::recentes::RECENTES_MAX.saturating_mul(2));
     let audit = Audit {
         racine: atelier("borne"),
         envoi,
         perdues: AtomicU64::new(0),
-        recentes: std::sync::Mutex::new(std::collections::HashMap::new()),
+        recentes: crate::recentes::Recentes::default(),
     };
     let refus = Evenement::Refus { porte: "smtp" };
-    let taille = || audit.recentes.lock().expect("verrou").len();
-    for rang in 0..super::RECENTES_MAX {
+    let taille = || audit.recentes.combien();
+    for rang in 0..crate::recentes::RECENTES_MAX {
         audit.noter_au_plus("marie", refus, Some(&format!("r{rang}")), 10, 60);
     }
-    assert_eq!(taille(), super::RECENTES_MAX);
+    assert_eq!(taille(), crate::recentes::RECENTES_MAX);
     // Tout est récent : la table se vide, et la nouvelle entrée y entre.
     audit.noter_au_plus("marie", refus, Some("neuve"), 20, 60);
     assert_eq!(taille(), 1);
-    for rang in 1..super::RECENTES_MAX {
+    for rang in 1..crate::recentes::RECENTES_MAX {
         audit.noter_au_plus("marie", refus, Some(&format!("s{rang}")), 5000, 60);
     }
     // Pleine de nouveau : ce qui a plus d'une heure s'oublie seul.
     audit.noter_au_plus("marie", refus, Some("autre"), 5000, 60);
-    assert_eq!(taille(), super::RECENTES_MAX);
+    assert_eq!(taille(), crate::recentes::RECENTES_MAX);
 }
 
 /// **UN `oublier` N'EST PAS DÉPASSÉ PAR LES LIGNES QUI LE PRÉCÈDENT** (0.2.49).

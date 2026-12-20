@@ -110,21 +110,21 @@ impl Api for ApiEssai {
         _issued_at_ms: u64,
         _challenge: &str,
         _signature: &str,
+        _source: ams_guard::Source,
     ) -> Option<Scope> {
         None
     }
 
-    fn authenticate(&self, login: &str, password: &[u8]) -> Option<Scope> {
-        (matches!(login, "marc" | "horloge") && password == b"secret")
-            .then(|| Scope::one(Area::Mail, Rights::Read).with(Area::Observe, Rights::Read))
-    }
-
-    fn refused(
+    fn authenticate(
         &self,
-        _account: &str,
-        _door: ams_loop_tokio::http::Door,
+        login: &str,
+        password: &[u8],
         _source: ams_guard::Source,
-    ) {
+    ) -> Option<(String, Scope)> {
+        (matches!(login, "marc" | "horloge") && password == b"secret").then(|| {
+            let portee = Scope::one(Area::Mail, Rights::Read).with(Area::Observe, Rights::Read);
+            (String::from(login), portee)
+        })
     }
 
     fn nonce(&self) -> u64 {
@@ -149,7 +149,13 @@ impl Api for ApiEssai {
     /// troisième requête : c'est ce qui éprouve que l'heure se relit à chaque
     /// requête, et qu'un refus de débit sort bien en `429`. Les autres comptes
     /// sont toujours admis.
-    fn admit(&self, login: &str, _nonce: u64, maintenant: u64) -> Admission {
+    fn admit(
+        &self,
+        login: &str,
+        _nonce: u64,
+        maintenant: u64,
+        _source: ams_guard::Source,
+    ) -> Admission {
         if login != "horloge" {
             return Admission::Open;
         }

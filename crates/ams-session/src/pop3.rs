@@ -607,12 +607,31 @@ impl<A: Authenticator, M: Mailbox> Session<A, M> {
         if !self.user_given {
             return self.refus(b"Send USER first", out);
         }
+        // Aucun compte ne s'ouvre : une panne d'ici (RFC 3206 §4), dite avant de
+        // lire le secret, et qui n'est pas une faute du pair.
+        if !self.auth.available() {
+            return self.repondre(
+                Status::Err,
+                b"[SYS/TEMP] Temporary authentication failure",
+                Action::Continue,
+                false,
+                out,
+            );
+        }
         let identifiants = Credentials {
             authorization_identity: b"",
             authentication_identity: self.user.get(..self.user_len).unwrap_or_default(),
             password: secret,
         };
         if self.auth.authenticate(&identifiants) {
+            // **LA BOÎTE PORTE LE NOM DU COMPTE**, et non ce que le pair a tapé :
+            // sous une de ses adresses, il en chercherait une qui n'existe pas.
+            // La même canonisation qu'en SMTP et en IMAP.
+            let mut canonique = [0_u8; USER_MAX_OCTETS];
+            self.user_len = self
+                .auth
+                .canonical_login(identifiants.authentication_identity, &mut canonique);
+            self.user = canonique;
             self.phase = Phase::OpeningMailbox;
             // **RIEN N'EST RÉPONDU ICI**, et c'est tout le correctif : le sort
             // du `PASS` n'est pas encore connu. La boîte peut être verrouillée
@@ -760,7 +779,7 @@ impl<A: Authenticator, M: Mailbox> Session<A, M> {
     // ── Les briques ─────────────────────────────────────────────────────────
 
     /// Les capacités annoncées (RFC 2449), dans l'ordre.
-    fn capacites(&self) -> [&'static [u8]; 4] {
+    fn capacites(&self) -> [&'static [u8]; 5] {
         // `STLS` disparaît une fois chiffré, et `USER` n'apparaît QUE sous
         // chiffrement : annoncer `USER` en clair inviterait à envoyer un mot de
         // passe que l'on refusera, et la RFC 2449 §5 veut que les capacités
@@ -768,6 +787,8 @@ impl<A: Authenticator, M: Mailbox> Session<A, M> {
         [
             b"TOP",
             b"UIDL",
+            // RFC 2449 §6.4 : une réponse qui commence par `[` porte un code.
+            b"RESP-CODES",
             if self.tls { b"USER" } else { b"" },
             if self.stls_offered && !self.tls {
                 b"STLS"

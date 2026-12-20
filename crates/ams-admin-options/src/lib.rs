@@ -89,6 +89,8 @@ pub struct Options {
     /// Le magasin des délégations. Vide : aucun compte n'atteint la boîte d'un
     /// autre.
     pub delegations: Option<PathBuf>,
+    /// `--access` : le fichier des adresses permises par compte.
+    pub access: Option<PathBuf>,
     /// Le répertoire des brouillons de l'API. Vide : ils ne sont pas servis.
     pub drafts: Option<PathBuf>,
     /// La clef VAPID de Web Push. Vide : Web Push n'est pas transmis.
@@ -311,6 +313,7 @@ impl Default for Options {
             devices: None,
             app_passwords: None,
             delegations: None,
+            access: None,
             drafts: None,
             push_vapid_key: None,
             push_contact: None,
@@ -526,6 +529,7 @@ impl Options {
             devices: chemin(self.devices.as_ref()),
             app_passwords: chemin(self.app_passwords.as_ref()),
             delegations: chemin(self.delegations.as_ref()),
+            access: chemin(self.access.as_ref()),
             drafts: chemin(self.drafts.as_ref()),
             push_vapid_key: chemin(self.push_vapid_key.as_ref()),
             push_contact: self.push_contact.clone().unwrap_or_default(),
@@ -735,6 +739,13 @@ OPTIONS DE `config write`
                         qui (support@, contact@…), en lecture, écriture ou
                         envoi. Sans lui, aucun compte n'atteint la boîte d'un
                         autre.
+    --access <chemin>
+                        les adresses permises par compte : d'où chacun peut
+                        s'authentifier. Sans cette option, aucun compte n'est
+                        restreint. CRÉEZ-LE D'ABORD, par `air-mail-admin access
+                        init` : ABSENT OU ILLISIBLE AU DÉMARRAGE, IL FERME TOUS
+                        LES COMPTES jusqu'à ce qu'il se lise ; le courrier
+                        arrive.
     --drafts <répertoire>
                         où l'API compose les messages avec pièces jointes :
                         le corps d'abord, les pièces jointes ensuite, par
@@ -1514,6 +1525,7 @@ where
             "--scram" => options.scram_store = Some(PathBuf::from(valeur()?)),
             "--devices" => options.devices = Some(PathBuf::from(valeur()?)),
             "--app-passwords" => options.app_passwords = Some(PathBuf::from(valeur()?)),
+            "--access" => options.access = Some(PathBuf::from(valeur()?)),
             "--delegations" => options.delegations = Some(PathBuf::from(valeur()?)),
             "--drafts" => options.drafts = Some(PathBuf::from(valeur()?)),
             "--push-vapid-key" => options.push_vapid_key = Some(PathBuf::from(valeur()?)),
@@ -2929,6 +2941,7 @@ mod tests {
             (&["--devices"], "attend une valeur"),
             (&["--app-passwords"], "attend une valeur"),
             (&["--delegations"], "attend une valeur"),
+            (&["--access"], "attend une valeur"),
             (&["--drafts"], "attend une valeur"),
             (&["--push-vapid-key"], "attend une valeur"),
             (&["--push-contact"], "attend une valeur"),
@@ -4492,6 +4505,16 @@ mod tests {
         assert_eq!(options.en_configuration().delegations, "/x/delegations.bin");
         let arguments: &[&str] = &["--domain", "mail.example.com"];
         assert!(ecrire(arguments).en_configuration().delegations.is_empty());
+    }
+
+    /// **`--access` SE POSE SEUL, ET SON ABSENCE EST LE DÉFAUT.**
+    #[test]
+    fn le_fichier_des_adresses_permises_se_pose_seul() {
+        let options = ecrire(&["--access", "/x/acces.bin"]);
+        assert_eq!(options.access, Some(PathBuf::from("/x/acces.bin")));
+        assert_eq!(options.en_configuration().access, "/x/acces.bin");
+        let arguments: &[&str] = &["--domain", "mail.example.com"];
+        assert!(ecrire(arguments).en_configuration().access.is_empty());
     }
 
     /// **`--drafts` SE POSE SEUL, ET SON ABSENCE EST LE DÉFAUT.**

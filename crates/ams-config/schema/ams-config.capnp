@@ -293,6 +293,10 @@ struct Configuration {
   # l'existence de ses écoutes à un tiers que son exploitant n'a pas choisi.
   asl @58 :Asl;
 
+  # Le fichier des ADRESSES PERMISES par compte. Vide : aucun compte n'est
+  # restreint. Voir `ams-access.capnp`.
+  access @59 :Text;
+
   enum AttestationMode {
     off @0;
     verify @1;

@@ -1957,6 +1957,15 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
                 out,
             );
         }
+        // Aucun compte ne s'ouvre : dit avant de lire ce qu'on présente.
+        if !self.policy.available() {
+            return self.termine(
+                Status::No,
+                b"[UNAVAILABLE] Temporary authentication failure",
+                Action::Continue,
+                out,
+            );
+        }
         let mut lus = Args::new(arguments);
         let (Some(Ok(nom)), Some(Ok(secret)), None) = (lus.next(), lus.next(), lus.next()) else {
             return self.faute(b"LOGIN expects a user name and a password", out);
@@ -2026,6 +2035,14 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             return self.termine(
                 Status::No,
                 b"[PRIVACYREQUIRED] Encryption required before AUTHENTICATE",
+                Action::Continue,
+                out,
+            );
+        }
+        if !self.policy.available() {
+            return self.termine(
+                Status::No,
+                b"[UNAVAILABLE] Temporary authentication failure",
                 Action::Continue,
                 out,
             );

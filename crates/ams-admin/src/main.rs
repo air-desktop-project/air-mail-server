@@ -22,6 +22,7 @@ use ams_config::{Configuration, Enforcement};
 
 use ams_admin_options::{Demande, OPTIONS_AIDE};
 
+mod access;
 mod asl;
 mod openapi;
 
@@ -41,7 +42,7 @@ LE CHEMIN DE LA CONFIGURATION SE DEVINE, LES AUTRES NON
     qu'elle ne nomme pas est effacé. Elle exige donc sa cible.
 
     LES MAGASINS NE SE DEVINENT PAS NON PLUS — comptes, applicatifs,
-    appareils, délégations, SCRAM. Ils sont nommés DANS la configuration, en
+    appareils, délégations, adresses permises, SCRAM. Ils sont nommés DANS la configuration, en
     absolu, et deux machines ne les rangent pas forcément au même endroit.
 
 COMMANDES
@@ -108,10 +109,42 @@ COMMANDES
     account list <fichier>
                         liste les noms de comptes. Jamais les empreintes.
     account remove <fichier> --login <nom> [--app-passwords <applicatifs>]
-                   [--delegations <délégations>]
+                   [--delegations <délégations>] [--access <accès>]
                         retire un compte — et, si l'on nomme leur magasin, ses
                         mots de passe applicatifs : sans cela, un compte recréé
                         sous le même nom en hériterait.
+    access init <accès>
+                        crée un fichier sans règle. À FAIRE AVANT de nommer ce
+                        fichier par `config write … --access` : absent au
+                        démarrage du serveur, il ferme tous les comptes.
+    access add <accès> --accounts <comptes> --login <nom>
+               --network <réseau>... [--audit <répertoire>]
+                        borne les adresses d'où un compte peut s'authentifier,
+                        ou ajoute des réseaux à sa règle. UNE RÈGLE NAÎT EN
+                        OBSERVATION : elle journalise et ne refuse rien.
+                        Un réseau s'écrit `192.0.2.0/24` ou `2001:db8::/48`.
+                        SANS PRÉFIXE, UNE ADRESSE NE VAUT QUE POUR ELLE-MÊME
+                        (/32, et /128 en IPv6) : un /64 se partage parfois
+                        entre plusieurs clients d'un hébergeur.
+                        `--audit` montre d'où le compte s'est déjà connecté.
+    access replace <accès> --login <nom> --old <réseau> --new <réseau>
+                   [--audit <répertoire>] [--accounts <comptes>]
+                        remplace un réseau, sans changer le mode de la règle.
+    access enforce <accès> --login <nom> [--audit <répertoire>]
+                   [--accounts <comptes>] [--cut-recent]
+                        la règle REFUSE désormais. Avec `--audit`, RIEN NE
+                        CHANGE si une source vue depuis trente jours serait
+                        coupée, à moins de `--cut-recent`.
+    access observe <accès> --login <nom> [--audit <répertoire>]
+                   [--accounts <comptes>]
+                        la règle ne fait plus que journaliser. Un journal
+                        d'audit peut porter le nom d'une adresse :
+                        `--accounts` dit de quel compte elle est.
+    access remove <accès> --login <nom> [--network <réseau>]...
+                        retire ces réseaux — ou, sans `--network`, la règle.
+    access list <accès> [--login <nom>] [--delegations <délégations>]
+                        les règles, et les délégués qui atteignent la boîte d'un
+                        compte restreint.
     app-password add <applicatifs> --accounts <comptes> --login <nom> --name <nom>
                         crée un mot de passe applicatif — un secret par client
                         de messagerie, révocable seul. Il ouvre IMAP, SMTP et
@@ -838,6 +871,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        ["access", quoi, fichier, reste @ ..] => access::conduire(quoi, Path::new(fichier), reste),
         ["scram", "init", clef] => initialiser_la_clef(Path::new(clef)),
         [
             "scram",
@@ -1121,6 +1155,16 @@ fn ecrire(fichier: &Path, arguments: &[&str]) -> ExitCode {
     if let Err(erreur) = ams_fichier::poser(fichier, &octets) {
         eprintln!("air-mail-admin : `{}` : {erreur}", fichier.display());
         return ExitCode::FAILURE;
+    }
+    if !config.access.is_empty()
+        && let Err(erreur) = std::fs::metadata(&config.access)
+    {
+        eprintln!(
+            "air-mail-admin : ATTENTION, `{0}` : {erreur}. Le serveur qui démarre sans pouvoir \
+             lire ce fichier N'OUVRE AUCUN COMPTE. S'il n'existe pas encore : \
+             `air-mail-admin access init {0}`.",
+            config.access
+        );
     }
     println!(
         "écrit : {} ({} octets) — domaine `{}`, écoute `{}`",
@@ -1434,6 +1478,21 @@ fn afficher(config: &Configuration) {
             String::from("AUCUN MAGASIN — aucun compte n'atteint la boîte d'un autre")
         } else {
             format!("magasin `{}`", config.delegations)
+        }
+    );
+    println!(
+        "adresses permises  {}",
+        if config.access.is_empty() {
+            String::from("AUCUN FICHIER — aucun compte n'est restreint")
+        } else {
+            format!(
+                "fichier `{}`{}",
+                config.access,
+                match std::fs::metadata(&config.access) {
+                    Ok(_) => "",
+                    Err(_) => " — INTROUVABLE D'ICI ; absent, il ferme tous les comptes",
+                }
+            )
         }
     );
     println!(
@@ -2245,6 +2304,9 @@ fn ajouter_ou_dire(
     // un nom de répertoire, et le dire ici coûte une seconde plutôt qu'un
     // démarrage refusé.
     ams_auth::check_login(nom).map_err(|cause| format!("nom de compte : {cause}"))?;
+    // Une première fois AVANT de poser le vérificateur, qui s'écrit à part ; la
+    // seconde, sous le verrou, est celle qui compte.
+    sans_homonyme(&lire_magasin(fichier, true)?, nom, adresses)?;
     let secret = lire_mot_de_passe()?;
     let empreinte = ams_auth::hash_password(&secret, &sel()?)
         .map_err(|erreur| format!("hachage : {erreur}"))?;
@@ -2265,6 +2327,7 @@ fn ajouter_ou_dire(
     let _verrou = ams_fichier::verrouiller(fichier)
         .map_err(|erreur| format!("`{}` : {erreur}", fichier.display()))?;
     let mut comptes = lire_magasin(fichier, true)?;
+    sans_homonyme(&comptes, nom, adresses)?;
     let remplace = comptes.iter().any(|compte| compte.login == nom);
     comptes.retain(|compte| compte.login != nom);
     comptes.push(Account {
@@ -2281,6 +2344,19 @@ fn ajouter_ou_dire(
         .map_err(|erreur| format!("le magasin écrit ne se relit pas : {erreur}"))?;
     ecrire_magasin(fichier, &comptes)?;
     Ok(remplace)
+}
+
+/// Refuse un nom de compte qui serait l'adresse d'un autre, dans les deux sens
+/// — voir [`ams_auth::homonyme`].
+fn sans_homonyme(comptes: &[Account], nom: &str, adresses: &[String]) -> Result<(), String> {
+    match ams_auth::homonyme(comptes, nom, adresses) {
+        None => Ok(()),
+        Some(autre) => Err(format!(
+            "entre `{nom}` et le compte `{}`, le nom de l'un serait une adresse de l'autre : ce \
+             qu'on tape désignerait deux comptes. RIEN N'EST CHANGÉ",
+            autre.login
+        )),
+    }
 }
 
 /// Change le secret d'un compte, ET RIEN D'AUTRE.
@@ -2521,9 +2597,10 @@ fn aléa() -> Result<u64, String> {
 struct APurger<'a> {
     applicatifs: Option<&'a Path>,
     delegations: Option<&'a Path>,
+    acces: Option<&'a Path>,
 }
 
-/// Lit `--app-passwords` et `--delegations`, chacun au plus une fois, dans
+/// Lit `--app-passwords`, `--delegations` et `--access`, chacun au plus une fois, dans
 /// l'ordre qu'on voudra.
 fn magasins_a_purger<'a>(reste: &[&'a str]) -> Result<APurger<'a>, String> {
     let mut magasins = APurger::default();
@@ -2531,6 +2608,7 @@ fn magasins_a_purger<'a>(reste: &[&'a str]) -> Result<APurger<'a>, String> {
         let (option, place, chemin) = match *paire {
             [option @ "--app-passwords", chemin] => (option, &mut magasins.applicatifs, chemin),
             [option @ "--delegations", chemin] => (option, &mut magasins.delegations, chemin),
+            [option @ "--access", chemin] => (option, &mut magasins.acces, chemin),
             _ => return Err(format!("argument inattendu : {paire:?}")),
         };
         if place.replace(Path::new(chemin)).is_some() {
@@ -2592,6 +2670,16 @@ fn retirer(fichier: &Path, nom: &str, magasins: &APurger<'_>) -> ExitCode {
                         "{} : {combien} délégation(s) de ou vers `{nom}` retirée(s)",
                         delegations.display()
                     ),
+                    Err(message) => {
+                        eprintln!("air-mail-admin : {message}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if let Some(acces) = magasins.acces {
+                match access::purger(acces, nom) {
+                    Ok(true) => println!("{} : règle de `{nom}` retirée", acces.display()),
+                    Ok(false) => println!("{} : aucune règle pour `{nom}`", acces.display()),
                     Err(message) => {
                         eprintln!("air-mail-admin : {message}");
                         return ExitCode::FAILURE;

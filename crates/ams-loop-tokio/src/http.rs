@@ -290,20 +290,19 @@ pub struct Appel<'a> {
     pub source: Source,
 }
 
-/// La porte par laquelle des identifiants ont été refusés.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Door {
-    /// Un mot de passe (`POST /v1/tokens`).
-    Password,
-    /// La signature d'un appareil (`POST /v1/sessions`).
-    Device,
-}
-
 /// Tout ce qui touche au magasin vit derrière ceci : la boucle n'ouvre aucune
 /// boîte et ne connaît aucun compte. C'est la même séparation qu'entre une
 /// session et sa politique, et pour la même raison — ce qui décide et ce qui
 /// exécute ne se vérifient pas de la même façon.
 pub trait Api {
+    /// Un compte peut-il s'ouvrir, en ce moment ?
+    ///
+    /// Demandé à chaque requête, **avant de lire ce qu'elle présente** : à
+    /// `false`, aucun secret n'est vérifié, et tous reçoivent le même `503`.
+    fn accounts_open(&self) -> bool {
+        true
+    }
+
     /// Sert cette ressource, et écrit la réponse dans `sortie`.
     ///
     /// `appel` porte ce que la requête dit d'autre que sa ressource : son
@@ -370,7 +369,8 @@ pub trait Api {
     /// pas cette date rendrait le défi rejouable pendant soixante secondes.
     ///
     /// `None` refuse, et **d'une seule façon pour toutes les causes** : dire
-    /// laquelle apprendrait à qui essaie si cet appareil existe.
+    /// laquelle apprendrait à qui essaie si cet appareil existe. L'adresse du
+    /// pair peut en être une.
     fn verify_device(
         &self,
         account: &str,
@@ -378,24 +378,25 @@ pub trait Api {
         issued_at_ms: u64,
         challenge: &str,
         signature: &str,
+        source: Source,
     ) -> Option<Scope>;
 
     /// Ces identifiants ouvrent-ils une session, et sur quelle portée ?
     ///
     /// `None` refuse. **LE TEMPS QUE PREND UN REFUS NE DOIT PAS DIRE POURQUOI IL
     /// REFUSE** : un compte absent doit coûter le même travail qu'un mot de passe
-    /// faux, comme `ams_auth::authenticate` le fait déjà pour SMTP.
-    fn authenticate(&self, login: &str, password: &[u8]) -> Option<Scope>;
-
-    /// Des identifiants viennent d'être refusés, à cette porte, depuis cette
-    /// adresse.
+    /// faux, comme `ams_auth::authenticate` le fait déjà pour SMTP — et un mot de
+    /// passe juste présenté d'une adresse non permise aussi.
     ///
-    /// **POUR LE JOURNAL D'AUDIT DU COMPTE**, s'il existe : un compte inconnu
-    /// ne s'y écrit pas — ce serait écrire un nom qu'un inconnu a choisi. Et
-    /// **CE QUI S'ÉCRIT NE DOIT PAS SE VOIR AU TEMPS DE LA RÉPONSE** : un refus
-    /// qui coûterait une écriture pour un compte existant, et rien pour un
-    /// autre, dirait lequel existe.
-    fn refused(&self, account: &str, door: Door, source: Source);
+    /// **LE REFUS SE JOURNALISE ICI, ET NON DANS LA BOUCLE** : elle seule ne
+    /// sait pas lequel c'était. Ce qui s'écrit ne doit pas se voir au temps de
+    /// la réponse, et un compte inconnu ne s'écrit pas du tout.
+    ///
+    /// **CE QUI EST RENDU EST LE NOM DU COMPTE**, et non `login` : un compte
+    /// s'ouvre aussi sous ses adresses, et c'est le compte que le jeton, la
+    /// session et le journal désignent ensuite.
+    fn authenticate(&self, login: &str, password: &[u8], source: Source)
+    -> Option<(String, Scope)>;
 
     /// Un identifiant qui distingue ce jeton des autres du même compte.
     ///
@@ -443,7 +444,10 @@ pub trait Api {
     ///
     /// **UNE ADMISSION PREND UN JETON** au seau de l'appareil : elle ne se
     /// demande donc qu'UNE fois par requête. Voir [`Admission`].
-    fn admit(&self, login: &str, nonce: u64, maintenant: u64) -> Admission;
+    ///
+    /// `source` est l'adresse de CETTE requête : un jeton obtenu d'une adresse
+    /// permise ne vaut pas depuis une autre, si le compte est restreint.
+    fn admit(&self, login: &str, nonce: u64, maintenant: u64, source: Source) -> Admission;
 
     /// Ferme une session. Rend `true` si elle était ouverte.
     fn close_session(&self, login: &str, nonce: u64) -> bool;
@@ -461,8 +465,11 @@ pub trait Api {
 pub enum Admission {
     /// Servir.
     Open,
-    /// La session a été fermée : `401`.
+    /// La session a été fermée : `401`, qui le dit.
     Closed,
+    /// Le compte ne s'ouvre pas de cette adresse : `401`, **celui d'un jeton
+    /// faux**. D'où le compte ne s'ouvre pas, rien ne dit qu'un jeton est juste.
+    Elsewhere,
     /// L'appareil demande plus vite que son débit : `429`, `Retry-After: 1`.
     Throttled,
 }
@@ -476,17 +483,35 @@ pub enum Admission {
 /// **LES DEUX CONDUCTEURS L'APPELLENT**, pour ne pas diverger : une règle
 /// appliquée en HTTP/2 et oubliée en HTTP/3 serait une porte par la version du
 /// protocole.
-pub(crate) fn admettre<A: Api>(api: &A, suivant: Next<'_>, maintenant: u64) -> Admission {
+pub(crate) fn admettre<A: Api>(
+    api: &A,
+    suivant: Next<'_>,
+    maintenant: u64,
+    source: Source,
+) -> Admission {
     match suivant {
         Next::Serve {
             account,
             nonce,
             scope,
             ..
+        }
+        | Next::RespondTo {
+            account,
+            nonce,
+            scope,
         } if !scope.contains(Scope::one(Area::Admin, Rights::Read)) => {
-            api.admit(account, nonce, maintenant)
+            api.admit(account, nonce, maintenant, source)
         }
         _ => Admission::Open,
+    }
+}
+
+/// Ce que lit un porteur que le registre n'admet pas.
+pub(crate) const fn raison_du_refus(admission: Admission) -> ams_api::Reason {
+    match admission {
+        Admission::Elsewhere => ams_api::Reason::BadToken,
+        _ => ams_api::Reason::SessionClosed,
     }
 }
 
@@ -667,9 +692,13 @@ where
         let maintenant = maintenant();
 
         // La session décide, et ne touche à rien.
-        let tour = service
-            .session
-            .request(&demande.tete, corps_lu, maintenant, &mut travail);
+        let tour = service.session.request_when(
+            api.accounts_open(),
+            &demande.tete,
+            corps_lu,
+            maintenant,
+            &mut travail,
+        );
         // Ce que la ressource dit de sa divisibilité (§14 de RFC 9110). Une
         // ressource qui ne se lit pas par morceaux n'en dit rien, et c'est le cas
         // de toutes sauf deux.
@@ -678,11 +707,16 @@ where
         let mut piece: Option<&str> = None;
         // **UNE SEULE ADMISSION PAR REQUÊTE** : elle prend un jeton au seau de
         // l'appareil.
-        let admission = admettre(api, tour.next(), maintenant);
+        let admission = admettre(api, tour.next(), maintenant, source);
         // **CE QUE LA SESSION A DÉJÀ DÉCIDÉ NE SE DEVINE PAS ICI.** `Allow` est
         // vide partout sauf sur un `405` et sur la réponse à `OPTIONS` ; le lire
         // sur le tour évite une seconde table, et une seconde divergence.
-        let permises = tour.allow();
+        // **ET IL NE PART QUE SI LA SESSION EST ADMISE** : avec un refus, il
+        // dirait de quelle ressource ce jeton, juste, approchait.
+        let permises = match admission {
+            Admission::Open => tour.allow(),
+            _ => &[],
+        };
         let (status, media, corps_a_ecrire) = match tour.next() {
             // **LE TYPE VENAIT D'ICI, ET IL ÉTAIT FAUX.** Ce bras écrivait
             // `PROBLEM_MEDIA_TYPE` pour tout `Next::Respond`, sur la foi que
@@ -690,7 +724,10 @@ where
             // partait avec `content-type: application/problem+json`.
             Next::Respond => (tour.status(), tour.media(), tour.body()),
             Next::CheckCredentials { login, password } => {
-                let accorde = api.authenticate(login, password);
+                let accorde = api.authenticate(login, password, source);
+                // **LE JETON ET LA SESSION PORTENT LE COMPTE**, et non ce qui a
+                // été tapé : une adresse peut changer de main, un compte non.
+                let compte = accorde.as_ref().map_or(login, |ouvert| ouvert.0.as_str());
                 // **L'IDENTIFIANT SE TIRE UNE FOIS**, et il sert deux fois : à sceller
                 // le jeton, et à inscrire la session. En tirer deux donnerait une
                 // session que le jeton ne désigne pas — donc un jeton refusé au
@@ -698,8 +735,8 @@ where
                 let identifiant = api.nonce();
                 let suite = service.session.on_credentials(
                     accorde.is_some(),
-                    login,
-                    accorde.unwrap_or_else(Scope::none),
+                    compte,
+                    accorde.as_ref().map_or_else(Scope::none, |ouvert| ouvert.1),
                     identifiant,
                     maintenant,
                     &mut echange,
@@ -708,14 +745,13 @@ where
                     // **UN REFUS D'IDENTIFIANTS EST UNE TRAME INVALIDE** pour le
                     // videur : c'est ce qui borne une attaque par essais.
                     service.guard.observe(source, GuardEvent::InvalidFrame);
-                    api.refused(login, Door::Password, source);
                 } else if suite.status().class() < 4 {
                     // **ON N'INSCRIT QUE CE QUI A ÉTÉ ÉMIS.** Un jeton que la
                     // session n'a pas su écrire laisserait ici une entrée que
                     // personne ne viendra jamais fermer — et le plafond du
                     // compte se remplirait de sessions qui n'existent pas.
                     api.open_session(
-                        login,
+                        compte,
                         identifiant,
                         maintenant.saturating_add(service.session.duree()),
                         maintenant,
@@ -737,7 +773,7 @@ where
                 signature,
             } => {
                 let accorde =
-                    api.verify_device(account, device, issued_at_ms, challenge, signature);
+                    api.verify_device(account, device, issued_at_ms, challenge, signature, source);
                 let identifiant = api.nonce();
                 let suite = service.session.on_credentials(
                     accorde.is_some(),
@@ -752,7 +788,6 @@ where
                     // s'ouvre sans jeton : sans cela, elle offrirait des essais
                     // illimités sur des signatures forgées.
                     service.guard.observe(source, GuardEvent::InvalidFrame);
-                    api.refused(account, Door::Device, source);
                 } else if suite.status().class() < 4 {
                     api.open_session(
                         account,
@@ -782,7 +817,9 @@ where
             // d'administration reste IRRÉVOCABLE jusqu'à son heure. C'est
             // l'état d'avant, que cette tranche n'aggrave pas — et la raison
             // pour laquelle l'outil le frappe court par défaut.
-            Next::Serve { .. } if admission == Admission::Closed => {
+            Next::Serve { .. } | Next::RespondTo { .. }
+                if matches!(admission, Admission::Closed | Admission::Elsewhere) =>
+            {
                 // ── LA SESSION A ÉTÉ FERMÉE ─────────────────────────────────
                 //
                 // Le sceau est bon, l'heure n'est pas passée, et pourtant ce
@@ -793,8 +830,8 @@ where
                 // **APRÈS LA VÉRIFICATION DU SCEAU, ET JAMAIS AVANT** : chercher
                 // dans notre table avec des octets qu'un inconnu a choisis,
                 // c'est lui offrir un oracle.
-                let corps = ams_api::problem(ams_api::Reason::SessionClosed, &mut rendu)
-                    .unwrap_or_default();
+                let corps =
+                    ams_api::problem(raison_du_refus(admission), &mut rendu).unwrap_or_default();
                 (StatusCode::UNAUTHORIZED, ams_api::PROBLEM_MEDIA_TYPE, corps)
             }
             // ── L'APPAREIL DEMANDE PLUS VITE QUE SON DÉBIT ──────────────────
@@ -802,7 +839,7 @@ where
             // **CE N'EST PAS UNE FAUTE DU PAIR** pour le videur : un client
             // pressé n'est pas un attaquant, et le bannir par son adresse
             // punirait ses voisins. Il lit `429`, et quand revenir.
-            Next::Serve { .. } if admission == Admission::Throttled => {
+            Next::Serve { .. } | Next::RespondTo { .. } if admission == Admission::Throttled => {
                 let corps = ams_api::problem(ams_api::Reason::TooManyRequests, &mut rendu)
                     .unwrap_or_default();
                 (
@@ -811,6 +848,8 @@ where
                     corps,
                 )
             }
+            // La session est admise : ce qu'on refuse à ce porteur peut se dire.
+            Next::RespondTo { .. } => (tour.status(), tour.media(), tour.body()),
             // **UN ENRÔLEMENT N'EST PAS UNE SESSION**, et ne passe donc pas
             // par le registre : il n'y a rien à y chercher, et l'y chercher
             // refuserait tout enrôlement. C'est l'invitation qui a autorisé,

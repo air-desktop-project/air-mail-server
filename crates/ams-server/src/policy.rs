@@ -111,6 +111,8 @@ pub struct BoitesConnues {
     /// Le journal d'audit, où SMTP, IMAP et POP3 écrivent leurs ouvertures et
     /// leurs refus (0.2.38). `None` : rien ne s'écrit.
     audit: Option<std::sync::Arc<crate::audit::Audit>>,
+    /// Les adresses permises par compte. `None` : aucun n'est restreint.
+    acces: Option<std::sync::Arc<crate::acces::Acces>>,
     /// L'adresse du postmaster de ce serveur, composée une fois.
     postmaster: String,
     /// Les domaines que ce serveur DÉCLARE servir, en minuscules.
@@ -154,6 +156,7 @@ impl BoitesConnues {
             // voir `avec_applicatifs`.
             applicatifs: None,
             audit: None,
+            acces: None,
             postmaster,
             // **EN MINUSCULES UNE FOIS**, plutôt qu'à chaque `RCPT` : un nom de
             // domaine se compare sans égard à la casse (RFC 5321 §2.4), et le
@@ -232,6 +235,45 @@ impl BoitesConnues {
         self
     }
 
+    /// Lui donne les adresses permises.
+    #[must_use]
+    pub fn avec_acces(mut self, acces: std::sync::Arc<crate::acces::Acces>) -> Self {
+        self.acces = Some(acces);
+        self
+    }
+
+    /// Cette identité, qui vient de se prouver, entre-t-elle d'ici ? Le refus
+    /// est journalisé.
+    ///
+    /// **LE PAIR N'EN VOIT RIEN** : même réponse qu'un mauvais mot de passe, et
+    /// même travail — la même ligne au journal, la même file d'audit.
+    ///
+    /// **LA RÈGLE SE CHERCHE SOUS LE COMPTE RÉSOLU**, celui que la preuve a
+    /// ouvert ; le nom tapé ne sert plus qu'à la ligne du journal.
+    fn entre_d_ici(&self, comptes: &[ams_auth::Account], mecanisme: &str, identite: &[u8]) -> bool {
+        use crate::acces::Issue;
+        let Some(acces) = self.acces.as_ref() else {
+            return true;
+        };
+        let pair = ams_loop_tokio::current_peer();
+        let issue = acces.decider(
+            self.audit.as_deref(),
+            comptes,
+            designe(comptes, identite).map_or(identite, |compte| compte.login.as_bytes()),
+            pair.map(|(source, _)| source),
+            pair.map_or("inconnue", |(_, porte)| porte.name()),
+        );
+        match issue {
+            Issue::Passe => return true,
+            Issue::Adresse => self.dire_le_refus(mecanisme, identite),
+            Issue::Illisible => {
+                self.dire_le_refus(mecanisme, identite);
+                self.temoigner_du_refus(identite);
+            }
+        }
+        false
+    }
+
     /// Donne à cette politique les mots de passe applicatifs.
     ///
     /// Tant qu'on ne l'appelle pas, seul le mot de passe principal ouvre.
@@ -242,20 +284,6 @@ impl BoitesConnues {
     ) -> Self {
         self.applicatifs = Some(applicatifs);
         self
-    }
-
-    /// L'empreinte que le fichier de comptes porte pour ce login, s'il existe.
-    ///
-    /// **LE LOGIN EXACT, ET NON UNE ADRESSE** : SCRAM ne connaît que des
-    /// logins, puisque ses vérificateurs sont rangés sous eux. C'est à cette
-    /// empreinte que le vérificateur est lié — un compte qui a changé de mot de
-    /// passe, ou qui n'existe plus, n'ouvre donc plus rien par SCRAM.
-    fn empreinte_de(&self, login: &[u8]) -> Option<String> {
-        self.comptes
-            .vue()
-            .iter()
-            .find(|compte| compte.login.as_bytes() == login)
-            .map(|compte| compte.hash.clone())
     }
 }
 
@@ -317,11 +345,7 @@ impl BoitesConnues {
     /// Le compte que cette identité désigne — son nom, ou l'une de ses
     /// adresses —, s'il existe.
     fn compte_designe(&self, identite: &[u8]) -> Option<String> {
-        let vue = self.comptes.vue();
-        vue.iter()
-            .find(|compte| compte.login.as_bytes() == identite)
-            .or_else(|| ams_auth::route(&vue, identite))
-            .map(|compte| compte.login.clone())
+        designe(&self.comptes.vue(), identite).map(|compte| compte.login.clone())
     }
 
     /// Dit au journal qu'une authentification est refusée.
@@ -372,6 +396,10 @@ impl BoitesConnues {
 }
 
 impl Authenticator for BoitesConnues {
+    fn available(&self) -> bool {
+        self.acces.as_ref().is_none_or(|acces| acces.disponible())
+    }
+
     /// # Deux précautions, et aucune n'est facultative
     ///
     /// 1. **`block_in_place`** : Argon2id est délibérément lent. L'exécuter sur
@@ -394,12 +422,15 @@ impl Authenticator for BoitesConnues {
     /// Quand il a servi, sa date de dernière utilisation se note — à l'heure
     /// près, et sans jamais refuser la session si le disque ne suit pas.
     fn authenticate(&self, credentials: &Credentials<'_>) -> bool {
+        // **UNE SEULE VUE DES COMPTES** pour la preuve et pour l'adresse : deux
+        // vues pourraient désigner deux comptes par le même nom.
+        let comptes = self.comptes.vue();
         let ouverture = tokio::task::block_in_place(|| {
             self.places.occuper(|| match self.applicatifs.as_ref() {
                 Some(applicatifs) => {
-                    ams_auth::authenticate_all(&self.comptes.vue(), &applicatifs.vue(), credentials)
+                    ams_auth::authenticate_all(&comptes, &applicatifs.vue(), credentials)
                 }
-                None => match ams_auth::authenticate(&self.comptes.vue(), credentials) {
+                None => match ams_auth::authenticate(&comptes, credentials) {
                     true => ams_auth::Ouverture::Principal,
                     false => ams_auth::Ouverture::Refusee,
                 },
@@ -412,6 +443,7 @@ impl Authenticator for BoitesConnues {
                 self.temoigner_du_refus(identite);
                 false
             }
+            _ if !self.entre_d_ici(&comptes, "", identite) => false,
             ams_auth::Ouverture::Principal => {
                 self.temoigner_de_l_ouverture(identite, None);
                 true
@@ -462,9 +494,18 @@ impl Authenticator for BoitesConnues {
         let mut encode = [0_u8; 64];
         let nonce = ams_mime::encode_base64_line(&graine, &mut encode).ok()?;
 
-        let empreinte = self.empreinte_de(login);
-        let ecrits =
-            verificateurs.server_first(login, empreinte.as_deref(), lu.nonce, nonce, sortie)?;
+        let comptes = self.comptes.vue();
+        let sel_de = nom_du_sel(&comptes, login);
+        let ecrits = verificateurs.server_first(
+            &sel_de,
+            comptes
+                .iter()
+                .find(|connu| connu.login.as_bytes() == sel_de.as_slice())
+                .map(|connu| connu.hash.as_str()),
+            lu.nonce,
+            nonce,
+            sortie,
+        )?;
         // Le rang où commence le `client-first-bare` : la session le retiendra
         // sans le recopier.
         let debut_bare = client_first.len().checked_sub(lu.bare.len())?;
@@ -508,10 +549,13 @@ impl Authenticator for BoitesConnues {
         let mut nom = [0_u8; 128];
         let taille = ams_sasl::desechapper(nom_du_bare(bare), &mut nom).ok()?;
         let login = nom.get(..taille)?;
-        let empreinte = self.empreinte_de(login);
+        // **LE COMPTE SE RÉSOUT UNE FOIS**, et sert à la preuve, à la règle
+        // d'adresses et au journal. Sans compte, rien ne s'ouvre.
+        let comptes = self.comptes.vue();
+        let compte = designe(&comptes, login);
         let issue = verificateurs.server_final(
-            login,
-            empreinte.as_deref(),
+            compte.map_or(login, |compte| compte.login.as_bytes()),
+            compte.map(|compte| compte.hash.as_str()),
             message.get(..ecrits)?,
             &lu.proof,
             sortie,
@@ -521,6 +565,7 @@ impl Authenticator for BoitesConnues {
                 self.dire_le_refus(" SCRAM", login);
                 self.temoigner_du_refus(login);
             }
+            Some(_) if !self.entre_d_ici(&comptes, " SCRAM", login) => return None,
             Some(_) => self.temoigner_de_l_ouverture(login, None),
         }
         issue
@@ -537,22 +582,74 @@ impl Authenticator for BoitesConnues {
     /// appelée qu'après un succès, et ne décide de rien.
     fn canonical_login(&self, identity: &[u8], sortie: &mut [u8]) -> usize {
         let comptes = self.comptes.vue();
-        let nom = comptes
-            .iter()
-            .find(|compte| {
-                compte.login.as_bytes() == identity
-                    || compte
-                        .addresses
-                        .iter()
-                        .any(|adresse| adresse.as_bytes().eq_ignore_ascii_case(identity))
-            })
-            .map_or(identity, |compte| compte.login.as_bytes());
+        let nom = designe(&comptes, identity).map_or(identity, |compte| compte.login.as_bytes());
         let longueur = nom.len().min(sortie.len());
         sortie
             .get_mut(..longueur)
             .unwrap_or_default()
             .copy_from_slice(nom.get(..longueur).unwrap_or_default());
         longueur
+    }
+}
+
+/// Le compte que cette identité désigne : son nom, ou l'une de ses adresses.
+///
+/// **LE MÊME CHOIX QU'`ams_auth::authenticate`**, le premier qui réponde : la
+/// preuve, la règle d'adresses, la boîte et le journal parlent d'un seul compte.
+pub(crate) fn designe<'a>(
+    comptes: &'a [ams_auth::Account],
+    identite: &[u8],
+) -> Option<&'a ams_auth::Account> {
+    comptes
+        .iter()
+        .find(|compte| ams_auth::est_ce_compte(compte, identite))
+}
+
+/// Le nom sous lequel chercher, ou fabriquer, le sel que SCRAM rend.
+///
+/// # LE SEL NE DOIT PAS DIRE SI LE COMPTE EXISTE
+///
+/// `jean` et `jean@example.com` désignent un même compte, donc rendent un même
+/// sel. Pour un inconnu, deux sels factices différents diraient l'inverse, et la
+/// comparaison suffirait à distinguer les comptes. Ce qui ne désigne aucun
+/// compte répond donc **comme sa partie locale**, la sienne s'il n'a pas de
+/// domaine : le sel du compte qui porte ce nom, ou une adresse de cette partie
+/// locale, ou le sel factice de ce nom. Cela n'ouvre rien pour autant :
+/// `scram_final` exige un compte désigné.
+///
+/// # CE QUE LE SEL DIT TOUT DE MÊME
+///
+/// Deux adresses d'UN compte rendent UN sel, quand leurs parties locales
+/// diffèrent ; deux inconnues en rendraient deux. Qui les essaie toutes deux
+/// apprend donc qu'elles vont au même compte. C'est inhérent à SCRAM : le client
+/// dérive sa preuve du sel du compte, quelle que soit l'adresse tapée.
+fn nom_du_sel(comptes: &[ams_auth::Account], identite: &[u8]) -> std::vec::Vec<u8> {
+    let locale = partie_locale(identite);
+    designe(comptes, identite)
+        .or_else(|| {
+            comptes
+                .iter()
+                .find(|compte| compte.login.as_bytes().eq_ignore_ascii_case(locale))
+        })
+        .or_else(|| {
+            comptes.iter().find(|compte| {
+                compte
+                    .addresses
+                    .iter()
+                    .any(|adresse| partie_locale(adresse.as_bytes()).eq_ignore_ascii_case(locale))
+            })
+        })
+        .map_or_else(
+            || locale.to_ascii_lowercase(),
+            |compte| compte.login.as_bytes().to_vec(),
+        )
+}
+
+/// Ce qui précède le dernier `@`, ou tout s'il n'y en a pas.
+fn partie_locale(identite: &[u8]) -> &[u8] {
+    match identite.iter().rposition(|octet| *octet == b'@') {
+        Some(arobase) => identite.get(..arobase).unwrap_or_default(),
+        None => identite,
     }
 }
 
@@ -632,7 +729,7 @@ impl Policy for BoitesConnues {
 
 #[cfg(test)]
 mod tests {
-    use super::BoitesConnues;
+    use super::{BoitesConnues, nom_du_sel};
     use ams_auth::{Account, DUMMY_HASH};
     use ams_proto_smtp::{Command, Limits, Path};
     use ams_session::{Policy, RecipientVerdict};
@@ -643,6 +740,38 @@ mod tests {
         match Command::parse(ligne, &Limits::DEFAULT).expect("recevable") {
             Command::Rcpt { forward_path, .. } => forward_path,
             autre => panic!("attendu `RCPT`, obtenu {autre:?}"),
+        }
+    }
+
+    /// **LE SEL NE DIT PAS SI LE COMPTE EXISTE** : un nom et la même partie
+    /// locale sous un domaine rendent le même sel, que le compte existe ou non.
+    #[test]
+    fn un_nom_et_son_adresse_rendent_le_meme_sel_connu_ou_non() {
+        let comptes = [Account {
+            login: String::from("jean"),
+            hash: String::from(DUMMY_HASH),
+            addresses: vec![
+                String::from("jean@example.com"),
+                String::from("contact@example.com"),
+            ],
+        }];
+        for (tape, attendu) in [
+            ("jean", "jean"),
+            ("jean@example.com", "jean"),
+            ("JEAN@EXAMPLE.COM", "jean"),
+            ("Jean@ailleurs.example", "jean"),
+            ("contact@example.com", "jean"),
+            // Le nom nu d'une adresse répond comme elle.
+            ("contact", "jean"),
+            ("Contact", "jean"),
+            ("contact@ailleurs.example", "jean"),
+            ("JEAN", "jean"),
+            ("Paul", "paul"),
+            ("paul", "paul"),
+            ("paul@example.com", "paul"),
+            ("Paul@Example.com", "paul"),
+        ] {
+            assert_eq!(nom_du_sel(&comptes, tape.as_bytes()), attendu.as_bytes());
         }
     }
 

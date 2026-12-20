@@ -15,9 +15,10 @@
 //! Faire descendre l'adresse dans les trois machines à états changerait leur
 //! API pour une question qui ne les regarde pas. La boucle la pose donc ici,
 //! pour la durée de la connexion, et la politique la LIT quand elle écrit au
-//! journal d'audit — et pour rien d'autre : **aucune décision ne dépend de ce
-//! qui est rangé ici.** Une politique appelée hors d'une connexion y trouve
-//! `None`, et le journal écrit alors une source nulle.
+//! journal d'audit, et quand un compte n'est permis que depuis certaines
+//! adresses. **Une politique appelée hors d'une connexion y trouve `None`, et
+//! `None` n'est permis par aucune règle** : un compte restreint se refuse
+//! alors, il ne s'ouvre pas.
 
 use core::future::Future;
 

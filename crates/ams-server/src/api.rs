@@ -201,6 +201,9 @@ pub struct ApiMaildir {
     /// Les délégations, quand la configuration en nomme le magasin. `None` :
     /// aucune boîte d'autrui ne s'atteint.
     delegations: Option<Arc<crate::delegations::Delegations>>,
+    /// Les adresses permises par compte, quand la configuration en nomme le
+    /// fichier. `None` : aucun compte n'est restreint.
+    acces: Option<Arc<crate::acces::Acces>>,
     /// Les brouillons, quand la configuration en nomme le répertoire. `None` :
     /// les routes `/v1/drafts` rendent 501.
     brouillons: Option<Arc<crate::brouillons::Brouillons>>,
@@ -257,6 +260,7 @@ impl ApiMaildir {
             scram: None,
             applicatifs: None,
             delegations: None,
+            acces: None,
             brouillons: None,
             idempotence: None,
             // ET PAS D'INVITATIONS SANS CLÉ : voir `avec_scellement`.
@@ -495,6 +499,86 @@ impl ApiMaildir {
         self
     }
 
+    /// Lui donne les adresses permises : elles valent à l'ouverture d'une
+    /// session, à l'enrôlement, et à chaque requête.
+    #[must_use]
+    pub fn avec_acces(mut self, acces: Arc<crate::acces::Acces>) -> Self {
+        self.acces = Some(acces);
+        self
+    }
+
+    /// Ce que les adresses permises disent de qui vient de se prouver.
+    fn d_ou(
+        &self,
+        compte: &str,
+        source: ams_guard::Source,
+        preuve: &'static str,
+    ) -> crate::acces::Issue {
+        self.acces
+            .as_ref()
+            .map_or(crate::acces::Issue::Passe, |acces| {
+                acces.decider(
+                    self.audit.as_deref(),
+                    &self.comptes.vue(),
+                    compte.as_bytes(),
+                    Some(source),
+                    preuve,
+                )
+            })
+    }
+
+    /// Ce que lit une session qui ne vaut plus : d'où le compte s'ouvre, qu'elle
+    /// est fermée ; d'ailleurs, rien de plus qu'un jeton faux.
+    fn fermee(&self, compte: &str, source: ams_guard::Source) -> Admission {
+        let permise = self
+            .acces
+            .as_ref()
+            .is_none_or(|acces| acces.permet(&self.comptes.vue(), compte.as_bytes(), source));
+        match permise {
+            true => Admission::Closed,
+            false => Admission::Elsewhere,
+        }
+    }
+
+    /// Note des identifiants refusés au journal d'audit du compte.
+    ///
+    /// # UN COMPTE INCONNU NE S'ÉCRIT PAS, ET CELA NE SE VOIT PAS AU TEMPS
+    ///
+    /// La recherche du compte se fait dans la vue en mémoire, et l'écriture
+    /// part dans la file du journal : ni l'une ni l'autre ne pèse à côté de
+    /// l'Argon2id qui vient d'être payé — le même pour un compte inconnu.
+    fn noter_le_refus(&self, compte: &str, porte: &'static str, source: ams_guard::Source) {
+        if self.audit.is_none() || !self.comptes.vue().iter().any(|connu| connu.login == compte) {
+            return;
+        }
+        self.noter(
+            compte,
+            crate::audit::Evenement::Refus { porte },
+            Some(source),
+        );
+    }
+
+    /// La preuve était-elle bonne ET l'adresse permise ? Note le refus sinon — un seul, et le bon.
+    fn ouvrir_d_ici(
+        &self,
+        prouve: bool,
+        compte: &str,
+        source: ams_guard::Source,
+        preuve: &'static str,
+    ) -> bool {
+        use crate::acces::Issue;
+        if prouve {
+            match self.d_ou(compte, source, preuve) {
+                Issue::Passe => return true,
+                // Déjà noté, sous son propre nom.
+                Issue::Adresse => return false,
+                Issue::Illisible => {}
+            }
+        }
+        self.noter_le_refus(compte, preuve, source);
+        false
+    }
+
     /// Lui donne le répertoire des brouillons : c'est ce qui ouvre `/v1/drafts`,
     /// donc les messages avec pièces jointes.
     #[must_use]
@@ -617,6 +701,11 @@ impl ApiMaildir {
         if existait && !remplacer {
             return conflit(sortie);
         }
+        // **AVANT DE RIEN POSER** : le vérificateur et la boîte s'écrivent avant
+        // le compte. Le magasin le redemande sous son verrou.
+        if let Err(quoi) = sans_homonyme(&self.comptes.vue(), nom, &adresses) {
+            return dire_la_faute(&quoi, sortie);
+        }
         let Some(hash) = self.empreinte(secret.as_bytes()) else {
             return notre_faute();
         };
@@ -635,6 +724,7 @@ impl ApiMaildir {
         };
         if let Err(quoi) = self.comptes.modifier(|comptes| {
             comptes.retain(|vu| vu.login != nom);
+            sans_homonyme(comptes, nom, &compte.addresses)?;
             comptes.push(compte);
             Ok(())
         }) {
@@ -916,6 +1006,7 @@ impl ApiMaildir {
             return absente(sortie);
         }
         match self.comptes.modifier(|comptes| {
+            sans_homonyme(comptes, nom, &adresses)?;
             let compte = comptes
                 .iter_mut()
                 .find(|vu| vu.login == nom)
@@ -1877,6 +1968,10 @@ impl ApiMaildir {
     }
 
     /// Cette signature ouvre-t-elle une session ?
+    ///
+    /// **L'ADRESSE SE REGARDE ENTRE LA SIGNATURE ET L'ÉCRITURE** : après, un
+    /// refus coûterait l'écriture qu'une signature fausse ne coûte pas, et
+    /// cette durée dirait que la signature était juste.
     fn verifier_un_appareil(
         &self,
         account: &str,
@@ -1884,19 +1979,26 @@ impl ApiMaildir {
         issued_at_ms: u64,
         challenge: &str,
         signature: &str,
+        source: ams_guard::Source,
     ) -> Option<Scope> {
-        self.signature_recevable(
-            ams_api::Geste::Session,
-            account,
-            device,
-            issued_at_ms,
-            challenge,
-            signature,
-        )?;
+        let juste = self
+            .signature_recevable(
+                ams_api::Geste::Session,
+                account,
+                device,
+                issued_at_ms,
+                challenge,
+                signature,
+            )
+            .is_some();
+        if !self.ouvrir_d_ici(juste, account, source, "device") {
+            return None;
+        }
         if let Err(raison) = self.consommer(device, issued_at_ms, |_| Ok(())) {
             if let Refus::Magasin(quoi) = raison {
                 eprintln!("air-mail-server : magasin d'appareils — {quoi}");
             }
+            self.noter_le_refus(account, "device", source);
             return None;
         }
         // **LA MÊME PORTÉE QU'UN MOT DE PASSE, ET JAMAIS `admin`.** Une clef
@@ -1921,6 +2023,17 @@ impl ApiMaildir {
         source: ams_guard::Source,
         sortie: &'o mut [u8],
     ) -> Served<'o> {
+        // **L'ADRESSE SE REGARDE AVANT TOUT LE RESTE.** L'invitation est juste :
+        // la moindre autre réponse — un corps refusé, un appareil déjà là — le
+        // dirait à qui n'a pas à le savoir. Il lit donc ce que rend une
+        // invitation fausse, et le garde ne compte ni l'une ni l'autre.
+        if self.d_ou(account, source, "enrol") != crate::acces::Issue::Passe {
+            return probleme(
+                ams_api::Reason::BadToken,
+                ams_api::Reason::BadToken.status(),
+                sortie,
+            );
+        }
         let Some(magasin) = self.appareils.as_ref() else {
             return pas_encore(sortie);
         };
@@ -3207,6 +3320,10 @@ impl ApiMaildir {
 }
 
 impl Api for ApiMaildir {
+    fn accounts_open(&self) -> bool {
+        self.acces.as_ref().is_none_or(|acces| acces.disponible())
+    }
+
     fn serve<'o>(
         &self,
         resource: Resource<'_>,
@@ -3523,19 +3640,30 @@ impl Api for ApiMaildir {
     ///
     /// Le reste — le compte inconnu qui coûte le même temps — vit dans
     /// `ams-auth`, qui est couvert à 100 %.
-    fn authenticate(&self, login: &str, password: &[u8]) -> Option<Scope> {
+    fn authenticate(
+        &self,
+        login: &str,
+        password: &[u8],
+        source: ams_guard::Source,
+    ) -> Option<(String, Scope)> {
         let identifiants = Credentials {
             authorization_identity: b"",
             authentication_identity: login.as_bytes(),
             password,
         };
+        // **UNE SEULE VUE** pour la preuve et pour le nom : deux vues pourraient
+        // désigner deux comptes.
+        let comptes = self.comptes.vue();
         let ouvre = tokio::task::block_in_place(|| {
             self.places
-                .occuper(|| ams_auth::authenticate(&self.comptes.vue(), &identifiants))
+                .occuper(|| ams_auth::authenticate(&comptes, &identifiants))
         });
+        let compte = crate::policy::designe(&comptes, login.as_bytes())
+            .map_or(login, |compte| compte.login.as_str());
         // **UN MOT DE PASSE N'OUVRE PAS L'ADMINISTRATION.** Voir l'en-tête du
         // module : la limite est dans le code, et non dans une configuration.
-        ouvre.then_some(PORTEE_DE_SESSION)
+        self.ouvrir_d_ici(ouvre, compte, source, "password")
+            .then(|| (String::from(compte), PORTEE_DE_SESSION))
     }
 
     /// # L'ALÉA VIENT DU NOYAU, ET SE RELIT À CHAQUE JETON
@@ -3566,41 +3694,33 @@ impl Api for ApiMaildir {
         );
     }
 
-    /// # UN COMPTE INCONNU NE S'ÉCRIT PAS, ET CELA NE SE VOIT PAS AU TEMPS
-    ///
-    /// La recherche du compte se fait dans la vue en mémoire, et l'écriture
-    /// part dans la file du journal : ni l'une ni l'autre ne pèse à côté de
-    /// l'Argon2id qui vient d'être payé — le même pour un compte inconnu.
-    fn refused(&self, account: &str, door: ams_loop_tokio::http::Door, source: ams_guard::Source) {
-        if self.audit.is_none()
-            || !self
-                .comptes
-                .vue()
-                .iter()
-                .any(|connu| connu.login == account)
-        {
-            return;
-        }
-        let porte = match door {
-            ams_loop_tokio::http::Door::Password => "password",
-            ams_loop_tokio::http::Door::Device => "device",
-        };
-        self.noter(
-            account,
-            crate::audit::Evenement::Refus { porte },
-            Some(source),
-        );
-    }
-
     /// # LA SESSION D'ABORD, LE DÉBIT ENSUITE
     ///
     /// Une session fermée ne prend pas de jeton : son seau n'a pas à payer ce
     /// que son jeton ne vaut plus. Et le seau est celui de l'APPAREIL qui a
     /// ouvert la session — ou celui du compte, pour un mot de passe.
-    fn admit(&self, login: &str, nonce: u64, maintenant: u64) -> Admission {
+    ///
+    /// # ET L'ADRESSE À CHAQUE REQUÊTE
+    ///
+    /// Un jeton vaut un quart d'heure, et se copie : ne regarder l'adresse qu'à
+    /// l'ouverture le laisserait servir d'ailleurs. La session n'est pas
+    /// FERMÉE pour autant — de retour sur un réseau permis, elle vaut encore.
+    fn admit(
+        &self,
+        login: &str,
+        nonce: u64,
+        maintenant: u64,
+        source: ams_guard::Source,
+    ) -> Admission {
         let Some(appareil) = self.sessions.vivante(login, nonce, maintenant) else {
-            return Admission::Closed;
+            return self.fermee(login, source);
         };
+        // **UN COMPTE RETIRÉ N'A PLUS DE SESSION**, même retiré hors de l'API —
+        // `air-mail-admin account remove` écrit le magasin directement.
+        if !self.comptes.vue().iter().any(|connu| connu.login == login) {
+            self.sessions.fermer_le_compte(login);
+            return self.fermee(login, source);
+        }
         // **UN APPAREIL QUI N'EST PLUS AU MAGASIN N'A PLUS DE SESSION** (0.2.41).
         // L'API ferme les sessions de ce qu'elle révoque ; mais le magasin se
         // modifie aussi hors d'elle — `air-mail-admin device revoke`, qui
@@ -3613,7 +3733,10 @@ impl Api for ApiMaildir {
                 .any(|connu| connu.login == login && connu.id == id)
         {
             self.sessions.fermer_l_appareil(login, id);
-            return Admission::Closed;
+            return self.fermee(login, source);
+        }
+        if self.d_ou(login, source, "session") != crate::acces::Issue::Passe {
+            return Admission::Elsewhere;
         }
         match self.debits.prendre(login, appareil.as_deref(), maintenant) {
             true => Admission::Open,
@@ -3628,8 +3751,9 @@ impl Api for ApiMaildir {
         issued_at_ms: u64,
         challenge: &str,
         signature: &str,
+        source: ams_guard::Source,
     ) -> Option<Scope> {
-        self.verifier_un_appareil(account, device, issued_at_ms, challenge, signature)
+        self.verifier_un_appareil(account, device, issued_at_ms, challenge, signature, source)
     }
 
     fn enrol<'o>(
@@ -4550,6 +4674,7 @@ fn dire_la_faute<'o>(quoi: &crate::comptes::Faute, sortie: &'o mut [u8]) -> Serv
     match *quoi {
         crate::comptes::Faute::Ecriture(_) => indisponible(sortie),
         crate::comptes::Faute::Introuvable(_) => absente(sortie),
+        crate::comptes::Faute::Conflit(_) => conflit(sortie),
         crate::comptes::Faute::Refuse(_) => refus_de_compte(sortie),
     }
 }
@@ -4598,7 +4723,23 @@ fn refus_de_compte(sortie: &mut [u8]) -> Served<'_> {
     probleme(ams_api::Reason::BadAccount, StatusCode::BAD_REQUEST, sortie)
 }
 
-/// Un compte qui existe déjà.
+/// Refuse un nom de compte qui serait l'adresse d'un autre, dans les deux sens
+/// — voir [`ams_auth::homonyme`].
+fn sans_homonyme(
+    comptes: &[Account],
+    nom: &str,
+    adresses: &[String],
+) -> Result<(), crate::comptes::Faute> {
+    match ams_auth::homonyme(comptes, nom, adresses) {
+        None => Ok(()),
+        Some(autre) => Err(crate::comptes::Faute::Conflit(format!(
+            "entre `{nom}` et `{}`, le nom de l'un serait une adresse de l'autre",
+            autre.login
+        ))),
+    }
+}
+
+/// Un compte qui existe déjà, ou qui se confondrait avec un autre.
 ///
 /// §15.5.10 de RFC 9110 : la demande est bien formée, et c'est l'ÉTAT de la
 /// ressource qui l'empêche. Un `400` enverrait le client relire son corps, qui

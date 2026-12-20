@@ -333,12 +333,15 @@ impl Verificateurs {
         let verificateur = self.pour(login)?;
         let cles = ams_auth::scram_ouvrir(&verificateur, empreinte?, &self.clef).ok()?;
         let retrouvee = ams_sasl::client_key_depuis_preuve(&cles.stored, auth_message, preuve);
-        if !ams_sasl::egales(&ams_sasl::stored_key(&retrouvee), &cles.stored) {
-            return None;
-        }
+        // **LA SIGNATURE SE CALCULE AVANT DE COMPARER** : calculée pour les
+        // seules preuves justes, son temps les dirait — y compris à qui on les
+        // refuse ensuite pour son adresse.
         let signature = ams_sasl::server_signature(&cles.server, auth_message);
         let mut encode = [0_u8; 64];
         let dit = ams_mime::encode_base64_line(&signature, &mut encode).ok()?;
+        if !ams_sasl::egales(&ams_sasl::stored_key(&retrouvee), &cles.stored) {
+            return None;
+        }
         let fin = 2_usize.checked_add(dit.len())?;
         sortie.get_mut(..2)?.copy_from_slice(b"v=");
         sortie.get_mut(2..fin)?.copy_from_slice(dit);

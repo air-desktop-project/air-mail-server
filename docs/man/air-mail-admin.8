@@ -5,7 +5,7 @@
 .\"
 .\" La version du .TH est réécrite à la construction du paquet par
 .\" scripts/paquet.sh : ne la corrigez pas à la main.
-.TH AIR-MAIL-ADMIN 8 "2026-10-09" "air-mail-server 0.2.80" "Administration système"
+.TH AIR-MAIL-ADMIN 8 "2026-10-09" "air-mail-server 0.2.81" "Administration système"
 .
 .SH NOM
 air-mail-admin \- contrôle et configuration d'air-mail-server
@@ -219,10 +219,107 @@ ici et
 là. Lisez cette commande avant d'écrire un login dans une autre.
 .TP
 .BI "account remove " "fichier " \-\-login " nom " \
-[ \-\-app-passwords " applicatifs" ] [ \-\-delegations " délégations" ]
+[ \-\-app-passwords " applicatifs" ] [ \-\-delegations " délégations" ] \
+[ \-\-access " accès" ]
 retire un compte — et, si l'on nomme leur magasin, ses mots de passe
-applicatifs et ses délégations. Sans cela, un compte recréé sous le même nom en
+applicatifs, ses délégations et sa règle d'adresses permises. Sans cela, un compte recréé sous le même nom en
 .BR hériterait .
+.
+.SS Adresses permises
+Une règle dit de quels réseaux un compte peut s'authentifier. Un compte sans
+règle n'est pas restreint. Le serveur lit le fichier que
+.B \-\-access
+nomme ; ces commandes l'écrivent.
+.TP
+.BI "access init " accès
+crée un fichier sans règle, et refuse d'en écraser un. À faire avant de le
+nommer dans la configuration : absent au démarrage, il ferme tous les comptes.
+.TP
+.BI "access add " "accès " \-\-accounts " comptes " \-\-login " nom " \
+\-\-network " réseau" "\&... [" \-\-audit " répertoire" ]
+pose la règle d'un compte, ou ajoute des réseaux à celle qu'il a.
+.B UNE RÈGLE NAÎT EN OBSERVATION
+: elle journalise et ne refuse rien. Ajouter un réseau ne change pas le mode.
+.IP
+Un réseau s'écrit
+.B 192.0.2.0/24
+ou
+.BR 2001:db8::/48 .
+.B SANS PRÉFIXE, UNE ADRESSE NE VAUT QUE POUR ELLE-MÊME
+: /32 en IPv4, /128 en IPv6. Chez certains hébergeurs, un /64 se partage entre
+plusieurs clients ; l'autoriser autoriserait des inconnus. Un réseau qui
+contient toute l'IPv4 traduite
+.RB ( 2002::/16 ", " 64:ff9b::/96 )
+se refuse.
+.IP
+.B \-\-audit
+montre d'où le compte s'est déjà connecté, et ce que la règle en dirait. Un
+journal peut porter le nom d'une adresse :
+.B \-\-accounts
+dit de quel compte elle est, pour
+.BR replace ", " enforce " et " observe
+aussi. Celui qu'on ne sait pas attribuer se signale.
+.TP
+.BI "access replace " "accès " \-\-login " nom " \-\-old " réseau " \-\-new " réseau " \
+"[" \-\-audit " répertoire" "] [" \-\-accounts " comptes" ]
+remplace un réseau, sans changer le mode : c'est la commande d'une adresse
+domestique qui a changé. Avec
+.BR \-\-audit ,
+prévient si plus aucune source récente n'entrerait.
+.TP
+.BI "access enforce " "accès " \-\-login " nom " "[" \-\-audit " répertoire" "] \
+[" \-\-accounts " comptes" "] [" \-\-cut\-recent ]
+la règle refuse désormais. Avec
+.BR \-\-audit ,
+rien ne change si une source vue depuis trente jours serait coupée, ou pourrait
+l'être d'après un journal non attribué, à moins de
+.BR \-\-cut\-recent .
+Sans lui, rien n'est vérifié.
+.TP
+.BI "access observe " "accès " \-\-login " nom " "[" \-\-audit " répertoire" "] [" \-\-accounts " comptes" ]
+la règle ne fait plus que journaliser.
+.TP
+.BI "access remove " "accès " \-\-login " nom " "[" \-\-network " réseau" "]..."
+retire ces réseaux — ou la règle entière, sans
+.BR \-\-network .
+.TP
+.BI "access list " "accès " "[" \-\-login " nom" "] [" \-\-delegations " délégations" ]
+liste les règles. La boîte d'un compte restreint reste atteignable par ses
+délégués :
+.B \-\-delegations
+les nomme. Un jeton d'administration de l'API peut la déléguer.
+.PP
+Tout changement vaut sans redémarrage, en une seconde. La règle s'applique à
+chaque authentification du compte, sous n'importe lequel de ses noms, et à
+chaque requête de l'API ; les sessions SMTP, IMAP et POP3 déjà ouvertes
+continuent jusqu'à leur fin. Le pair refusé lit la réponse d'un mauvais mot de
+passe. La source est celle de la connexion : derrière un mandataire, celle du
+mandataire.
+.PP
+Une preuve juste venue d'une adresse non permise s'écrit au journal du service,
+au niveau
+.IR alerte ,
+avec le mot
+.B adresse\-non\-permise
+et les champs
+.BR compte= ", " source= ", " preuve= " et " suite= ,
+au plus une fois par heure pour une même adresse :
+.PP
+.nf
+.RS
+journalctl \-u air\-mail\-server \-p alert
+.RE
+.fi
+.PP
+Pour lever une règle, employez
+.BR "access remove" ,
+et n'effacez pas le fichier.
+.B ABSENT OU ILLISIBLE AU DÉMARRAGE DU SERVEUR, IL FERME TOUS LES COMPTES
+jusqu'à ce qu'il se lise ; le courrier entrant, lui, est reçu. Illisible en
+marche, les dernières règles lues restent appliquées. Un fichier abîmé ne se
+répare pas : refaites ses règles dans un fichier neuf, à côté, puis mettez-le à
+sa place par
+.BR mv .
 .
 .SS SCRAM
 .TP
@@ -384,7 +481,8 @@ ne se voit pas tant qu'on n'essaie pas en IPv6.
 .BR \-\-scram-key ,
 .BR \-\-devices ,
 .BR \-\-app-passwords ,
-.BR \-\-delegations .
+.BR \-\-delegations ,
+.BR \-\-access .
 .TP
 .B Traces
 .BR \-\-registre ,
@@ -561,6 +659,7 @@ sous
 .IR appareils.bin ,
 .IR applicatifs.bin ,
 .IR delegations.bin ,
+.IR acces.bin ,
 .IR registre/ ,
 .IR audit/ ,
 .IR brouillons/ ,
