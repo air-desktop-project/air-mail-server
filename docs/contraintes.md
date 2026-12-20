@@ -4552,6 +4552,18 @@ deux serveurs pourraient couper différemment. Le `CR` et le `LF` isolés y rest
 refusés, parce que ce qu'on dépose repart un jour chez un voisin qui, lui, coupe
 sur le point.
 
+> **0.2.80 (2026-12-20) — un `DATA` refusé avant sa fin ferme la connexion.** Fin de ligne
+> fautive, ligne ou message trop longs, trop de `Received:` : le refus part aussitôt, puis le
+> serveur ferme son sens et jette ce qui arrive encore — une minute au plus, et au plus la
+> taille du plus gros message accepté. Un pair qui finit d'envoyer dans ces bornes lit donc
+> son code avant la coupure. Aucun message n'est perdu en silence : celui-ci a reçu son refus,
+> et les suivants n'ont reçu aucun accord.
+>
+> **Un `BDAT` refusé se jette, ou ferme la connexion.** Si la taille annoncée tient sous la
+> borne d'un message, exactement ces octets sont lus et jetés, la réponse part ensuite (§2 de
+> RFC 3030), et la session continue. Si elle est illisible ou dépasse la borne, la réponse
+> part aussitôt et la connexion se ferme comme pour `DATA`.
+
 La file de réémission des messages sortants, elle, N'EST PLUS DE CETTE LISTE :
 `ams-queue` retient ce qu'on ne peut pas remettre tout de suite, réessaie en
 doublant l'attente, et rend compte au chemin de retour quand elle renonce.

@@ -139,6 +139,7 @@ fn vocabulaire() -> Vec<Vec<u8>> {
         "503 5.5.0 Need RCPT before DATA",
         "503 5.5.0 TLS already active",
         "503 5.5.0 Already authenticated",
+        "503 5.5.0 AUTH not permitted during a mail transaction",
         "535 5.7.1 Authentication credentials invalid",
         "538 5.7.1 Encryption required for authentication",
         "550 5.1.1 Mailbox unavailable",
@@ -381,7 +382,13 @@ fuzz_target!(|entree: Entree| {
                     Err(autre) => panic!("le tampon de 512 octets suffit toujours : {autre:?}"),
                 };
                 let reply = tour.reply();
-                verifier_reponse_a_une_commande(reply, &connu);
+                // Deux tours se taisent, et leurs bras ci-dessous l'exigent.
+                if !matches!(
+                    tour.action(),
+                    Action::ReceiveChunk { .. } | Action::CheckSender
+                ) {
+                    verifier_reponse_a_une_commande(reply, &connu);
+                }
 
                 match tour.action() {
                     // LE REFUS EMBLÉMATIQUE DE C6, ÉPROUVÉ : jamais d'échange
@@ -414,6 +421,19 @@ fuzz_target!(|entree: Entree| {
                         );
                         avaler_le_morceau(&mut session, size, last, &mut tampon, &connu);
                     }
+                    // **UN `BDAT` REFUSÉ SE JETTE, OU CLÔT LA SESSION** : jamais
+                    // de retour simple à la lecture des commandes.
+                    Action::DiscardChunk { size } => {
+                        assert!(size <= 10_485_760);
+                        assert!(reply.starts_with(b"503 ") || reply.starts_with(b"552 "));
+                    }
+                    Action::HangUp => {
+                        assert!(reply.starts_with(b"5"));
+                        assert!(matches!(
+                            session.handle(b"NOOP\r\n", &mut [0_u8; 512]),
+                            Err(Error::SessionClosed)
+                        ));
+                    }
                     Action::Close => assert!(reply.starts_with(b"221 ")),
                     // UN TOUR QUI DIFFÈRE NE RÉPOND PAS. Le moindre octet émis
                     // ici serait une réponse au `MAIL FROM:` composée AVANT de
@@ -429,7 +449,13 @@ fuzz_target!(|entree: Entree| {
                         "un tour qui diffère a pourtant répondu : {}",
                         String::from_utf8_lossy(reply)
                     ),
-                    Action::Continue => {}
+                    Action::Continue => assert!(
+                        !ligne
+                            .get(..4)
+                            .is_some_and(|verbe| verbe.eq_ignore_ascii_case(b"BDAT")),
+                        "un BDAT refusé laisse ses octets se lire : {:?}",
+                        String::from_utf8_lossy(&ligne)
+                    ),
                 }
             }
         }

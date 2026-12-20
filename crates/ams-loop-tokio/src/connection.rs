@@ -298,6 +298,17 @@ enum Etape {
     Chiffrement,
 }
 
+/// Ce qu'un `DATA` laisse derrière lui.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suite {
+    /// Le message est remis, et la conversation continue.
+    Remis,
+    /// Il ne l'est pas, et la conversation continue aussi.
+    NonRemis,
+    /// Il a été refusé AVANT SA FIN : la connexion se ferme.
+    Interrompue,
+}
+
 /// Sert une connexion jusqu'à sa fin.
 ///
 /// # Cette fonction ne connaît aucun protocole
@@ -939,10 +950,6 @@ where
             return Ok(Etape::Terminee);
         }
 
-        stream.write_all(tour.reply()).await?;
-        stream.flush().await?;
-        etat.faits.resume.commands = etat.faits.resume.commands.saturating_add(1);
-
         // On décale ce qui reste : plusieurs commandes peuvent tenir dans une
         // seule lecture, et les jeter obligerait le pair à les renvoyer.
         etat.lecture.copy_within(fin_ligne..etat.rempli, 0);
@@ -958,10 +965,31 @@ where
             (false, true) => GuardEvent::RefusedRecipient,
             (false, false) => GuardEvent::Command,
         };
-        if matches!(
+        // Compté AVANT de lire ce qui suit : un pair qui raccroche au milieu d'un
+        // morceau refusé a fait sa faute quand même.
+        let bride = matches!(
             service.guard.observe(source, evenement),
             Verdict::Throttled | Verdict::Banned { .. }
-        ) {
+        );
+        // **LES OCTETS D'UN `BDAT` REFUSÉ SE JETTENT AVANT LA RÉPONSE** (RFC 3030
+        // §2). À un pair bridé, on ne lit plus rien : la connexion se ferme.
+        if let Action::DiscardChunk { size } = action
+            && !bride
+            && !jeter_le_morceau(
+                stream,
+                &mut etat.lecture,
+                &mut etat.rempli,
+                size,
+                service.timeouts.data,
+            )
+            .await?
+        {
+            return Ok(Etape::Terminee);
+        }
+        stream.write_all(tour.reply()).await?;
+        stream.flush().await?;
+        etat.faits.resume.commands = etat.faits.resume.commands.saturating_add(1);
+        if bride {
             // Le pair a reçu sa réponse ; il apprend maintenant que le canal se
             // ferme. L'ordre compte : répondre d'abord, refuser ensuite.
             let refus = session.unavailable(&mut etat.sortie)?;
@@ -972,8 +1000,13 @@ where
         }
 
         match action {
-            Action::Continue => {}
+            // Un morceau refusé est déjà jeté.
+            Action::Continue | Action::DiscardChunk { .. } => {}
             Action::Close => return Ok(Etape::Terminee),
+            Action::HangUp => {
+                raccrocher(stream, service).await;
+                return Ok(Etape::Terminee);
+            }
             // La session ne peut pas répondre seule au `MAIL FROM:` : SPF veut
             // le DNS. On résout, on lui rend le verdict, et C'EST ELLE qui
             // compose la réponse — le vocabulaire de sortie reste clos.
@@ -991,10 +1024,15 @@ where
             // La session vient de poser son défi ; la ligne suivante y répond.
             Action::ReadAuthResponse => reponse_sasl_attendue = true,
             Action::ReceiveData => {
-                let remis =
-                    recevoir_message(stream, session, delivery, etat, service, source).await?;
-                if remis {
-                    etat.faits.resume.messages = etat.faits.resume.messages.saturating_add(1);
+                match recevoir_message(stream, session, delivery, etat, service, source).await? {
+                    Suite::Remis => {
+                        etat.faits.resume.messages = etat.faits.resume.messages.saturating_add(1);
+                    }
+                    Suite::NonRemis => {}
+                    Suite::Interrompue => {
+                        raccrocher(stream, service).await;
+                        return Ok(Etape::Terminee);
+                    }
                 }
             }
             Action::ReceiveChunk { size, last } => {
@@ -1318,7 +1356,15 @@ pub(crate) fn adresse_du_pair(source: Source) -> std::net::IpAddr {
     }
 }
 
-/// Lit le message jusqu'à sa fin, et rend `true` s'il a été remis.
+/// Lit le message jusqu'à sa fin, ou jusqu'à la faute qui le fait refuser.
+///
+/// # UNE FAUTE EN COURS DE MESSAGE FERME LA CONNEXION
+///
+/// Le refus part aussitôt, et le reste du message est encore en route. On n'en
+/// cherche pas la fin : [`Suite::Interrompue`] dit à l'appelant de raccrocher.
+///
+/// Un client qui avait d'autres messages à envoyer n'en perd aucun : celui-ci a
+/// reçu son code, et les suivants n'ont reçu aucun accord.
 async fn recevoir_message<S, P, D>(
     stream: &mut S,
     session: &mut SmtpSession<'_, P>,
@@ -1326,7 +1372,7 @@ async fn recevoir_message<S, P, D>(
     etat: &mut Etat<'_>,
     service: &Service<'_>,
     source: Source,
-) -> Result<bool, Error>
+) -> Result<Suite, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     P: Policy,
@@ -1350,7 +1396,7 @@ where
             if lus == 0 {
                 // Le pair a raccroché en plein message : rien n'est remis.
                 delivery.abort();
-                return Ok(false);
+                return Ok(Suite::NonRemis);
             }
             etat.rempli = lus;
         }
@@ -1388,7 +1434,87 @@ where
         }
     }
 
-    conclure_le_message(stream, session, delivery, etat, service, source, en_cours).await
+    let coupe = en_cours.refuse;
+    let remis =
+        conclure_le_message(stream, session, delivery, etat, service, source, en_cours).await?;
+    Ok(match (coupe, remis) {
+        (true, _) => Suite::Interrompue,
+        (false, true) => Suite::Remis,
+        (false, false) => Suite::NonRemis,
+    })
+}
+
+/// Le plus longtemps qu'on lise un pair à qui l'on a dit que c'était fini.
+///
+/// Bien moins que le délai de `DATA` : il n'y a plus de message à recevoir, il n'y
+/// a qu'une réponse à laisser lire.
+const RACCROCHAGE_MAX: Duration = Duration::from_secs(60);
+
+/// Dit au pair que c'est fini, puis jette ce qu'il envoie encore.
+///
+/// # POURQUOI LIRE CE QU'ON JETTE
+///
+/// Fermer une socket dont il reste des octets à lire fait partir un `RST`, et un
+/// `RST` efface chez le pair ce qu'il n'a pas encore lu — donc notre refus. Il
+/// croirait à une coupure, et renverrait le même message. On ferme notre sens,
+/// on lit jusqu'à ce qu'il ferme le sien.
+///
+/// # NI LONGTEMPS, NI SANS FIN
+///
+/// Un pair refusé peut continuer d'envoyer. On s'arrête à [`RACCROCHAGE_MAX`] EN
+/// TOUT — ou au délai de `DATA`, s'il est plus court — et à la taille du plus
+/// gros message accepté : c'est assez pour qui finissait le sien.
+///
+/// Rien ne se garde (C3), et une erreur ne change rien : on raccrochait.
+async fn raccrocher<S>(stream: &mut S, service: &Service<'_>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = timeout(service.timeouts.data.min(RACCROCHAGE_MAX), async {
+        stream.shutdown().await?;
+        let mut jete = [0_u8; 4096];
+        let mut reste = service.config.max_message_octets();
+        while reste > 0 {
+            let lus = stream.read(&mut jete).await?;
+            if lus == 0 {
+                break;
+            }
+            reste = reste.saturating_sub(lus as u64);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+}
+
+/// Jette **exactement** les octets d'un `BDAT` refusé. Ce qui suit est une
+/// commande, et reste dans le tampon.
+///
+/// Rend `false` si le pair a raccroché avant la fin : il n'y a plus personne à
+/// qui répondre.
+async fn jeter_le_morceau<S>(
+    stream: &mut S,
+    lecture: &mut [u8],
+    rempli: &mut usize,
+    size: u64,
+    delai: Duration,
+) -> Result<bool, Error>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut reste = size;
+    while reste > 0 {
+        if *rempli == 0 {
+            *rempli = lire(stream, lecture, delai).await?;
+            if *rempli == 0 {
+                return Ok(false);
+            }
+        }
+        let pris = usize::try_from(reste).unwrap_or(usize::MAX).min(*rempli);
+        lecture.copy_within(pris..*rempli, 0);
+        *rempli = rempli.saturating_sub(pris);
+        reste = reste.saturating_sub(pris as u64);
+    }
+    Ok(true)
 }
 
 /// Lit **exactement** les octets qu'un `BDAT` a annoncés (RFC 3030 §2).
@@ -2191,6 +2317,262 @@ mod tests {
         );
         assert_eq!(pair.to_string(), "[2001:db8::1]:1");
         assert_eq!(ecoute.to_string(), "[::1]:25");
+    }
+
+    // ── Un message refusé avant sa fin ──────────────────────────────────────
+
+    /// De quoi faire refuser un message en cours de route, et la réponse due.
+    ///
+    /// `borne` est la taille du plus gros message accepté.
+    fn refus_en_cours_de_route(borne: usize) -> [(&'static str, Vec<u8>, &'static str); 4] {
+        [
+            ("CR isolé", b"a\rb\r\n".to_vec(), "554 "),
+            ("ligne trop longue", [b'x'; 70_000].to_vec(), "500 "),
+            ("trop gros", b"0123456789\r\n".repeat(borne / 10), "552 "),
+            (
+                "trop de traces",
+                b"Received: from a by b\r\n".repeat(200),
+                "554 ",
+            ),
+        ]
+    }
+
+    /// **APRÈS UN REFUS EN COURS DE MESSAGE, LA CONNEXION SE FERME** : une seule
+    /// réponse, et plus rien n'est lu comme une commande.
+    #[tokio::test]
+    async fn un_message_refuse_avant_sa_fin_ferme_la_connexion() {
+        for (nom, faute, code) in refus_en_cours_de_route(4_096) {
+            let envoi = [
+                b"EHLO client.example\r\n\
+                  MAIL FROM:<moi@ailleurs.example>\r\n\
+                  RCPT TO:<jean@example.com>\r\n\
+                  DATA\r\n"
+                    .as_slice(),
+                &faute,
+                b"\r\nNOOP\r\n.\r\n\
+                  MAIL FROM:<moi@ailleurs.example>\r\n\
+                  RCPT TO:<marie@example.com>\r\n\
+                  DATA\r\n\
+                  Subject: suite\r\n\r\n.\r\n\
+                  QUIT\r\n",
+            ]
+            .concat();
+            let config = Config::new(b"mail.example.com", 100, 4_096, Limits::DEFAULT)
+                .expect("configurable");
+            let mut boite = Boite::default();
+            let (resultat, dit) = conversation_avec(config, &envoi, &mut boite).await;
+            let resume = resultat.expect("servie");
+
+            let (_, apres) = dit.split_once("354 ").expect("le message est attendu");
+            let reponses: Vec<&str> = apres.lines().skip(1).collect();
+            assert_eq!(reponses.len(), 1, "{nom} : {dit}");
+            assert!(reponses[0].starts_with(code), "{nom} : {dit}");
+            assert_eq!(resume.messages, 0, "{nom}");
+            assert_eq!(resume.commands, 4, "{nom}");
+            assert_eq!(boite.destinataires, [b"jean@example.com".to_vec()], "{nom}");
+            assert!(boite.abandonne && !boite.acheve, "{nom}");
+        }
+    }
+
+    /// **L'ÉMETTEUR LIT SON REFUS, MÊME S'IL FINIT D'ENVOYER D'ABORD.**
+    ///
+    /// Fermer en laissant des octets non lus fait partir un `RST`, qui efface
+    /// chez le pair la réponse qu'il n'a pas encore lue. Il croirait alors à une
+    /// coupure, et renverrait le même message. Une vraie socket, donc : un tuyau
+    /// en mémoire n'a pas de `RST`.
+    #[tokio::test]
+    async fn l_emetteur_lit_le_refus_avant_la_fermeture() {
+        use std::io::{Read as _, Write as _};
+        // Ce qu'on jette est borné par la taille d'un message : celui-ci tient.
+        const BORNE: u32 = 10 * 1024 * 1024;
+        for (nom, faute, code) in refus_en_cours_de_route(BORNE as usize) {
+            let ecoute = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("une écoute");
+            let adresse = ecoute.local_addr().expect("une adresse");
+            let client = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let mut flux = std::net::TcpStream::connect(adresse)?;
+                flux.write_all(
+                    b"EHLO client.example\r\n\
+                      MAIL FROM:<moi@ailleurs.example>\r\n\
+                      RCPT TO:<jean@example.com>\r\n\
+                      DATA\r\n",
+                )?;
+                flux.write_all(&faute)?;
+                // Bien plus que ce que les tampons du noyau retiennent.
+                let reste = b"la suite du message\r\n".repeat(50_000);
+                for _ in 0..8 {
+                    flux.write_all(&reste)?;
+                }
+                flux.write_all(b".\r\n")?;
+                std::thread::sleep(Duration::from_millis(50));
+                let mut dit = Vec::new();
+                flux.read_to_end(&mut dit)?;
+                Ok(dit)
+            });
+            let (mut serveur, _) = ecoute.accept().await.expect("une connexion");
+            let garde = garde_permissif();
+            let service = Service {
+                config: Config::new(b"mail.example.com", 100, BORNE.into(), Limits::DEFAULT)
+                    .expect("configurable"),
+                guard: &garde,
+                timeouts: Timeouts::default(),
+                tls: None,
+                spf: None,
+                dkim: None,
+                dmarc: None,
+                reports: None,
+            };
+            let mut boite = Boite::default();
+            let servi =
+                serve_connection(&mut serveur, &service, NotreDomaine, &mut boite, PAIR).await;
+            drop(serveur);
+            let dit = client.await.expect("le client");
+            let dit = dit.unwrap_or_else(|cause| panic!("{nom} : {cause}"));
+            let dit = String::from_utf8_lossy(&dit).into_owned();
+            assert!(servi.is_ok(), "{nom} : {servi:?}");
+            let derniere = dit.lines().last().unwrap_or_default();
+            assert!(derniere.starts_with(code), "{nom} : {dit}");
+        }
+    }
+
+    /// Un pair qui ne raccroche pas ne garde pas sa place pour autant.
+    #[tokio::test]
+    async fn un_pair_refuse_qui_ne_raccroche_pas_est_quitte() {
+        let (mut serveur, mut client) = tokio::io::duplex(4096);
+        client
+            .write_all(
+                b"EHLO client.example\r\n\
+                  MAIL FROM:<moi@ailleurs.example>\r\n\
+                  RCPT TO:<jean@example.com>\r\n\
+                  DATA\r\na\rb\r\n",
+            )
+            .await
+            .expect("écriture");
+        let garde = garde_permissif();
+        let service = Service {
+            config: config(),
+            guard: &garde,
+            timeouts: Timeouts {
+                data: Duration::from_millis(200),
+                ..Timeouts::default()
+            },
+            tls: None,
+            spf: None,
+            dkim: None,
+            dmarc: None,
+            reports: None,
+        };
+        let mut boite = Boite::default();
+        let debut = tokio::time::Instant::now();
+        let servi = serve_connection(&mut serveur, &service, NotreDomaine, &mut boite, PAIR).await;
+        assert!(servi.is_ok(), "{servi:?}");
+        assert!(debut.elapsed() >= Duration::from_millis(200));
+        assert!(debut.elapsed() < Duration::from_secs(60));
+        drop(client);
+    }
+
+    /// Un pair refusé qui envoie sans fin est quitté avant le délai : ce qu'on
+    /// jette de lui est borné.
+    #[tokio::test]
+    async fn un_pair_refuse_qui_envoie_sans_fin_est_quitte() {
+        for refus in [&b"DATA\r\na\rb\r\n"[..], b"BDAT x\r\n"] {
+            let (mut serveur, mut client) = tokio::io::duplex(4096);
+            let client = tokio::spawn(async move {
+                client
+                    .write_all(
+                        b"EHLO client.example\r\n\
+                          MAIL FROM:<moi@ailleurs.example>\r\n\
+                          RCPT TO:<jean@example.com>\r\n",
+                    )
+                    .await?;
+                client.write_all(refus).await?;
+                let mut envoyes = 0_usize;
+                while client.write_all(&[b'z'; 1024]).await.is_ok() {
+                    envoyes += 1024;
+                }
+                Ok::<usize, std::io::Error>(envoyes)
+            });
+            let garde = garde_permissif();
+            let service = Service {
+                config: Config::new(b"mail.example.com", 100, 100_000, Limits::DEFAULT)
+                    .expect("configurable"),
+                guard: &garde,
+                timeouts: Timeouts::default(),
+                tls: None,
+                spf: None,
+                dkim: None,
+                dmarc: None,
+                reports: None,
+            };
+            let mut boite = Boite::default();
+            let debut = tokio::time::Instant::now();
+            let servi =
+                serve_connection(&mut serveur, &service, NotreDomaine, &mut boite, PAIR).await;
+            drop(serveur);
+            assert!(servi.is_ok(), "{servi:?}");
+            assert!(debut.elapsed() < super::RACCROCHAGE_MAX);
+            let envoyes = client.await.expect("le client").expect("le dialogue");
+            assert!((90_000..300_000).contains(&envoyes), "{envoyes}");
+        }
+    }
+
+    /// **LE REFUS D'UN MORCEAU ATTEND SES OCTETS** (RFC 3030 §2), et un pair qui
+    /// raccroche avant la fin n'en reçoit pas.
+    #[tokio::test]
+    async fn le_refus_d_un_morceau_part_apres_ses_octets() {
+        use tokio::io::AsyncReadExt as _;
+        for entier in [true, false] {
+            let (mut serveur, mut client) = tokio::io::duplex(4096);
+            let client = tokio::spawn(async move {
+                client.write_all(b"BDAT 6\r\nNO").await?;
+                let mut dit = [0_u8; 512];
+                let mut lus = 0;
+                // La bannière, et rien d'autre.
+                while let Ok(un) = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    client.read(dit.get_mut(lus..).unwrap_or_default()),
+                )
+                .await
+                {
+                    lus += un?;
+                }
+                let avant = dit.get(..lus).unwrap_or_default().to_vec();
+                if entier {
+                    client.write_all(b"OP\r\nQUIT\r\n").await?;
+                }
+                client.shutdown().await?;
+                let mut apres = Vec::new();
+                client.read_to_end(&mut apres).await?;
+                Ok::<_, std::io::Error>((avant, apres))
+            });
+            let garde = garde_permissif();
+            let service = Service {
+                config: config(),
+                guard: &garde,
+                timeouts: Timeouts::default(),
+                tls: None,
+                spf: None,
+                dkim: None,
+                dmarc: None,
+                reports: None,
+            };
+            let mut boite = Boite::default();
+            let servi =
+                serve_connection(&mut serveur, &service, NotreDomaine, &mut boite, PAIR).await;
+            drop(serveur);
+            assert!(servi.is_ok(), "{servi:?}");
+            let (avant, apres) = client.await.expect("le client").expect("le dialogue");
+            let (avant, apres) = (
+                String::from_utf8_lossy(&avant),
+                String::from_utf8_lossy(&apres),
+            );
+            assert!(avant.starts_with("220 "), "{avant}");
+            assert_eq!(avant.lines().count(), 1, "{avant}");
+            let codes: Vec<&str> = apres.lines().filter_map(|ligne| ligne.get(..3)).collect();
+            let attendus: &[&str] = if entier { &["503", "221"] } else { &[] };
+            assert_eq!(codes, attendus, "{apres}");
+        }
     }
 
     // ── Le cas nominal ──────────────────────────────────────────────────────

@@ -2377,6 +2377,43 @@ fn une_soumission_ne_continue_pas_un_message_abandonne() {
     assert!(suite.boite.is_none(), "{}", suite.dit);
 }
 
+/// **UN CLIENT DU COMMERCE APPREND SON REFUS**, à travers TLS, même quand le
+/// message est refusé bien avant sa fin : `curl` rend le code du serveur, et non
+/// une coupure.
+#[test]
+fn curl_apprend_un_refus_en_cours_de_message() {
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("IGNORÉ : `curl` est absent — cet essai n'a RIEN éprouvé.");
+        return;
+    }
+    let banc = Banc::neuf("curl-refus");
+    let lettre = banc.atelier.0.join("lettre.eml");
+    let corps = "une ligne de la suite\r\n".repeat(200_000);
+    std::fs::write(
+        &lettre,
+        format!("From: <jean@example.com>\r\nSubject: a\r\n\r\nun \r isolé\r\n{corps}"),
+    )
+    .expect("écriture");
+    let sortie = Command::new("curl")
+        .args(["-s", "-v", "--insecure", "--ssl-reqd"])
+        .args(["-u", "jean:ouvre-toi"])
+        .args(["--mail-from", "jean@example.com"])
+        .args(["--mail-rcpt", "marie@example.com"])
+        .arg("-T")
+        .arg(&lettre)
+        .arg(format!("smtp://127.0.0.1:{}", banc.port))
+        .output()
+        .expect("curl s'exécute");
+    let dit = String::from_utf8_lossy(&sortie.stderr).into_owned();
+    assert!(!sortie.status.success(), "{dit}");
+    assert!(
+        dit.contains("< 554 5.6.0 Bare CR or LF in message data"),
+        "{dit}"
+    );
+    let boite = banc.atelier.0.join("boite").join("marie").join("new");
+    assert!(Banc::relever(&boite, None).is_none());
+}
+
 /// **UN MESSAGE RÉDUIT À TROIS CHAMPS SE SOUMET**, sans `Date:` ni `Message-ID:`,
 /// quelles que soient ses fins de ligne : `CRLF`, `LF` nus, ou les deux mêlés.
 ///

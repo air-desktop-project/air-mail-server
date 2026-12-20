@@ -211,6 +211,22 @@ pub enum Action {
         /// Ce morceau termine-t-il le message ?
         last: bool,
     },
+    /// Lire et **jeter exactement** `size` octets, PUIS émettre la réponse.
+    ///
+    /// C'est le sort d'un `BDAT` refusé : ses octets arrivent quand même, et §2
+    /// de RFC 3030 veut qu'ils soient acceptés et jetés avant que la réponse ne
+    /// parte. `size` ne dépasse jamais la borne d'un message.
+    DiscardChunk {
+        /// Le nombre d'octets à jeter, exactement.
+        size: u64,
+    },
+    /// Émettre la réponse, puis fermer **sans rien lire de plus comme une
+    /// commande**.
+    ///
+    /// Le pair envoie des octets dont on ne suit pas la longueur : celle d'un
+    /// `BDAT` est illisible, ou dépasse la borne d'un message. La session est
+    /// close.
+    HangUp,
     /// Fermer la connexion.
     Close,
 }
@@ -606,13 +622,19 @@ pub struct Turn<'b> {
 }
 
 impl<'b> Turn<'b> {
+    /// Le même tour, avec une autre suite.
+    fn avec(self, action: Action) -> Self {
+        Self { action, ..self }
+    }
+
     /// Les octets à émettre, tels quels.
     #[must_use]
     pub fn reply(&self) -> &'b [u8] {
         self.reply
     }
 
-    /// Ce qu'il faut faire **après** les avoir émis.
+    /// Ce qu'il faut faire **après** les avoir émis — **avant**, pour
+    /// [`Action::DiscardChunk`] seulement.
     #[must_use]
     pub fn action(&self) -> Action {
         self.action
@@ -1231,6 +1253,13 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
                 return self.on_parse_error(&SmtpError::UnknownVerb, out);
             }
             Ok(commande) => commande,
+            Err(cause) if est_bdat(line) => {
+                // Des octets suivent, et l'on ne sait pas combien.
+                let suite = self.raccrocher();
+                return self
+                    .on_parse_error(&cause, out)
+                    .map(|tour| tour.avec(suite));
+            }
             Err(cause) => return self.on_parse_error(&cause, out),
         };
 
@@ -2216,16 +2245,29 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
     /// est déjà connue des deux côtés. Le tour rend donc une réponse VIDE et
     /// [`Action::ReceiveChunk`], comme [`Action::CheckSender`] rend une réponse
     /// vide en attendant un verdict.
+    ///
+    /// # REFUSÉ, SES OCTETS ARRIVENT QUAND MÊME
+    ///
+    /// Le pair n'attend pas d'accord pour les envoyer. Les laisser se lire comme
+    /// des commandes ferait du contenu d'un message une suite de commandes : ils
+    /// se jettent ([`Action::DiscardChunk`]), ou la connexion se ferme
+    /// ([`Action::HangUp`]).
     fn on_bdat<'b>(&mut self, size: u64, last: bool, out: &'b mut [u8]) -> Result<Turn<'b>, Error> {
         let Phase::Transaction {
             recipients,
             chunked,
         } = self.phase
         else {
-            return self.refus(Code::BAD_SEQUENCE, b"Need MAIL and RCPT before BDAT", out);
+            let suite = self.suite_d_un_morceau_refuse(size);
+            return self
+                .refus(Code::BAD_SEQUENCE, b"Need MAIL and RCPT before BDAT", out)
+                .map(|tour| tour.avec(suite));
         };
         if recipients == 0 {
-            return self.refus(Code::BAD_SEQUENCE, b"Need RCPT before BDAT", out);
+            let suite = self.suite_d_un_morceau_refuse(size);
+            return self
+                .refus(Code::BAD_SEQUENCE, b"Need RCPT before BDAT", out)
+                .map(|tour| tour.avec(suite));
         }
         // Un récepteur NEUF au PREMIER morceau, et un seul : les suivants
         // continuent le même message, et le remettre à zéro entre deux morceaux
@@ -2235,14 +2277,18 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         }
         // **LA TAILLE SE REFUSE AVANT D'ÊTRE LUE.** Elle est annoncée : lire un
         // gibioctet pour le jeter ensuite ferait travailler la machine au
-        // rythme d'un pair qui n'a rien à livrer.
+        // rythme d'un pair qui n'a rien à livrer. Un morceau qui tient sous la
+        // borne, mais la franchit avec les précédents, se jette.
         if let Err(cause) = self.chunk.begin(size, last) {
             self.quitter_la_transaction();
             // **UN SEUL ENDROIT DÉCIDE DE CE QU'UNE FAUTE RÉPOND.** Refaire ici
             // le `match` de `refus_de_morceau` y ajouterait deux bras que rien
             // ne peut atteindre — `begin` ne rend que la borne franchie — et une
             // garde inatteignable n'est pas une garde.
-            return self.refus_de_morceau(cause, out);
+            let suite = self.suite_d_un_morceau_refuse(size);
+            return self
+                .refus_de_morceau(cause, out)
+                .map(|tour| tour.avec(suite));
         }
         self.phase = Phase::Chunk { recipients, last };
         // **UN TOUR SANS RÉPONSE**, comme celui qui diffère un verdict SPF : §2
@@ -2256,6 +2302,25 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
             peer_fault: false,
             refused_recipient: false,
         })
+    }
+
+    /// Que faire des `size` octets d'un `BDAT` refusé ?
+    ///
+    /// Sous la borne d'un message, les jeter coûte au plus ce qu'un message
+    /// accepté aurait coûté. Au-delà, on raccroche.
+    fn suite_d_un_morceau_refuse(&mut self, size: u64) -> Action {
+        if size <= self.config.max_message_octets() {
+            Action::DiscardChunk { size }
+        } else {
+            self.raccrocher()
+        }
+    }
+
+    /// Clôt la session sur un refus.
+    fn raccrocher(&mut self) -> Action {
+        self.quitter_la_transaction();
+        self.phase = Phase::Closed;
+        Action::HangUp
     }
 
     /// `STARTTLS` (RFC 3207 §4).
@@ -2750,6 +2815,14 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         tour.refused_recipient = true;
         Ok(tour)
     }
+}
+
+/// La ligne commence-t-elle par `BDAT` ? Elle n'a pas été comprise ; on ne
+/// regarde donc pas ce qui sépare le verbe de la suite.
+fn est_bdat(ligne: &[u8]) -> bool {
+    ligne
+        .get(..4)
+        .is_some_and(|verbe| verbe.eq_ignore_ascii_case(b"BDAT"))
 }
 
 /// La ligne est-elle un `XABOUT`, bien ou mal formé ?
@@ -3469,9 +3542,15 @@ mod tests {
     fn un_bdat_hors_transaction_est_refuse() {
         let mut session = acceptante();
         identifier(&mut session);
-        assert!(jouer(&mut session, b"BDAT 5\r\n").starts_with("503 5.5.0 Need MAIL and RCPT"));
+        let jeter = Action::DiscardChunk { size: 5 };
+        refuser(
+            &mut session,
+            b"BDAT 5\r\n",
+            "503 5.5.0 Need MAIL and RCPT",
+            jeter,
+        );
         assert!(jouer(&mut session, b"MAIL FROM:<joe@example.net>\r\n").starts_with("250"));
-        assert!(jouer(&mut session, b"BDAT 5\r\n").starts_with("503 5.5.0 Need RCPT"));
+        refuser(&mut session, b"BDAT 5\r\n", "503 5.5.0 Need RCPT", jeter);
     }
 
     /// **UN MESSAGE COMMENCÉ NE SURVIT PAS À SA TRANSACTION**, quelle que soit la
@@ -3511,10 +3590,68 @@ mod tests {
     fn un_morceau_plus_grand_que_le_message_permis_est_refuse() {
         let mut session = session_bornee(16);
         transaction(&mut session);
-        assert!(jouer(&mut session, b"BDAT 17 LAST\r\n").starts_with("552"));
+        // Ce qui tient sous la borne se jette ; au-delà, la session est close.
+        assert!(jouer(&mut session, b"BDAT 1\r\n").is_empty());
+        assert_eq!(morceau(&mut session, b"x"), b"x");
+        jouer_apres_morceau(&mut session);
+        refuser(
+            &mut session,
+            b"BDAT 16 LAST\r\n",
+            "552 ",
+            Action::DiscardChunk { size: 16 },
+        );
         // Et la transaction est quittée : le `BDAT` suivant n'a plus de
         // destinataire.
-        assert!(jouer(&mut session, b"BDAT 1 LAST\r\n").starts_with("503"));
+        refuser(
+            &mut session,
+            b"BDAT 0 LAST\r\n",
+            "503 ",
+            Action::DiscardChunk { size: 0 },
+        );
+        refuser(&mut session, b"BDAT 17 LAST\r\n", "503 ", Action::HangUp);
+        assert_eq!(
+            session.handle(b"NOOP\r\n", &mut [0_u8; 512]).err(),
+            Some(Error::SessionClosed)
+        );
+
+        let mut session = session_bornee(16);
+        transaction(&mut session);
+        refuser(&mut session, b"BDAT 17 LAST\r\n", "552 ", Action::HangUp);
+        assert!(!session.message_in_progress());
+    }
+
+    /// Joue un `BDAT` refusé : son code, ce qu'il advient de ses octets, et la
+    /// faute qu'il vaut au pair.
+    fn refuser(session: &mut SmtpSession<'_, Verdict>, ligne: &[u8], code: &str, suite: Action) {
+        let mut tampon = [0_u8; 512];
+        let tour = session.handle(ligne, &mut tampon).expect("réponse");
+        assert!(tour.reply().starts_with(code.as_bytes()), "{code}");
+        assert_eq!(tour.action(), suite);
+        assert!(tour.peer_fault());
+    }
+
+    /// **SANS TAILLE LISIBLE, ON NE SAIT PAS OÙ REPRENDRE** : la session se clôt.
+    #[test]
+    fn un_bdat_illisible_clot_la_session() {
+        for (ligne, code) in [
+            (&b"BDAT\r\n"[..], "501 "),
+            (b"BDAT x\r\n", "501 "),
+            (b"bdat 5 DERNIER\r\n", "501 "),
+            (b"BDAT 18446744073709551616\r\n", "501 "),
+            (b"BDAT 5\n\r\n", "500 "),
+        ] {
+            let mut session = acceptante();
+            transaction(&mut session);
+            refuser(&mut session, ligne, code, Action::HangUp);
+            assert_eq!(
+                session.handle(b"NOOP\r\n", &mut [0_u8; 512]).err(),
+                Some(Error::SessionClosed)
+            );
+        }
+        // Une autre commande mal formée n'annonce aucun octet.
+        let mut session = acceptante();
+        refuser(&mut session, b"NOOP\n\r\n", "500 ", Action::Continue);
+        refuser(&mut session, b"BDA\r\n", "500 ", Action::Continue);
     }
 
     /// **HORS D'UN MORCEAU, ON NE DONNE PAS D'OCTETS.**

@@ -689,9 +689,8 @@ where
     if !accepte {
         // Refusé avant d'avoir rien lu : c'est TOUT L'INTÉRÊT du littéral
         // synchronisant, et le client n'enverra rien. S'il n'était pas
-        // synchronisant, ses octets arrivent quand même — mais la session a
-        // déjà répondu, et le chemin ordinaire les lira comme des commandes.
-        // C'est le prix d'un `{n+}` refusé, et la RFC le prévoit ainsi.
+        // synchronisant, la session l'a ACCEPTÉ POUR LE JETER : ses octets se
+        // lisent ci-dessous, et le refus part ensuite.
         return Ok(false);
     }
     if append.synchronizing() {
