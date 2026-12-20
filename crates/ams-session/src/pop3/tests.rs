@@ -9,6 +9,8 @@ use ams_sasl::Credentials;
 const COMPTE: &[u8] = b"jean";
 /// Son mot de passe.
 const SECRET: &[u8] = b"ouvre-toi";
+/// Une adresse de ce compte.
+const ADRESSE: &[u8] = b"jean@example.com";
 
 /// Une politique qui connaît un compte.
 struct UnCompte {
@@ -25,7 +27,13 @@ impl Authenticator for UnCompte {
     }
 
     fn authenticate(&self, credentials: &Credentials<'_>) -> bool {
-        credentials.authentication_identity == COMPTE && credentials.password == SECRET
+        [COMPTE, ADRESSE].contains(&credentials.authentication_identity)
+            && credentials.password == SECRET
+    }
+
+    fn canonical_login(&self, _identity: &[u8], sortie: &mut [u8]) -> usize {
+        sortie[..COMPTE.len()].copy_from_slice(COMPTE);
+        COMPTE.len()
     }
 }
 
@@ -802,4 +810,19 @@ fn quand_rien_ne_s_ouvre_le_refus_est_temporaire_et_sans_faute() {
         assert_eq!(tour.action(), Action::Continue);
         assert!(!tour.peer_fault());
     }
+}
+
+/// **SOUS UNE ADRESSE, C'EST LA BOÎTE DU COMPTE QUI S'OUVRE** : `user()` est ce
+/// que la boucle cherche au magasin.
+#[test]
+fn un_compte_designe_par_son_adresse_ouvre_sa_boite() {
+    let mut session = session();
+    session.on_tls_established();
+    jouer(&mut session, b"USER jean@example.com\r\n");
+    let mut tampon = [0_u8; 512];
+    let tour = session
+        .handle(b"PASS ouvre-toi\r\n", &mut tampon)
+        .expect("réponse");
+    assert_eq!(tour.action(), Action::OpenMailbox);
+    assert_eq!(session.user(), COMPTE);
 }

@@ -1830,7 +1830,9 @@ fn un_compte_restreint_se_refuse_hors_de_ses_reseaux_comme_un_mauvais_mot_de_pas
     }
     let refus_scram = scram_smtp(port_smtp, "jean", b"autre");
     assert!(refus_scram.starts_with("535 "), "{refus_scram}");
-    assert_eq!(scram_smtp(port_smtp, "jean", b"ouvre-toi"), refus_scram);
+    for nom in ["jean", "jean@example.com", "Alertes@example.com"] {
+        assert_eq!(scram_smtp(port_smtp, nom, b"ouvre-toi"), refus_scram);
+    }
     let journal = serveur.journal();
     for preuve in ["pop3", "smtp"] {
         assert!(
@@ -1843,12 +1845,17 @@ fn un_compte_restreint_se_refuse_hors_de_ses_reseaux_comme_un_mauvais_mot_de_pas
     }
 
     regler(ams_config::AccessMode::Enforce, "127.0.0.1");
-    assert_eq!(ouvrir("jean", "ouvre-toi"), "+OK Mailbox open");
-    // Sous une adresse, le POP3 n'ouvre que l'authentification — sa boîte se
-    // cherche au nom tapé —, et c'est elle qu'on éprouve ici.
-    assert_ne!(ouvrir("Alertes@example.com", "ouvre-toi"), refus);
-    let ouverte = scram_smtp(port_smtp, "jean", b"ouvre-toi");
-    assert!(ouverte.starts_with("235 "), "{ouverte}");
+    // **SOUS N'IMPORTE LEQUEL DE SES NOMS, LE COMPTE OUVRE** — et lui seul.
+    for nom in ["jean", "jean@example.com", "Alertes@example.com"] {
+        assert_eq!(ouvrir(nom, "ouvre-toi"), "+OK Mailbox open", "{nom}");
+        let ouverte = scram_smtp(port_smtp, nom, b"ouvre-toi");
+        assert!(ouverte.starts_with("235 "), "{nom} : {ouverte}");
+    }
+    // Une adresse que `jean` n'a pas rend le sel de `jean`, et n'ouvre rien.
+    assert_eq!(
+        scram_smtp(port_smtp, "jean@ailleurs.example", b"ouvre-toi"),
+        refus_scram
+    );
 }
 
 /// **UNE AUTHENTIFICATION REFUSÉE SE DIT AU JOURNAL, SANS RECOPIER CE QU'UN

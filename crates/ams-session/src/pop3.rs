@@ -624,6 +624,14 @@ impl<A: Authenticator, M: Mailbox> Session<A, M> {
             password: secret,
         };
         if self.auth.authenticate(&identifiants) {
+            // **LA BOÎTE PORTE LE NOM DU COMPTE**, et non ce que le pair a tapé :
+            // sous une de ses adresses, il en chercherait une qui n'existe pas.
+            // La même canonisation qu'en SMTP et en IMAP.
+            let mut canonique = [0_u8; USER_MAX_OCTETS];
+            self.user_len = self
+                .auth
+                .canonical_login(identifiants.authentication_identity, &mut canonique);
+            self.user = canonique;
             self.phase = Phase::OpeningMailbox;
             // **RIEN N'EST RÉPONDU ICI**, et c'est tout le correctif : le sort
             // du `PASS` n'est pas encore connu. La boîte peut être verrouillée
