@@ -818,6 +818,7 @@ impl Delivery for MaildirDelivery {
 ///
 /// Le champ disparaît du message remis À TOUS, y compris à celui qui y figure :
 /// il sait déjà qu'il l'a reçu, et lui montrer la liste révélerait les autres.
+/// `Resent-Bcc:` aussi (§3.6.6) : il dit la même chose d'un message renvoyé.
 /// C'est mot pour mot ce que fait la porte HTTP, et les deux portes doivent dire
 /// la même chose.
 ///
@@ -839,7 +840,7 @@ fn sans_bcc_ni_resultats(entete: &[u8]) -> Option<Vec<u8>> {
     let mut sortie = vec![0_u8; entete.len().saturating_add(64)];
     let ecrits = ams_mime::write_header_fields(
         entete,
-        b"bcc authentication-results",
+        b"bcc resent-bcc authentication-results",
         true,
         &mut sortie,
         &bornes,
@@ -3053,6 +3054,28 @@ Le corps.\r\n";
                 assert!(ligne.len() <= 998, "{prologue}");
             }
         }
+    }
+
+    /// **LA COPIE CACHÉE D'UN RENVOI EST CACHÉE AUSSI** (§3.6.6 de RFC 5322), et
+    /// ses voisins restent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_resent_bcc_est_retire() {
+        let temporaire = Ephemere::nouveau();
+        let message = [
+            b"Resent-To: paul@ailleurs.test\r\nresent-bcc: cache@ailleurs.test,\r\n \
+              cache2@ailleurs.test\r\n"
+                .as_slice(),
+            MESSAGE,
+        ]
+        .concat();
+        let ecrit = soumettre(&temporaire.0, &message, true);
+        let texte = String::from_utf8_lossy(&ecrit).into_owned();
+        assert!(!texte.contains("cache"), "{texte}");
+        assert!(
+            texte.contains("Resent-To: paul@ailleurs.test\r\n"),
+            "{texte}"
+        );
+        assert_eq!(verifier(&ecrit, &enregistrement()), Ok(()));
     }
 
     /// **LES RÉSULTATS QU'UNE SOUMISSION APPORTE SONT RETIRÉS**, tous et quelle

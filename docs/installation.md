@@ -1035,7 +1035,8 @@ n'écrit qu'en son nom », que la remise vérifie sur chaque soumission
 authentifiée et qui, elle, n'a pas bougé. Un `From:` qui n'appartient pas au
 compte est refusé, et l'incident nommé. Depuis la 0.2.79, une soumission doit
 porter **un seul** `From:`, avec une seule adresse, et un en-tête d'au plus
-256 Kio ; `Sender:` et `Resent-*` sont transmis sans contrôle. Un nom d'affichage
+256 Kio ; `Sender:` et `Resent-*` sont transmis sans contrôle (`Resent-Bcc:`,
+comme `Bcc:`, est retiré). Un nom d'affichage
 qui contient une arobase se met entre guillemets
 (`"jean@d.test (bureau)" <jean@d.test>`), sauf s'il est l'adresse elle-même.
 

@@ -4748,7 +4748,9 @@ fn conclure(
 /// message remis — **à tous**, y compris à celui qui y figure : il sait déjà
 /// qu'il l'a reçu, et lui montrer la liste révélerait les autres.
 ///
-/// Rien d'autre ne change. L'en-tête se réécrit champ par champ, dans l'ordre où
+/// `Resent-Bcc:` aussi, qui dit la même chose d'un message renvoyé (§3.6.6).
+///
+/// Rien d'autre ne change ici. L'en-tête se réécrit champ par champ, dans l'ordre où
 /// il est venu, et le corps se recopie tel quel : un message que l'on remanierait
 /// davantage ne serait plus celui que l'expéditeur a signé.
 fn message_a_remettre(
@@ -4764,7 +4766,8 @@ fn message_a_remettre(
     // **LE TAMPON NE GRANDIT PAS, MAIS LA MARGE NE COÛTE RIEN** : on retire un
     // champ, et l'on réécrit les autres tels quels. Il meurt avec la requête.
     let mut remis = std::vec![0_u8; brut.len().saturating_add(64)];
-    let ecrits = ams_mime::write_header_fields(brut, b"bcc", true, &mut remis, bornes).ok()?;
+    let ecrits =
+        ams_mime::write_header_fields(brut, b"bcc resent-bcc", true, &mut remis, bornes).ok()?;
     remis.truncate(ecrits);
     remis.extend_from_slice(message.body());
     Some(remis)
