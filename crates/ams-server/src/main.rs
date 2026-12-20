@@ -3223,7 +3223,8 @@ impl ams_loop_tokio::Bounced for RapportsLocaux {
             Arc::clone(&self.comptes),
             Arc::clone(&self.incidents),
         );
-        remise.begin(None);
+        // EN TRANSIT : aucun compte ne soumet un rapport, et il ne s'émet pas.
+        remise.begin(None, ams_loop_tokio::Origin::Transit);
         if remise.add_recipient(recipient.as_bytes()).is_err() {
             return false;
         }

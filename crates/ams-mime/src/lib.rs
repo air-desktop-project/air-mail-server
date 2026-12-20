@@ -126,5 +126,6 @@ pub use structure::{
     STRUCTURE_PARTS_MAX, StructureStep, write_body_structure,
 };
 pub use submission::{
-    Missing, SUBMISSION_FIELDS_MAX, UNIQUE_MAX, missing_submission_fields, write_submission_fields,
+    AuthorFault, Missing, SUBMISSION_FIELDS_MAX, UNIQUE_MAX, missing_submission_fields,
+    submission_author, write_submission_fields,
 };

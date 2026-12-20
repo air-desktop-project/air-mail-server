@@ -114,14 +114,14 @@ mod tlsreports;
 // Les types de RFC 3461 traversent cette caisse SANS CHANGER DE FORME : ce que
 // la session écrit sur le fil est ce que la file a lu dans l'enveloppe, et un
 // type de plus n'ajouterait qu'une occasion de les traduire de travers.
-pub use ams_session::{ClientDsn, ClientReport};
+pub use ams_session::{ClientDsn, ClientReport, SubmissionFault};
 pub use asl::{Annuaire as AnnuaireAsl, Attache as AttacheAsl, Etat as EtatAsl};
 pub use certificat::Certificat;
 pub use connection::{
     DkimTally, DmarcTally, Outcome, Service, Summary, Timeouts, TlsMode, serve_connection,
     serve_connection_from, serve_connection_with,
 };
-pub use delivery::{Delivery, DeliveryFailure};
+pub use delivery::{Delivery, DeliveryFailure, Origin};
 pub use dkim::{
     DkimChecker, DkimResult, DkimSigner, DkimStream, DkimVerdict, PublicationDkim, Urandom,
     publication_dkim, replier_la_signature,

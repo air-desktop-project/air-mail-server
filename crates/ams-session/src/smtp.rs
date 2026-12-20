@@ -416,6 +416,12 @@ fn statut_de(code: Code, texte: &[u8]) -> Option<Status> {
         b"Relay access denied"
         | b"Helo command requires a fully-qualified hostname"
         | b"Message rejected"
+        | b"Message rejected: no From header field"
+        | b"Message rejected: more than one From header field"
+        | b"Message rejected: From must hold exactly one address"
+        | b"Message rejected: sender address not allowed for this account"
+        | b"Message rejected: message header too long"
+        | b"Message rejected: message header not readable"
         | b"Encryption required for authentication"
         | b"Authentication credentials invalid" => Some(Status::POLICY),
         // **DEUX CODES DISTINCTS, ET C'EST L'ÉMETTEUR QUI EN PROFITE** : le
@@ -548,8 +554,46 @@ pub enum DataOutcome {
     /// échouée » l'enverrait chercher la faute là où elle n'est pas. RFC 7489
     /// §10.3 veut un `550 5.7.1`, et c'est ce qu'on répond.
     RejectedByPolicy,
+    /// Refusé parce que cette SOUMISSION n'est pas en règle.
+    ///
+    /// Le déposant s'est authentifié : on lui dit laquelle des règles, pour qu'il
+    /// corrige son message.
+    RejectedSubmission(SubmissionFault),
     /// Refusé **pour l'instant** : le pair doit réessayer.
     RejectedTemporary,
+}
+
+/// Ce qui empêche de prendre en charge un message soumis.
+///
+/// **LE MOTIF DIT LA RÈGLE, ET NE CITE RIEN DU MESSAGE.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionFault {
+    /// Aucun champ `From:`.
+    MissingAuthor,
+    /// Plusieurs champs `From:`.
+    RepeatedAuthor,
+    /// Un `From:` d'où ne se lit pas une seule adresse.
+    UnreadableAuthor,
+    /// Une adresse que ce compte n'a pas le droit d'affirmer.
+    NotEntitled,
+    /// Un bloc d'en-tête trop long.
+    HeaderTooLong,
+    /// Un bloc d'en-tête illisible.
+    UnreadableHeader,
+}
+
+impl SubmissionFault {
+    /// Ce qu'on répond au déposant.
+    const fn texte(self) -> &'static [u8] {
+        match self {
+            Self::MissingAuthor => b"Message rejected: no From header field",
+            Self::RepeatedAuthor => b"Message rejected: more than one From header field",
+            Self::UnreadableAuthor => b"Message rejected: From must hold exactly one address",
+            Self::NotEntitled => b"Message rejected: sender address not allowed for this account",
+            Self::HeaderTooLong => b"Message rejected: message header too long",
+            Self::UnreadableHeader => b"Message rejected: message header not readable",
+        }
+    }
 }
 
 /// Une réponse à émettre, et ce qu'il faut faire ensuite.
@@ -948,6 +992,9 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
                 b"Message rejected: sender domain policy (DMARC)",
                 out,
             ),
+            DataOutcome::RejectedSubmission(faute) => {
+                self.simple(Code::TRANSACTION_FAILED, faute.texte(), out)
+            }
             DataOutcome::RejectedTemporary => self.simple(
                 Code::LOCAL_ERROR,
                 b"Message not accepted, try again later",
@@ -1112,6 +1159,22 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
     #[must_use]
     pub fn is_encrypted(&self) -> bool {
         self.tls
+    }
+
+    /// Un message commencé par `BDAT` attend-il encore la suite ?
+    ///
+    /// **FAUX DÈS QUE LA TRANSACTION EST QUITTÉE**, par quelque commande que ce
+    /// soit. L'appelant qui tient une remise ouverte l'abandonne alors : la
+    /// garder lui ferait continuer, au message suivant, celui d'une autre
+    /// transaction — d'autres destinataires, et peut-être un autre déposant.
+    #[must_use]
+    pub const fn message_in_progress(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Transaction { chunked: true, .. }
+                | Phase::Chunk { .. }
+                | Phase::ChunkFailed { .. }
+        )
     }
 
     /// Le pair est-il authentifié ?
@@ -2701,7 +2764,7 @@ fn est_xabout(ligne: &[u8]) -> bool {
 mod tests {
     use super::{
         Action, ChunkEvent, Code, DataFault, DataOutcome, HOPS_MAX, SenderDomain, SmtpSession,
-        Status,
+        Status, SubmissionFault,
     };
     use crate::{Capabilities, Config, Error, Policy, RecipientVerdict, SenderPolicy};
     use ams_proto_smtp::{ClientId, DataEvent, Error as SmtpError, Limits, Path};
@@ -3411,6 +3474,38 @@ mod tests {
         assert!(jouer(&mut session, b"BDAT 5\r\n").starts_with("503 5.5.0 Need RCPT"));
     }
 
+    /// **UN MESSAGE COMMENCÉ NE SURVIT PAS À SA TRANSACTION**, quelle que soit la
+    /// commande qui la quitte.
+    #[test]
+    fn un_message_commence_ne_survit_pas_a_sa_transaction() {
+        for abandon in [
+            &b"RSET\r\n"[..],
+            b"EHLO client.example.net\r\n",
+            b"QUIT\r\n",
+        ] {
+            let mut session = acceptante();
+            transaction(&mut session);
+            assert!(!session.message_in_progress(), "rien n'est commencé");
+            assert!(jouer(&mut session, b"BDAT 4\r\n").is_empty());
+            assert!(session.message_in_progress());
+            assert_eq!(morceau(&mut session, b"abcd"), b"abcd");
+            jouer_apres_morceau(&mut session);
+            assert!(session.message_in_progress(), "la suite est attendue");
+            jouer(&mut session, abandon);
+            assert!(!session.message_in_progress());
+        }
+
+        // Un morceau refusé se consomme jusqu'au bout, puis la transaction est
+        // quittée.
+        let mut session = acceptante();
+        transaction(&mut session);
+        assert!(jouer(&mut session, b"BDAT 3\r\n").is_empty());
+        morceau(&mut session, b"a\nb");
+        assert!(session.message_in_progress());
+        jouer_apres_morceau(&mut session);
+        assert!(!session.message_in_progress());
+    }
+
     /// **LA TAILLE SE REFUSE À L'ANNONCE**, avant d'avoir lu un octet.
     #[test]
     fn un_morceau_plus_grand_que_le_message_permis_est_refuse() {
@@ -3770,6 +3865,30 @@ mod tests {
             (
                 DataOutcome::RejectedTemporary,
                 "451 4.3.2 Message not accepted, try again later\r\n",
+            ),
+            (
+                DataOutcome::RejectedSubmission(SubmissionFault::MissingAuthor),
+                "554 5.7.1 Message rejected: no From header field\r\n",
+            ),
+            (
+                DataOutcome::RejectedSubmission(SubmissionFault::RepeatedAuthor),
+                "554 5.7.1 Message rejected: more than one From header field\r\n",
+            ),
+            (
+                DataOutcome::RejectedSubmission(SubmissionFault::UnreadableAuthor),
+                "554 5.7.1 Message rejected: From must hold exactly one address\r\n",
+            ),
+            (
+                DataOutcome::RejectedSubmission(SubmissionFault::NotEntitled),
+                "554 5.7.1 Message rejected: sender address not allowed for this account\r\n",
+            ),
+            (
+                DataOutcome::RejectedSubmission(SubmissionFault::HeaderTooLong),
+                "554 5.7.1 Message rejected: message header too long\r\n",
+            ),
+            (
+                DataOutcome::RejectedSubmission(SubmissionFault::UnreadableHeader),
+                "554 5.7.1 Message rejected: message header not readable\r\n",
             ),
         ] {
             let mut session = acceptante();

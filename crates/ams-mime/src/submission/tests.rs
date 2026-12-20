@@ -1,5 +1,6 @@
 use super::{
-    Missing, SUBMISSION_FIELDS_MAX, UNIQUE_MAX, missing_submission_fields, write_submission_fields,
+    AuthorFault, Missing, SUBMISSION_FIELDS_MAX, UNIQUE_MAX, missing_submission_fields,
+    submission_author, write_submission_fields,
 };
 use crate::limits::Limits;
 use crate::message::Message;
@@ -167,5 +168,46 @@ fn un_tampon_trop_court_le_dit() {
     assert!(
         write_submission_fields(&mut place, manquants, u64::MAX, &unique, &domaine).is_ok(),
         "la borne annoncée ne couvre pas le pire cas"
+    );
+}
+
+/// **UN AUTEUR, UN SEUL, ET LE NOM QUI L'ACCOMPAGNE N'EN MONTRE PAS UN AUTRE.**
+#[test]
+fn l_auteur_d_une_soumission_est_unique_et_sans_ambiguite() {
+    let auteur = |entete: &str| {
+        let brut = std::format!("{entete}\r\n\r\n");
+        let message = Message::parse(brut.as_bytes(), &Limits::DEFAULT).expect("lisible");
+        submission_author(&message).map(|vu| std::string::String::from_utf8_lossy(vu).into_owned())
+    };
+    for admis in [
+        "From: jean@d.test",
+        "From: <jean@d.test>",
+        "From: Releve ARC <jean@d.test>",
+        "From:\r\n Jean\r\n <jean@d.test>",
+        // Le nom est l'adresse, à la casse près.
+        "From: jean@d.test <jean@d.test>",
+        "From: Jean@D.Test\r\n <jean@d.test>",
+        // Entre guillemets ou en commentaire, c'est du texte.
+        "From: \"marie@d.test\" <jean@d.test>",
+        "From: Jean (marie@d.test) <jean@d.test>",
+        "From: =?utf-8?q?Jean?= <jean@d.test>",
+    ] {
+        assert_eq!(auteur(admis).as_deref(), Ok("jean@d.test"), "{admis}");
+    }
+    for refuse in [
+        "From: marie@d.test <jean@d.test>",
+        "From: Marie marie@d.test <jean@d.test>",
+        "From: jean@d.test bureau <jean@d.test>",
+        "From: \"Marie\" @ <jean@d.test>",
+        "From: jean@d.test, marie@d.test",
+        "From: personne",
+        "From:",
+    ] {
+        assert_eq!(auteur(refuse), Err(AuthorFault::Unreadable), "{refuse}");
+    }
+    assert_eq!(auteur("Sender: jean@d.test"), Err(AuthorFault::Missing));
+    assert_eq!(
+        auteur("From: jean@d.test\r\nFROM: jean@d.test"),
+        Err(AuthorFault::Repeated)
     );
 }

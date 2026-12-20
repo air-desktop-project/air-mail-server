@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStringExt as _;
 use std::sync::Arc;
 
-use ams_loop_tokio::{Delivery, DeliveryFailure, DkimSigner, Spool};
+use ams_auth::Pass;
+use ams_loop_tokio::{Delivery, DeliveryFailure, DkimSigner, Origin, Spool};
 use ams_store::{Incoming, Maildir};
 
 /// Les boîtes du serveur, une par compte, partagées par toutes les connexions.
@@ -301,12 +302,6 @@ pub struct MaildirDelivery {
     retour: Option<String>,
     /// Les destinataires qui ne sont pas d'ici.
     sortants: Vec<String>,
-    /// Le compte qui s'est authentifié — voir [`Delivery::submitter`].
-    ///
-    /// **`None` INTERDIT D'ÉMETTRE AU NOM DE QUI QUE CE SOIT.** Une transaction
-    /// anonyme ne met rien en file de toute façon ; ce champ dit, pour celles
-    /// qui le font, quelle adresse le déposant a le droit d'affirmer.
-    compte: Option<String>,
     /// De quoi signer ce qui sort (RFC 6376), quand une clé est nommée.
     dkim: Option<DkimSigner>,
     /// Les domaines dont on tient la zone, donc ceux pour lesquels on peut
@@ -362,22 +357,27 @@ pub struct MaildirDelivery {
     /// Remis à faux par [`Delivery::begin`] : un second message sur la même
     /// connexion n'hérite pas du verdict du premier.
     ecarte: bool,
-    /// Le bloc d'en-tête du DÉPOSANT, retenu tant qu'il n'est pas complet.
+    /// Le passage obligé du message : sans ce qu'il délivre, rien ne s'écrit.
     ///
-    /// # POURQUOI ON LE RETIENT, ALORS QUE TOUT LE RESTE S'ÉCRIT AU FIL DE L'EAU
+    /// # UNE SOUMISSION N'ATTEINT RIEN AVANT D'ÊTRE CONTRÔLÉE
     ///
-    /// Le `Bcc:` d'une soumission doit disparaître du message remis (§3.6.3 de
-    /// RFC 5322), et l'on ne peut retirer un champ qu'après avoir vu l'en-tête
-    /// ENTIER — le champ peut être n'importe où. Tamponner le message entier
-    /// coûterait sa taille par connexion, ce que C3 interdit ; tamponner le seul
-    /// BLOC D'EN-TÊTE coûte au plus `max_header_octets`, et n'ajoute aucune
-    /// écriture disque.
+    /// Ni une boîte, ni la file. Son bloc d'en-tête y est retenu — au plus
+    /// [`ams_auth::HEADER_MAX`] octets (C3) — jusqu'à ce que son auteur soit
+    /// contrôlé ; les fonctions qui écrivent et qui déposent EXIGENT le
+    /// [`ams_auth::Pass`] qu'il rend alors. L'oublier ne se compile pas.
     ///
-    /// **`None` VEUT DIRE « ON N'Y TOUCHE PAS »**, et c'est le cas le plus
-    /// courant : un message en TRANSIT s'écrit tel qu'il est venu. Retoucher
-    /// l'en-tête d'un message qu'on n'a pas soumis casserait la signature DKIM de
-    /// son expéditeur, et ce n'est pas notre affaire.
-    entetes: Option<Vec<u8>>,
+    /// Un message en TRANSIT le traverse sans être retenu ni touché : retoucher
+    /// l'en-tête d'un message qu'on n'a pas soumis casserait la signature DKIM
+    /// de son expéditeur.
+    passage: ams_auth::Gate,
+    /// Ce qui ne vaut que pour la remise finale, reçu avant le contrôle.
+    ///
+    /// Le `Return-Path:` de la boucle, et rien d'autre : il attend ici que la
+    /// soumission soit contrôlée, comme le reste.
+    final_retenu: Vec<u8>,
+    /// Pourquoi la transaction a échoué, pour que le registre dise ce que le
+    /// pair a reçu.
+    echec: Option<DeliveryFailure>,
     /// Ce qui rate, compté et dit — PARTAGÉ par toutes les connexions.
     ///
     /// Voir [`crate::incidents`] : une remise qui échouait rendait un `451` et
@@ -419,7 +419,6 @@ impl MaildirDelivery {
             file: None,
             retour: None,
             sortants: Vec::new(),
-            compte: None,
             dkim: None,
             domaines: Arc::new(Vec::new()),
             corps: Vec::new(),
@@ -433,7 +432,9 @@ impl MaildirDelivery {
             envid: String::new(),
             rapports: Vec::new(),
             ecarte: false,
-            entetes: None,
+            passage: ams_auth::Gate::default(),
+            final_retenu: Vec::new(),
+            echec: None,
             incidents,
             delegations: None,
             reveil: None,
@@ -481,14 +482,26 @@ impl MaildirDelivery {
     }
 
     /// Une transaction consignée ACCEPTÉE que la remise n'a pas conclue.
-    fn consigner_l_abandon(&self, lien: Option<([u8; 16], u32)>, raison: &str) {
+    ///
+    /// **LA RAISON DIT AUSSI CE QUE LE PAIR A REÇU** : le constat déjà écrit porte
+    /// « acceptée », et c'est cet enregistrement-ci qui le corrige.
+    fn consigner_l_abandon(
+        &self,
+        lien: Option<([u8; 16], u32)>,
+        raison: &str,
+        cause: DeliveryFailure,
+    ) {
+        let rendu = match cause {
+            DeliveryFailure::Permanent | DeliveryFailure::Submission(_) => "refus définitif",
+            DeliveryFailure::Temporary => "refus temporaire",
+        };
         if let Some((session, numero)) = lien {
             let _ = self.consigner(&ams_config::registre::Enregistrement::Abandon(
                 ams_config::registre::Abandon {
                     session,
                     numero,
                     quand: Self::maintenant().saturating_mul(1000),
-                    raison: String::from(raison),
+                    raison: format!("{raison} — {rendu}"),
                 },
             ));
         }
@@ -577,19 +590,23 @@ impl MaildirDelivery {
 }
 
 impl Delivery for MaildirDelivery {
-    fn begin(&mut self, return_path: Option<&[u8]>) {
-        // Une transaction n'hérite RIEN de la précédente, pas même un en-tête à
-        // moitié lu : `submitter` rouvrira la rétention si celle-ci en est une.
-        self.entetes = None;
+    fn begin(&mut self, return_path: Option<&[u8]>, origin: Origin<'_>) {
+        // **C'EST ICI, ET NULLE PART AILLEURS, QU'UNE SOUMISSION SE RECONNAÎT.**
+        // L'identité repart de ce que l'appelant dit de CETTE transaction : un
+        // `AUTH` puis un `RSET` ne font pas écrire le message suivant au nom du
+        // précédent.
+        self.passage = match origin {
+            Origin::Transit => ams_auth::Gate::transit(),
+            Origin::Submission(compte) => {
+                ams_auth::Gate::submission(String::from_utf8_lossy(compte).into_owned())
+            }
+        };
+        self.final_retenu.clear();
+        self.echec = None;
         // Une nouvelle transaction n'hérite RIEN de la précédente : ni son
         // chemin de retour, ni ses sortants, ni son corps. Sans cela, un second
         // message émis sur la même connexion partirait à qui l'avait précédé.
         self.retour = return_path.map(|octets| String::from_utf8_lossy(octets).into_owned());
-        // **L'IDENTITÉ AUSSI REPART DE RIEN**, et la boucle la repose juste
-        // après si le pair est authentifié. La garder ferait émettre le message
-        // suivant au nom du compte du précédent — sur la même connexion, un
-        // `AUTH` puis un `RSET` suffiraient.
-        self.compte = None;
         self.sortants.clear();
         self.corps.clear();
         self.envid.clear();
@@ -603,27 +620,17 @@ impl Delivery for MaildirDelivery {
         self.routes.clear();
     }
 
-    fn submitter(&mut self, login: &[u8]) {
-        self.compte = Some(String::from_utf8_lossy(login).into_owned());
-        // **C'EST ICI, ET NULLE PART AILLEURS, QU'UNE SOUMISSION SE RECONNAÎT.**
-        // La boucle n'appelle ceci que pour un pair AUTHENTIFIÉ — c'est le `SA`
-        // d'`ESMTPSA` dans la trace. Un message en transit ne passe pas par là, et
-        // son en-tête ne sera donc pas retenu ni retouché.
-        self.entetes = Some(Vec::new());
-    }
-
     fn reserve_trace(&mut self, combien: usize) {
         self.trace = combien;
         // **LA PLACE DU CHAMP `DKIM-Signature:` SE DEMANDE ICI**, avec celle de
         // l'`Authentication-Results` et pour la même raison : le premier octet
         // du message n'est pas encore écrit, et le condensat du corps n'existera
-        // qu'à la fin. La boucle appelle `submitter` AVANT `reserve_trace`, si
-        // bien qu'on sait déjà si le pair s'est authentifié.
+        // qu'à la fin. `begin` a déjà dit si un compte soumet ce message.
         //
         // **ON NE SIGNE QU'UNE SOUMISSION**, et seulement si une clé existe :
         // signer du courrier en transit apposerait notre nom sur ce qu'un autre
         // a écrit.
-        self.reserve_dkim = if self.compte.is_some() && self.dkim.is_some() {
+        self.reserve_dkim = if self.passage.is_submission() && self.dkim.is_some() {
             ams_dkim::SIGNATURE_FIELD_MAX
         } else {
             0
@@ -712,76 +719,22 @@ impl Delivery for MaildirDelivery {
     }
 
     fn append(&mut self, chunk: &[u8]) -> Result<(), DeliveryFailure> {
-        let Some(mut retenus) = self.entetes.take() else {
-            // L'en-tête est déjà passé : tout ce qui suit est du corps.
-            return self.ecrire_le_corps(chunk);
-        };
-        retenus.extend_from_slice(chunk);
-        let Some(fin) = fin_de_l_entete(&retenus) else {
-            // **UN EN-TÊTE QUI NE FINIT PAS N'EST PAS RETENU SANS FIN** (C3). Au
-            // delà de la borne, on renonce à le retoucher et l'on écrit ce qu'on
-            // a : le message est de toute façon illisible pour un analyseur, et
-            // le refuser ici priverait le déposant d'une réponse claire — la
-            // session la lui donnera.
-            if retenus.len() > ams_mime::Limits::DEFAULT.max_header_octets {
-                return self.ecrire(&retenus);
+        // **LE PASSAGE EST PRIS, PUIS RENDU** : le contrôle a besoin de `self`.
+        // Ce qui reste entre-temps est le défaut, un passage FERMÉ.
+        let mut passage = core::mem::take(&mut self.passage);
+        let vu = passage.admit(chunk, |compte, auteur| {
+            self.ecrit_bien_en_son_nom(compte, auteur)
+        });
+        self.passage = passage;
+        match vu {
+            Ok(ams_auth::Step::Waiting) => Ok(()),
+            Ok(ams_auth::Step::Through { pass, octets }) => self.ecrire_le_corps(pass, octets),
+            Ok(ams_auth::Step::Opened { pass, header, body }) => {
+                self.ecrire_l_entete(pass, &header)?;
+                self.ecrire_le_corps(pass, body)
             }
-            self.entetes = Some(retenus);
-            return Ok(());
-        };
-        // Ce qui suit la ligne vide est le corps : il se recopie tel quel. Un
-        // message qu'on remanierait davantage ne serait plus celui que
-        // l'expéditeur a signé.
-        let (entete, corps) = retenus.split_at(fin);
-        // ── UN COMPTE N'ÉCRIT QU'EN SON NOM, MÊME SANS SORTIR (RFC 6409 §6.1) ─
-        //
-        // **ICI, ET NON DANS `deposer_les_sortants`.** Cette vérification y
-        // vivait, et n'y voyait donc que ce qui part : mesuré le 2026-09-06, un
-        // compte authentifié écrivait au nom d'un collègue tant que le message
-        // restait dans une boîte d'ici — `250` en SMTP là où la porte HTTP
-        // rendait `400` pour le même message.
-        //
-        // **ET NON DANS `finish` NON PLUS** : `self.corps` ne se remplit que
-        // pour les sortants, précisément parce que retenir en mémoire tout
-        // message entrant est ce que C3 interdit. L'en-tête, lui, est déjà
-        // retenu — il est là, complet, et le `From:` n'est nulle part ailleurs.
-        //
-        // **ELLE NE VAUT QUE POUR UN DÉPOSANT AUTHENTIFIÉ** : sans ce garde-fou,
-        // tout courrier venu du monde serait refusé, `ecrit_bien_en_son_nom`
-        // rendant `false` faute de compte.
-        if self.compte.is_some() {
-            let bornes = ams_mime::Limits::DEFAULT;
-            // L'en-tête se relit seul : c'est un message dont le corps est vide.
-            let Ok(entier) = ams_mime::Message::parse(entete, &bornes) else {
-                return Err(DeliveryFailure::Permanent);
-            };
-            // Un `MAIL FROM:<>` authentifié ne route vers personne, et se refuse
-            // comme n'importe quelle autre adresse d'autrui.
-            let retour = self.retour.clone().unwrap_or_default();
-            if !self.ecrit_bien_en_son_nom(&entier, &retour) {
-                // **LE SEUL ÉCHEC VENU DU PAIR QU'ON DISE**, et c'est parce que
-                // ce pair-là s'est AUTHENTIFIÉ : l'exploitant connaît le compte,
-                // et peut le suspendre. Les refus anonymes, eux, donneraient la
-                // plume du journal à qui la demande.
-                self.incident(crate::incidents::Cause::Usurpation);
-                return Err(DeliveryFailure::Permanent);
-            }
+            Err(refus) => Err(self.refuser(refus)),
         }
-        let sans_bcc = sans_le_bcc(entete);
-        let corps = corps.to_vec();
-        // **ON RETIENT L'EN-TÊTE TEL QU'ON L'ÉCRIT**, `Bcc:` déjà retiré : signer
-        // celui que le pair a envoyé produirait une signature qui échoue chez
-        // tout le monde, puisque ce n'est pas celui qui part. Il est borné par
-        // `max_header_octets`, vérifié plus haut.
-        if self.reserve_dkim > 0 {
-            self.entete_signe.clear();
-            self.entete_signe.extend_from_slice(&sans_bcc);
-            // Le condensat du corps s'ouvre ICI et se nourrit à chaque morceau :
-            // rien du corps n'est jamais retenu.
-            self.hacheur = Some(ams_dkim::BodyHasher::new(ams_dkim::Canon::Relaxed, None));
-        }
-        self.ecrire(&sans_bcc)?;
-        self.ecrire_le_corps(&corps)
     }
 
     /// **LE `Return-Path:` NE SUIT PAS CE QU'ON RELAIE** (RFC 5321 §4.4).
@@ -791,24 +744,112 @@ impl Delivery for MaildirDelivery {
     /// il posera le sien à la remise : le message arriverait avec deux, et le
     /// nôtre serait le périmé des deux.
     fn append_final(&mut self, chunk: &[u8]) -> Result<(), DeliveryFailure> {
-        if self
-            .arrivees
-            .iter_mut()
-            .any(|(_, arrivee)| arrivee.write(chunk).is_err())
-        {
-            self.incident(crate::incidents::Cause::Ecriture);
-            return Err(DeliveryFailure::Temporary);
+        match self.passage.pass() {
+            Some(pass) => self.ecrire_aux_boites(pass, chunk),
+            // **UNE SOUMISSION PAS ENCORE CONTRÔLÉE N'ÉCRIT RIEN**, pas même
+            // ceci : ce qui attend s'écrira en tête, avec l'en-tête.
+            None => {
+                self.final_retenu.extend_from_slice(chunk);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn finish(&mut self) -> Result<(), DeliveryFailure> {
-        // **CE QU'ON RETIENT ENCORE DOIT PARTIR.** Un message sans ligne vide
-        // n'a pas d'en-tête au sens de §2.1, donc rien qu'on sache retirer sans
-        // risque : on l'écrit tel qu'il est venu plutôt que de le perdre.
-        if let Some(retenus) = self.entetes.take() {
-            self.ecrire(&retenus)?;
+        let issue = self.conclure();
+        // **LA TRANSACTION EST FINIE, LE PASSAGE SE REFERME** : rien ne s'écrit
+        // plus avant le prochain `begin`.
+        self.passage = ams_auth::Gate::default();
+        self.echec = issue.err();
+        issue
+    }
+
+    fn abort(&mut self) {
+        for (_, arrivee) in core::mem::take(&mut self.arrivees) {
+            arrivee.abort();
         }
+        // RIEN N'EST ENCORE EN FILE : le dépôt n'a lieu qu'au `finish`. Il n'y a
+        // donc qu'à oublier ce qu'on avait rassemblé.
+        self.sortants.clear();
+        self.corps.clear();
+        self.passage = ams_auth::Gate::default();
+        self.final_retenu.clear();
+        // **UN MESSAGE REFUSÉ SE CONSIGNE AUSSI** : c'est souvent lui qui dit
+        // le plus d'un émetteur. Un constat encore « accepté » ici est celui
+        // d'un `finish` qui a échoué avant de l'écrire : il prend l'issue que le
+        // pair reçoit, définitive ou temporaire.
+        let issue = match self.constat.as_ref().map(|constat| constat.issue) {
+            Some(ams_config::registre::IssueTransaction::Acceptee) => Some(match self.echec {
+                Some(DeliveryFailure::Permanent | DeliveryFailure::Submission(_)) => {
+                    ams_config::registre::IssueTransaction::RefuseeDefinitive
+                }
+                Some(DeliveryFailure::Temporary) | None => {
+                    ams_config::registre::IssueTransaction::RefuseeTemporaire
+                }
+            }),
+            _ => None,
+        };
+        let _ = self.consigner_le_constat(issue);
+        self.routes.clear();
+    }
+
+    fn keeps_register(&self) -> bool {
+        self.registre.is_some()
+    }
+
+    fn record(&mut self, transaction: ams_config::registre::Transaction) {
+        self.constat = Some(transaction);
+    }
+
+    fn close(&mut self, session: ams_config::registre::Session) {
+        let _ = self.consigner(&ams_config::registre::Enregistrement::Session(Box::new(
+            session,
+        )));
+    }
+}
+
+/// Le même bloc d'en-tête, sans son `Bcc:`.
+///
+/// # UNE COPIE CACHÉE EST CACHÉE (§3.6.3 de RFC 5322)
+///
+/// Le champ disparaît du message remis À TOUS, y compris à celui qui y figure :
+/// il sait déjà qu'il l'a reçu, et lui montrer la liste révélerait les autres.
+/// C'est mot pour mot ce que fait la porte HTTP, et les deux portes doivent dire
+/// la même chose.
+///
+/// # UN EN-TÊTE QU'ON NE SAIT PAS RELIRE N'EST PAS ÉCRIT
+///
+/// `None` si `write_header_fields` refuse. Le passage l'a pourtant déjà relu :
+/// cela ne devrait pas arriver, et laisser partir l'original risquerait de
+/// montrer une copie cachée.
+fn sans_le_bcc(entete: &[u8]) -> Option<Vec<u8>> {
+    let bornes = ams_mime::Limits::DEFAULT;
+    // On retire un champ et l'on réécrit les autres tels quels : le résultat ne
+    // grandit pas. La marge ne coûte rien, et ce tampon meurt avec le message.
+    let mut sortie = vec![0_u8; entete.len().saturating_add(64)];
+    let ecrits = ams_mime::write_header_fields(entete, b"bcc", true, &mut sortie, &bornes).ok()?;
+    sortie.truncate(ecrits);
+    Some(sortie)
+}
+
+impl MaildirDelivery {
+    /// Conclut la transaction : contrôle ce qui reste à contrôler, consigne,
+    /// remet, puis met en file.
+    fn conclure(&mut self) -> Result<(), DeliveryFailure> {
+        // **UN MESSAGE SANS LIGNE VIDE SE CONTRÔLE ICI**, avant le constat et
+        // avant toute écriture : il n'a pas de corps, et son en-tête n'est
+        // complet que maintenant.
+        let mut passage = core::mem::take(&mut self.passage);
+        let reste = passage.conclude(|compte, auteur| self.ecrit_bien_en_son_nom(compte, auteur));
+        self.passage = passage;
+        match reste {
+            Ok(Some((pass, entete))) => self.ecrire_l_entete(pass, &entete)?,
+            Ok(None) => {}
+            Err(refus) => return Err(self.refuser(refus)),
+        }
+        let Some(pass) = self.passage.pass() else {
+            return Err(DeliveryFailure::Permanent);
+        };
         // AUCUN DESTINATAIRE, AUCUNE REMISE. La session n'accepte pas de `DATA`
         // sans `RCPT`, et accepter un message qui ne va nulle part reviendrait à
         // répondre `250` pour une boîte qui n'existe pas.
@@ -889,7 +930,7 @@ impl Delivery for MaildirDelivery {
             Ok(())
         });
         if let Err(cause) = ecrit {
-            self.consigner_l_abandon(lien, "validation du message sur le disque");
+            self.consigner_l_abandon(lien, "validation du message sur le disque", cause);
             return Err(cause);
         }
         // **APRÈS L'ÉCRITURE, ET SANS ATTENDRE** : le signal ne retient rien.
@@ -898,107 +939,58 @@ impl Delivery for MaildirDelivery {
                 reveil.signaler(compte);
             }
         }
-        let depose = self.deposer_les_sortants();
-        if depose.is_err() {
-            self.consigner_l_abandon(lien, "dépôt dans la file sortante");
+        let depose = self.deposer_les_sortants(pass);
+        if let Err(cause) = depose {
+            self.consigner_l_abandon(lien, "dépôt dans la file sortante", cause);
         }
         depose
     }
 
-    fn abort(&mut self) {
-        for (_, arrivee) in core::mem::take(&mut self.arrivees) {
-            arrivee.abort();
-        }
-        // RIEN N'EST ENCORE EN FILE : le dépôt n'a lieu qu'au `finish`. Il n'y a
-        // donc qu'à oublier ce qu'on avait rassemblé.
-        self.sortants.clear();
-        self.corps.clear();
-        self.entetes = None;
-        // **UN MESSAGE REFUSÉ SE CONSIGNE AUSSI** : c'est souvent lui qui dit
-        // le plus d'un émetteur. Un constat encore « accepté » ici est celui
-        // d'un `finish` qui a échoué avant de l'écrire — il a été refusé
-        // temporairement.
-        let issue = match self.constat.as_ref().map(|constat| constat.issue) {
-            Some(ams_config::registre::IssueTransaction::Acceptee) => {
-                Some(ams_config::registre::IssueTransaction::RefuseeTemporaire)
-            }
-            _ => None,
-        };
-        let _ = self.consigner_le_constat(issue);
-        self.routes.clear();
-    }
-
-    fn keeps_register(&self) -> bool {
-        self.registre.is_some()
-    }
-
-    fn record(&mut self, transaction: ams_config::registre::Transaction) {
-        self.constat = Some(transaction);
-    }
-
-    fn close(&mut self, session: ams_config::registre::Session) {
-        let _ = self.consigner(&ams_config::registre::Enregistrement::Session(Box::new(
-            session,
-        )));
-    }
-}
-
-/// Où finit le bloc d'en-tête, ligne vide COMPRISE.
-///
-/// §2.1 de RFC 5322 : l'en-tête se termine par une ligne vide. On rend l'indice
-/// du premier octet du corps — ou `None` tant qu'elle n'est pas venue.
-fn fin_de_l_entete(octets: &[u8]) -> Option<usize> {
-    octets
-        .windows(4)
-        .position(|f| f == b"\r\n\r\n")
-        .map(|rang| rang.saturating_add(4))
-}
-
-/// Le même bloc d'en-tête, sans son `Bcc:`.
-///
-/// # UNE COPIE CACHÉE EST CACHÉE (§3.6.3 de RFC 5322)
-///
-/// Le champ disparaît du message remis À TOUS, y compris à celui qui y figure :
-/// il sait déjà qu'il l'a reçu, et lui montrer la liste révélerait les autres.
-/// C'est mot pour mot ce que fait la porte HTTP, et les deux portes doivent dire
-/// la même chose.
-///
-/// # UN EN-TÊTE QU'ON NE SAIT PAS RELIRE PASSE TEL QUEL
-///
-/// `write_header_fields` le réécrit champ par champ, et refuse ce qu'il ne sait
-/// pas lire. Un refus rend alors l'original : c'est le seul choix qui ne PERDE
-/// pas de message. Rien ne garantit qu'un `Bcc:` illisible soit retiré, et c'est
-/// dit plutôt que tu.
-fn sans_le_bcc(entete: &[u8]) -> Vec<u8> {
-    let bornes = ams_mime::Limits::DEFAULT;
-    // On retire un champ et l'on réécrit les autres tels quels : le résultat ne
-    // grandit pas. La marge ne coûte rien, et ce tampon meurt avec le message.
-    let mut sortie = vec![0_u8; entete.len().saturating_add(64)];
-    match ams_mime::write_header_fields(entete, b"bcc", true, &mut sortie, &bornes) {
-        Ok(ecrits) => {
-            sortie.truncate(ecrits);
-            sortie
-        }
-        Err(_) => entete.to_vec(),
-    }
-}
-
-impl MaildirDelivery {
-    /// Écrit des octets **de CORPS** : ils partent au disque et au condensat.
+    /// Ce qu'un refus du passage devient pour le pair. **Toujours définitif** :
+    /// le même message, renvoyé, serait refusé de même.
     ///
-    /// **LE CONDENSAT SE NOURRIT ICI, ET NULLE PART AILLEURS.** Le séparer de
-    /// l'écriture laisserait un chemin par lequel un morceau pourrait partir au
-    /// disque sans être condensé — et la signature ne correspondrait alors plus
-    /// à ce qui a été écrit, ce qui est pire que pas de signature.
-    fn ecrire_le_corps(&mut self, chunk: &[u8]) -> Result<(), DeliveryFailure> {
-        if let Some(hacheur) = self.hacheur.as_mut() {
-            hacheur.update(chunk);
+    /// Le motif se dit au déposant et au journal, parce que ce pair-là s'est
+    /// AUTHENTIFIÉ : l'exploitant connaît le compte, et peut le suspendre. Les
+    /// refus anonymes, eux, donneraient la plume du journal à qui la demande.
+    fn refuser(&self, refus: ams_auth::Refusal) -> DeliveryFailure {
+        use ams_auth::Refusal;
+        use ams_loop_tokio::SubmissionFault;
+        use ams_mime::AuthorFault;
+        if let Some(cause) = crate::incidents::Cause::d_un_refus(refus) {
+            self.incident(cause);
         }
-        self.ecrire(chunk)
+        DeliveryFailure::Submission(match refus {
+            Refusal::Closed => return DeliveryFailure::Permanent,
+            Refusal::Author(AuthorFault::Missing) => SubmissionFault::MissingAuthor,
+            Refusal::Author(AuthorFault::Repeated) => SubmissionFault::RepeatedAuthor,
+            Refusal::Author(AuthorFault::Unreadable) => SubmissionFault::UnreadableAuthor,
+            Refusal::NotEntitled => SubmissionFault::NotEntitled,
+            Refusal::HeaderTooLong => SubmissionFault::HeaderTooLong,
+            Refusal::Unreadable => SubmissionFault::UnreadableHeader,
+        })
     }
 
-    /// Écrit ces octets aux arrivées, et au message qu'on relaiera s'il y en a un.
-    fn ecrire(&mut self, chunk: &[u8]) -> Result<(), DeliveryFailure> {
+    /// Écrit l'en-tête contrôlé d'une soumission, sans son `Bcc:`.
+    fn ecrire_l_entete(&mut self, pass: Pass, entete: &[u8]) -> Result<(), DeliveryFailure> {
+        let sans_bcc = sans_le_bcc(entete).ok_or(DeliveryFailure::Permanent)?;
+        let final_retenu = core::mem::take(&mut self.final_retenu);
+        self.ecrire_aux_boites(pass, &final_retenu)?;
+        // **ON RETIENT L'EN-TÊTE TEL QU'ON L'ÉCRIT**, `Bcc:` déjà retiré : signer
+        // celui que le pair a envoyé produirait une signature qui échoue chez
+        // tout le monde, puisque ce n'est pas celui qui part. Il est borné par
+        // `ams_auth::HEADER_MAX`.
+        if self.reserve_dkim > 0 {
+            self.entete_signe.clear();
+            self.entete_signe.extend_from_slice(&sans_bcc);
+            // Le condensat du corps s'ouvre ICI et se nourrit à chaque morceau :
+            // rien du corps n'est jamais retenu.
+            self.hacheur = Some(ams_dkim::BodyHasher::new(ams_dkim::Canon::Relaxed, None));
+        }
+        self.ecrire(pass, &sans_bcc)
+    }
+
+    /// Écrit ces octets aux boîtes d'ici, et à elles seules.
+    fn ecrire_aux_boites(&mut self, _: Pass, chunk: &[u8]) -> Result<(), DeliveryFailure> {
         // **LE CONSTAT D'ABORD, LA PAROLE ENSUITE** : la boucle emprunte
         // `self.arrivees`, et `self.incident` demande `&self` tout entier. Un
         // drapeau les sépare.
@@ -1010,6 +1002,27 @@ impl MaildirDelivery {
             self.incident(crate::incidents::Cause::Ecriture);
             return Err(DeliveryFailure::Temporary);
         }
+        Ok(())
+    }
+
+    /// Écrit des octets **de CORPS** : ils partent au disque et au condensat.
+    ///
+    /// **LE CONDENSAT SE NOURRIT ICI, ET NULLE PART AILLEURS.** Le séparer de
+    /// l'écriture laisserait un chemin par lequel un morceau pourrait partir au
+    /// disque sans être condensé — et la signature ne correspondrait alors plus
+    /// à ce qui a été écrit, ce qui est pire que pas de signature.
+    fn ecrire_le_corps(&mut self, pass: Pass, chunk: &[u8]) -> Result<(), DeliveryFailure> {
+        if let Some(hacheur) = self.hacheur.as_mut() {
+            hacheur.update(chunk);
+        }
+        self.ecrire(pass, chunk)
+    }
+
+    /// Écrit ces octets aux arrivées, et au message qu'on relaiera s'il y en a un.
+    ///
+    /// **LE DROIT D'ÉCRIRE EST UN ARGUMENT**, et ne s'obtient que du passage.
+    fn ecrire(&mut self, pass: Pass, chunk: &[u8]) -> Result<(), DeliveryFailure> {
+        self.ecrire_aux_boites(pass, chunk)?;
         if !self.sortants.is_empty() {
             // LA BORNE EST CELLE DU MESSAGE, et elle est vérifiée ici aussi
             // plutôt que supposée : la session la tient déjà, mais un tampon qui
@@ -1071,8 +1084,7 @@ impl MaildirDelivery {
         // domaine usurpé. C'est pire que pas de signature.
         let bornes = ams_mime::Limits::DEFAULT;
         let lu = ams_mime::Message::parse(&self.entete_signe, &bornes).ok()?;
-        let champ = lu.fields().find(|champ| champ.name_is(b"from"))?;
-        let adresse = ams_mime::bare_address(champ.raw_value())?;
+        let adresse = ams_mime::submission_author(&lu).ok()?;
         let auteur = String::from_utf8_lossy(adresse).into_owned();
         let (_, domaine) = auteur.rsplit_once('@')?;
         if !self
@@ -1135,11 +1147,13 @@ impl MaildirDelivery {
     /// une adresse qui lui route — ses alias compris, que `ams_auth::route`
     /// résout.
     ///
-    /// # `None` REFUSE, ET C'EST VOULU
+    /// # UNE ADRESSE QUI NE ROUTE VERS PERSONNE EST REFUSÉE
     ///
-    /// Sans compte retenu, sans `From:` lisible, ou avec une adresse qui ne
-    /// route vers personne : on ne sait pas au nom de qui ce message part, et
-    /// l'émettre reviendrait à signer une identité qu'on n'a pas vérifiée.
+    /// On ne sait alors pas au nom de qui ce message part, et l'émettre
+    /// reviendrait à signer une identité qu'on n'a pas vérifiée. Un `From:`
+    /// absent, répété ou illisible n'arrive pas jusqu'ici : [`ams_auth::Gate`]
+    /// l'a déjà refusé.
+    ///
     /// # UN MESSAGE PORTE DEUX IDENTITÉS, ET LES DEUX DOIVENT ÊTRE LES SIENNES
     ///
     /// Le `From:` dit qui a ÉCRIT ; le chemin de retour de l'enveloppe dit à qui
@@ -1161,22 +1175,10 @@ impl MaildirDelivery {
     /// de retour est TOUJOURS l'une de ses adresses ». C'est vrai désormais,
     /// parce que c'est contrôlé ici — et non parce qu'on le déduit.
     ///
-    /// # LE CHEMIN DE RETOUR ARRIVE EN ARGUMENT
-    ///
-    /// L'appelant vient de l'extraire, et une transaction sans chemin de retour
-    /// n'atteint jamais ce point : le relire depuis `self` créerait une branche
-    /// `None` que nul essai ne pourrait éprouver. C'est le même choix que
-    /// `submitter` dans `accepts_recipient`.
-    fn ecrit_bien_en_son_nom(&self, message: &ams_mime::Message<'_>, retour: &str) -> bool {
-        let Some(compte) = self.compte.as_deref() else {
-            return false;
-        };
-        let Some(champ) = message.fields().find(|champ| champ.name_is(b"from")) else {
-            return false;
-        };
-        let Some(adresse) = ams_mime::bare_address(champ.raw_value()) else {
-            return false;
-        };
+    /// Un `MAIL FROM:<>` authentifié ne route vers personne, et se refuse comme
+    /// n'importe quelle autre adresse d'autrui.
+    fn ecrit_bien_en_son_nom(&self, compte: &str, adresse: &[u8]) -> bool {
+        let retour = self.retour.as_deref().unwrap_or_default();
         // **LA MÊME LECTURE QUE LA PORTE HTTP**, et la même fonction de routage :
         // deux règles à deux endroits finissent par ne plus dire la même chose.
         //
@@ -1296,8 +1298,7 @@ impl MaildirDelivery {
 
     /// Le domaine du `From:`, s'il est l'un des nôtres.
     fn domaine_de_l_auteur(&self, message: &ams_mime::Message<'_>) -> Option<String> {
-        let champ = message.fields().find(|champ| champ.name_is(b"from"))?;
-        let adresse = ams_mime::bare_address(champ.raw_value())?;
+        let adresse = ams_mime::submission_author(message).ok()?;
         let adresse = core::str::from_utf8(adresse).ok()?;
         let (_, domaine) = adresse.rsplit_once('@')?;
         self.domaines
@@ -1361,13 +1362,9 @@ impl MaildirDelivery {
             let Ok(message) = ams_mime::Message::parse(&corps, &bornes) else {
                 return corps;
             };
-            let Some(champ) = message.fields().find(|champ| champ.name_is(b"from")) else {
-                return corps;
-            };
-            // **LA MÊME LECTURE QU'À LA SOUMISSION HTTP**, et par la même
-            // fonction : deux lectures d'un même champ finissent par ne plus
-            // dire la même chose.
-            let Some(adresse) = ams_mime::bare_address(champ.raw_value()) else {
+            // **LA MÊME LECTURE QUE LE CONTRÔLE**, et par la même fonction : deux
+            // lectures d'un même champ finissent par ne plus dire la même chose.
+            let Ok(adresse) = ams_mime::submission_author(&message) else {
                 return corps;
             };
             String::from_utf8_lossy(adresse).into_owned()
@@ -1387,7 +1384,7 @@ impl MaildirDelivery {
     }
 
     /// Dépose en file ce qui n'était pas d'ici.
-    fn deposer_les_sortants(&mut self) -> Result<(), DeliveryFailure> {
+    fn deposer_les_sortants(&mut self, pass: Pass) -> Result<(), DeliveryFailure> {
         if self.sortants.is_empty() {
             return Ok(());
         }
@@ -1399,21 +1396,11 @@ impl MaildirDelivery {
         };
         let sortants = core::mem::take(&mut self.sortants);
         let brut = core::mem::take(&mut self.corps);
-        // **UNE TRANSACTION ANONYME N'ÉMET JAMAIS.** C'est une propriété
-        // DISTINCTE de « un compte n'écrit qu'en son nom », que `append` vérifie
-        // désormais dès que l'en-tête est complet : celle-ci dit qu'il faut un
-        // compte, celle-là que le `From:` doit être le sien.
-        //
-        // Les deux tenaient autrefois dans le même appel, ici. En le remontant
-        // dans `append` — pour que la remise LOCALE soit couverte elle aussi —
-        // on a bien failli emporter celle-ci : `ecrit_bien_en_son_nom` rendait
-        // `false` faute de compte, et c'est ce `false`-là qui interdisait à un
-        // pair non authentifié de faire relayer son courrier. Un essai l'a dit
-        // tout de suite — « une transaction anonyme a émis ».
-        //
-        // **UNE GARDE QUI EN FAISAIT DEUX SE SÉPARE EN DEUX**, sans quoi la
-        // seconde disparaît avec la première.
-        if self.compte.is_none() {
+        // **UN MESSAGE EN TRANSIT NE S'ÉMET JAMAIS.** C'est une propriété DISTINCTE
+        // de « un compte n'écrit qu'en son nom », que le passage a déjà vérifiée :
+        // celle-ci dit qu'il faut un compte, celle-là que le `From:` doit être le
+        // sien. Le droit d'écrire dit lequel des deux il est.
+        if !pass.is_submission() {
             return Err(DeliveryFailure::Permanent);
         }
         // **COMPLÉTER PUIS SIGNER**, et pas l'inverse : la signature doit
@@ -1455,7 +1442,7 @@ mod tests {
     use super::{Boites, MaildirDelivery};
     use ams_auth::Account;
     use ams_loop_tokio::Delivery as _;
-    use ams_loop_tokio::DeliveryFailure;
+    use ams_loop_tokio::{DeliveryFailure, Origin};
     use ams_store::Maildir;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -1584,7 +1571,7 @@ mod tests {
 
     /// Remet un message, en disant si DMARC le met en quarantaine.
     fn remettre(remise: &mut MaildirDelivery, ecarter: bool) -> bool {
-        remise.begin(Some(b"joe@example.net"));
+        remise.begin(Some(b"joe@example.net"), Origin::Transit);
         remise
             .add_recipient(b"marie@example.com")
             .expect("destinataire");
@@ -1678,7 +1665,7 @@ mod tests {
         let temporaire = Ephemere::nouveau();
         let (_boites, mut remise) = remise(&temporaire.0);
 
-        remise.begin(Some(b"marie@example.com"));
+        remise.begin(Some(b"marie@example.com"), Origin::Transit);
         remise
             .add_recipient(b"marie@example.com")
             .expect("une adresse d'ici");
@@ -1714,7 +1701,7 @@ mod tests {
         let temporaire = Ephemere::nouveau();
         let (_boites, mut remise) = remise(&temporaire.0);
 
-        remise.begin(Some(b"marie@example.com"));
+        remise.begin(Some(b"marie@example.com"), Origin::Transit);
         // On force un sortant sans file : `mettre_en_file` refuserait, alors on
         // écrit dans le tampon comme la boucle le fait, et l'on relit.
         remise
@@ -1761,8 +1748,7 @@ mod tests {
         de: &str,
     ) -> Result<(), DeliveryFailure> {
         let message = format!("From: {de}\r\nTo: ailleurs@autre.test\r\n\r\nbonjour\r\n");
-        remise.begin(Some(retour.as_bytes()));
-        remise.submitter(b"marie");
+        remise.begin(Some(retour.as_bytes()), Origin::Submission(b"marie"));
         remise
             .add_recipient(b"ailleurs@autre.test")
             .expect("un sortant");
@@ -1782,11 +1768,10 @@ mod tests {
         de: &str,
         message: &str,
     ) -> String {
-        remise.begin(Some(de.as_bytes()));
         // **UNE SOUMISSION EST AUTHENTIFIÉE**, et c'est ce qui dit au nom de qui
         // elle écrit. Sans cela, la remise refuse — voir
         // `ecrit_bien_en_son_nom`.
-        remise.submitter(b"marie");
+        remise.begin(Some(de.as_bytes()), Origin::Submission(b"marie"));
         remise
             .add_recipient(b"ailleurs@autre.test")
             .expect("un sortant");
@@ -1802,7 +1787,7 @@ mod tests {
     }
 
     /// Une remise dotée d'une file, pour éprouver ce qui SORT.
-    fn remise_avec_file(racine: &Path) -> MaildirDelivery {
+    pub(super) fn remise_avec_file(racine: &Path) -> MaildirDelivery {
         remise_pour(racine, &["example.com"])
     }
 
@@ -1871,7 +1856,12 @@ mod tests {
 
         let issue = depose_avec_retour(&mut remise, "victime@ailleurs.test", "marie@example.com");
         assert!(
-            matches!(issue, Err(DeliveryFailure::Permanent)),
+            matches!(
+                issue,
+                Err(DeliveryFailure::Submission(
+                    ams_loop_tokio::SubmissionFault::NotEntitled
+                ))
+            ),
             "un chemin de retour qui n'est pas le sien doit être refusé : {issue:?}"
         );
         // ET RIEN N'EST PARTI : le refus précède la mise en file, comme il
@@ -2093,8 +2083,7 @@ mod tests {
 
     /// Tente un dépôt, et dit s'il a été accepté.
     fn tente(remise: &mut MaildirDelivery, compte: &[u8], message: &str) -> bool {
-        remise.begin(Some(b"marie@example.com"));
-        remise.submitter(compte);
+        remise.begin(Some(b"marie@example.com"), Origin::Submission(compte));
         if remise.add_recipient(b"ailleurs@autre.test").is_err() {
             return false;
         }
@@ -2189,8 +2178,8 @@ mod tests {
             b"marie",
             "From: inconnu@ailleurs.test\r\n\r\nbonjour\r\n"
         ));
-        // Et un compte qu'on n'a pas retenu : `begin` sans `submitter`.
-        remise.begin(Some(b"marie@example.com"));
+        // Et un message en transit, qui ne s'émet jamais.
+        remise.begin(Some(b"marie@example.com"), Origin::Transit);
         assert!(remise.add_recipient(b"ailleurs@autre.test").is_ok());
         assert!(
             remise
@@ -2219,8 +2208,7 @@ mod tests {
         let (_boites, mut remise) = remise(&temporaire.0);
 
         // Le compte écrit en SON nom, vers une boîte d'ici : cela passe.
-        remise.begin(Some(b"marie@example.com"));
-        remise.submitter(b"marie");
+        remise.begin(Some(b"marie@example.com"), Origin::Submission(b"marie"));
         assert!(remise.add_recipient(b"marie@example.com").is_ok());
         assert!(
             remise
@@ -2230,12 +2218,16 @@ mod tests {
         assert!(remise.finish().is_ok(), "son propre nom doit passer");
 
         // Le même compte, au nom d'un autre, vers la MÊME boîte d'ici.
-        remise.begin(Some(b"marie@example.com"));
-        remise.submitter(b"marie");
+        remise.begin(Some(b"marie@example.com"), Origin::Submission(b"marie"));
         assert!(remise.add_recipient(b"marie@example.com").is_ok());
         let issue = remise.append(b"From: collegue@example.com\r\n\r\nbonjour\r\n");
         assert!(
-            matches!(issue, Err(DeliveryFailure::Permanent)),
+            matches!(
+                issue,
+                Err(DeliveryFailure::Submission(
+                    ams_loop_tokio::SubmissionFault::NotEntitled
+                ))
+            ),
             "une usurpation vers une boîte locale doit être refusée : {issue:?}"
         );
     }
@@ -2257,8 +2249,7 @@ mod tests {
         ));
         let mut remise = remise.avec_delegations(Arc::clone(&table));
         let essai = |remise: &mut MaildirDelivery, retour: &[u8], de: &str| {
-            remise.begin(Some(retour));
-            remise.submitter(b"marie");
+            remise.begin(Some(retour), Origin::Submission(b"marie"));
             if remise.add_recipient(b"marie@example.com").is_err() {
                 return false;
             }
@@ -2304,8 +2295,8 @@ mod tests {
         let temporaire = Ephemere::nouveau();
         let (_boites, mut remise) = remise(&temporaire.0);
 
-        // Aucun `submitter` : c'est le monde qui écrit à `marie`.
-        remise.begin(Some(b"quiconque@ailleurs.test"));
+        // En transit : c'est le monde qui écrit à `marie`.
+        remise.begin(Some(b"quiconque@ailleurs.test"), Origin::Transit);
         assert!(remise.add_recipient(b"marie@example.com").is_ok());
         assert!(
             remise
@@ -2332,8 +2323,8 @@ mod tests {
             b"marie",
             "From: marie@example.com\r\n\r\nun\r\n"
         ));
-        // La transaction suivante ne repose pas `submitter` : elle est anonyme.
-        remise.begin(Some(b"marie@example.com"));
+        // La transaction suivante est en transit : elle est anonyme.
+        remise.begin(Some(b"marie@example.com"), Origin::Transit);
         assert!(remise.add_recipient(b"ailleurs@autre.test").is_ok());
         assert!(
             remise
@@ -2354,7 +2345,7 @@ mod tests {
         let temporaire = Ephemere::nouveau();
         let (_boites, mut remise) = remise_a_carte_vide(&temporaire.0, &["marie"]);
 
-        remise.begin(Some(b"dehors@autre.test"));
+        remise.begin(Some(b"dehors@autre.test"), Origin::Transit);
         remise
             .add_recipient(b"marie@example.com")
             .expect("la boîte s'ouvre à la demande");
@@ -2407,7 +2398,7 @@ mod tests {
         let incidents = incidents_neufs();
         let mut remise = remise_comptant(&temporaire.0, &["marie"], &incidents);
 
-        remise.begin(Some(b"marie@example.com"));
+        remise.begin(Some(b"marie@example.com"), Origin::Transit);
         assert!(
             remise.add_recipient(b"ailleurs@autre.test").is_err(),
             "sans file, une adresse d'ailleurs est refusée"
@@ -2429,7 +2420,7 @@ mod tests {
         let incidents = incidents_neufs();
         let mut remise = remise_comptant(&temporaire.0, &[".."], &incidents);
 
-        remise.begin(Some(b"dehors@autre.test"));
+        remise.begin(Some(b"dehors@autre.test"), Origin::Transit);
         assert!(
             remise.add_recipient(b"..@example.com").is_err(),
             "la boîte ne s'ouvre pas"
@@ -2452,7 +2443,7 @@ mod tests {
 
         for _ in 0..2 {
             let mut remise = remise_comptant(&temporaire.0, &["marie"], &incidents);
-            remise.begin(Some(b"marie@example.com"));
+            remise.begin(Some(b"marie@example.com"), Origin::Transit);
             assert!(remise.add_recipient(b"ailleurs@autre.test").is_err());
         }
 
@@ -2489,8 +2480,185 @@ mod tests {
 }
 
 #[cfg(test)]
+mod passage {
+    use super::MaildirDelivery;
+    use super::tests::{Ephemere, contenu, remise, remise_avec_file};
+    use ams_loop_tokio::{Delivery as _, DeliveryFailure, Origin, SubmissionFault};
+    use std::path::Path;
+
+    /// Ce que `marie` a reçu, s'il y a quelque chose — `tmp/` compris : rien ne
+    /// doit traîner d'un message refusé.
+    fn recu(racine: &Path) -> Option<Vec<u8>> {
+        let marie = racine.join("marie");
+        assert!(contenu(&marie.join("tmp")).is_empty(), "un reste");
+        let nom = contenu(&marie.join("new")).into_iter().next()?;
+        Some(std::fs::read(marie.join("new").join(nom)).expect("lisible"))
+    }
+
+    /// Conduit une transaction vers `marie`, et vers dehors si c'est demandé.
+    fn conduire(
+        remise: &mut MaildirDelivery,
+        origine: Origin<'_>,
+        morceaux: &[&[u8]],
+        dehors: bool,
+    ) -> Result<(), DeliveryFailure> {
+        remise.begin(Some(b"marie@example.com"), origine);
+        remise
+            .add_recipient(b"marie@example.com")
+            .expect("une arrivée");
+        if dehors {
+            remise.add_recipient(b"x@ailleurs.test").expect("un départ");
+        }
+        remise
+            .append_final(b"Return-Path: <marie@example.com>\r\n")
+            .expect("rien n'échoue encore");
+        let issue = morceaux
+            .iter()
+            .try_for_each(|morceau| remise.append(morceau))
+            .and_then(|()| remise.finish());
+        if issue.is_err() {
+            remise.abort();
+        }
+        issue
+    }
+
+    const RETOUR: &[u8] = b"Return-Path: <marie@example.com>\r\n";
+
+    /// **LE COURRIER EN TRANSIT ARRIVE OCTET POUR OCTET**, quelle que soit sa
+    /// forme : ni contrôlé, ni complété, ni retouché.
+    #[test]
+    fn le_transit_arrive_octet_pour_octet() {
+        let mut long = Vec::from(&b"From: a@x.test\r\n"[..]);
+        while long.len() < ams_auth::HEADER_MAX + 4096 {
+            long.extend_from_slice(b"X-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+        }
+        long.extend_from_slice(b"\r\ncorps\r\n");
+        let messages: [&[u8]; 8] = [
+            b"From: a@x.test\r\nBcc: b@y.test\r\n\r\ncorps\r\n",
+            b"From: a@x.test\r\nSubject: sans ligne vide\r\n",
+            b"From: a@x.test\r\nFrom: b@y.test\r\n\r\ncorps\r\n",
+            b"From : a@x.test\r\n\r\ncorps\r\n",
+            b"Subject: sans auteur\r\n\r\ncorps\r\n",
+            b"pas un en-tete\r\n",
+            b"\r\ncorps seul\r\n",
+            &long,
+        ];
+        for message in messages {
+            for taille in [7, message.len()] {
+                let temporaire = Ephemere::nouveau();
+                let (_boites, mut remise) = remise(&temporaire.0);
+                let morceaux: Vec<&[u8]> = message.chunks(taille).collect();
+                assert_eq!(
+                    conduire(&mut remise, Origin::Transit, &morceaux, false),
+                    Ok(())
+                );
+                assert_eq!(recu(&temporaire.0), Some([RETOUR, message].concat()));
+            }
+        }
+    }
+
+    /// Une soumission en règle arrive avec sa trace EN TÊTE, puis son en-tête.
+    #[test]
+    fn une_soumission_en_regle_arrive_avec_sa_trace_en_tete() {
+        let message = b"From: marie@example.com\r\nSubject: a\r\n\r\ncorps\r\n";
+        for taille in [1, 7, message.len()] {
+            let temporaire = Ephemere::nouveau();
+            let (_boites, mut remise) = remise(&temporaire.0);
+            let morceaux: Vec<&[u8]> = message.chunks(taille).collect();
+            assert_eq!(
+                conduire(&mut remise, Origin::Submission(b"marie"), &morceaux, false),
+                Ok(())
+            );
+            assert_eq!(
+                recu(&temporaire.0),
+                Some([RETOUR, &message[..]].concat()),
+                "par {taille}"
+            );
+        }
+    }
+
+    /// **REFUSÉE, UNE SOUMISSION NE LAISSE RIEN** — ni boîte, ni file —, et le
+    /// refus est DÉFINITIF : renvoyé, le même message serait refusé de même.
+    #[test]
+    fn une_soumission_refusee_ne_laisse_rien() {
+        let long = [
+            &b"From: marie@example.com\r\n"[..],
+            "X-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n"
+                .repeat(8000)
+                .as_bytes(),
+            b"\r\ncorps\r\n",
+        ]
+        .concat();
+        let cas: [(&[u8], &[u8], SubmissionFault); 8] = [
+            (
+                b"marie",
+                b"From: patron@example.com\r\n",
+                SubmissionFault::NotEntitled,
+            ),
+            (b"marie", b"Subject: a\r\n", SubmissionFault::MissingAuthor),
+            (b"marie", b"", SubmissionFault::MissingAuthor),
+            (
+                b"marie",
+                b"From: marie@example.com\r\nFrom: marie@example.com\r\n\r\nx\r\n",
+                SubmissionFault::RepeatedAuthor,
+            ),
+            (
+                b"marie",
+                b"Sender: marie@example.com\r\nResent-From: marie@example.com\r\n\r\nx\r\n",
+                SubmissionFault::MissingAuthor,
+            ),
+            (b"marie", &long, SubmissionFault::HeaderTooLong),
+            // Un déposant que la boucle n'a pas su nommer.
+            (
+                b"",
+                b"From: marie@example.com\r\n\r\nx\r\n",
+                SubmissionFault::NotEntitled,
+            ),
+            (
+                b"personne",
+                b"From : marie@example.com\r\n\r\nx\r\n",
+                SubmissionFault::UnreadableHeader,
+            ),
+        ];
+        for (compte, message, motif) in cas {
+            let temporaire = Ephemere::nouveau();
+            let mut remise = remise_avec_file(&temporaire.0);
+            let morceaux: Vec<&[u8]> = message.chunks(4096).collect();
+            assert_eq!(
+                conduire(&mut remise, Origin::Submission(compte), &morceaux, true),
+                Err(DeliveryFailure::Submission(motif)),
+            );
+            assert_eq!(remise.incidents.bilan().len(), 1, "un motif, et un seul");
+            assert_eq!(recu(&temporaire.0), None);
+            assert!(contenu(&temporaire.0.join("file")).is_empty());
+            // Et plus rien ne passe après un refus, ni hors d'une transaction.
+            assert_eq!(remise.append(b"x"), Err(DeliveryFailure::Permanent));
+            assert_eq!(remise.finish(), Err(DeliveryFailure::Permanent));
+        }
+    }
+
+    /// `Sender:` et les champs `Resent-*` d'une soumission PARTENT TELS QUELS.
+    ///
+    /// Ils ne sont pas contrôlés : ni DMARC ni l'affichage de l'auteur ne s'y
+    /// fient, et la signature ne les couvre pas. Le `From:`, lui, reste celui du
+    /// compte — c'est lui qui engage le domaine.
+    #[test]
+    fn sender_et_resent_traversent_sans_tenir_lieu_d_auteur() {
+        let message = b"From: marie@example.com\r\nSender: s@y.test\r\n\
+            Resent-From: r@y.test\r\n\r\ncorps\r\n";
+        let temporaire = Ephemere::nouveau();
+        let (_boites, mut remise) = remise(&temporaire.0);
+        assert_eq!(
+            conduire(&mut remise, Origin::Submission(b"marie"), &[message], false),
+            Ok(())
+        );
+        assert_eq!(recu(&temporaire.0), Some([RETOUR, &message[..]].concat()));
+    }
+}
+
+#[cfg(test)]
 mod copie_cachee {
-    use ams_loop_tokio::Delivery as _;
+    use ams_loop_tokio::{Delivery as _, Origin};
 
     use super::tests::{Ephemere, contenu, remise};
 
@@ -2498,12 +2666,15 @@ mod copie_cachee {
     fn remis(entete: &str, corps: &str, soumission: bool) -> String {
         let temporaire = Ephemere::nouveau();
         let (_boites, mut remise) = remise(&temporaire.0);
-        remise.begin(Some(b"marie@example.com"));
-        if soumission {
-            // **C'EST CE SEUL APPEL QUI FAIT LA DIFFÉRENCE** : la boucle ne le
-            // fait que pour un pair authentifié — le `SA` d'`ESMTPSA`.
-            remise.submitter(b"marie");
-        }
+        // **C'EST L'ORIGINE, ET ELLE SEULE, QUI FAIT LA DIFFÉRENCE** : la boucle
+        // ne dit « soumission » que pour un pair authentifié — le `SA`
+        // d'`ESMTPSA`.
+        let origine = if soumission {
+            Origin::Submission(b"marie")
+        } else {
+            Origin::Transit
+        };
+        remise.begin(Some(b"marie@example.com"), origine);
         remise
             .add_recipient(b"marie@example.com")
             .expect("une arrivée");
@@ -2581,8 +2752,7 @@ mod copie_cachee {
     fn un_bcc_coupe_entre_deux_morceaux_disparait_aussi() {
         let temporaire = Ephemere::nouveau();
         let (_boites, mut remise) = remise(&temporaire.0);
-        remise.begin(Some(b"marie@example.com"));
-        remise.submitter(b"marie");
+        remise.begin(Some(b"marie@example.com"), Origin::Submission(b"marie"));
         remise
             .add_recipient(b"marie@example.com")
             .expect("une arrivée");
@@ -2611,7 +2781,7 @@ mod copie_cachee {
 #[cfg(test)]
 mod signature_locale {
     use super::tests::{Ephemere, remise};
-    use ams_loop_tokio::Delivery as _;
+    use ams_loop_tokio::{Delivery as _, Origin};
     use ams_mime::AUTHRES_RESERVE;
     use std::path::Path;
     use std::sync::Arc;
@@ -2696,10 +2866,7 @@ mod signature_locale {
         if signe {
             remise = remise.avec_dkim(signataire());
         }
-        remise.begin(Some(b"marie@example.com"));
-        // **C'EST CET APPEL QUI FAIT LA SOUMISSION**, et lui seul : la boucle ne
-        // le passe que pour un pair authentifié.
-        remise.submitter(b"marie");
+        remise.begin(Some(b"marie@example.com"), Origin::Submission(b"marie"));
         remise.reserve_trace(AUTHRES_RESERVE);
         remise
             .add_recipient(b"marie@example.com")
@@ -2773,6 +2940,45 @@ Le corps.\r\n";
 
         // **LE VERDICT** : la cryptographie, pas la forme.
         assert_eq!(verifier(&ecrit, &enregistrement()), Ok(()));
+    }
+
+    /// **ON NE SIGNE PAS UN MESSAGE QUI PORTE DEUX AUTEURS** (§3.6 de RFC 5322 :
+    /// un seul `From:`), et l'on ne le remet pas non plus.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_second_from_n_est_ni_remis_ni_signe() {
+        let temporaire = Ephemere::nouveau();
+        let (_boites, remise) = remise(&temporaire.0);
+        let mut remise = remise
+            .avec_domaines(Arc::new(std::vec![String::from("example.com")]))
+            .avec_dkim(signataire());
+        remise.begin(Some(b"marie@example.com"), Origin::Submission(b"marie"));
+        remise.reserve_trace(AUTHRES_RESERVE);
+        remise
+            .add_recipient(b"marie@example.com")
+            .expect("destinataire");
+        let message = b"From: marie@example.com\r\nFrom: patron@example.com\r\n\r\ncorps\r\n";
+        let mut trace = [0_u8; AUTHRES_RESERVE];
+        ams_mime::write_authres_padded(
+            &mut trace,
+            &ams_mime::Authentication {
+                serv_id: b"mail.example.com",
+                spf: None,
+                dkim: &[],
+                dmarc: None,
+                auth: Some(b"marie"),
+            },
+        )
+        .expect("composable");
+        let issue = remise.append(message).and_then(|()| {
+            remise.trace(&trace);
+            remise.finish()
+        });
+        assert_eq!(
+            issue,
+            Err(ams_loop_tokio::DeliveryFailure::Submission(
+                ams_loop_tokio::SubmissionFault::RepeatedAuthor
+            ))
+        );
     }
 
     /// **SANS CLÉ, LE MESSAGE ARRIVE QUAND MÊME**, et sa trace avec lui.

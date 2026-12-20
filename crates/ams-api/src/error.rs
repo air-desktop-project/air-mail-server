@@ -85,9 +85,8 @@ pub enum Reason {
     BadAccount,
     /// Le message déposé n'est pas recevable.
     ///
-    /// **UNE SEULE RAISON POUR TOUT** : un en-tête illisible, un `From:` qui
-    /// n'appartient pas au compte, un destinataire qu'on ne sait pas lire, un
-    /// destinataire qui n'est pas d'ici. Les distinguer ferait de la soumission
+    /// **UNE SEULE RAISON POUR LES DESTINATAIRES** : celui qu'on ne sait pas
+    /// lire, et celui qui n'est pas d'ici. Les distinguer ferait de la soumission
     /// un moyen d'ÉNUMÉRER les comptes locaux — « celui-ci passe, celui-là
     /// non » —, et un compte ouvert suffirait alors à dresser la liste de tous
     /// les autres.
@@ -225,6 +224,21 @@ pub enum Reason {
     /// `"status":400` — sous une ligne `503`. C'est exactement le défaut que
     /// `pas_encore()` avait déjà porté, et que son commentaire raconte.
     DeliveryUnavailable,
+    /// Le message n'a aucun champ `From:`.
+    MissingAuthor,
+    /// Le message porte plusieurs champs `From:`.
+    RepeatedAuthor,
+    /// Le `From:` ne donne pas une seule adresse.
+    UnreadableAuthor,
+    /// Ce compte n'a pas le droit d'écrire sous cette adresse.
+    ///
+    /// **LA MÊME RÉPONSE QUE L'ADRESSE SOIT CELLE D'UN AUTRE COMPTE OU DE
+    /// PERSONNE** : les distinguer ferait énumérer les comptes locaux.
+    AuthorNotAllowed,
+    /// Le bloc d'en-tête du message est trop long.
+    HeaderTooLong,
+    /// Le bloc d'en-tête du message ne se lit pas.
+    UnreadableHeader,
 }
 
 impl Reason {
@@ -271,12 +285,12 @@ impl Reason {
         }
     }
 
-    /// Les trente-deux motifs, pour les ÉNUMÉRER.
+    /// Les trente-huit motifs, pour les ÉNUMÉRER.
     ///
     /// **C'EST UN TABLEAU, ET NON UN `match`** : il faut pouvoir les parcourir —
     /// le document OpenAPI énumère les types de refus, et un `match` ne se
     /// parcourt pas. Un essai exige qu'il les porte tous, une fois chacun.
-    pub const TOUS: [Self; 32] = [
+    pub const TOUS: [Self; 38] = [
         Self::BadPath,
         Self::PathTooLong,
         Self::NoSuchResource,
@@ -309,6 +323,12 @@ impl Reason {
         Self::TooManyRequests,
         Self::AttestationRefused,
         Self::DeliveryUnavailable,
+        Self::MissingAuthor,
+        Self::RepeatedAuthor,
+        Self::UnreadableAuthor,
+        Self::AuthorNotAllowed,
+        Self::HeaderTooLong,
+        Self::UnreadableHeader,
     ];
 
     /// Le code d'état qui va avec.
@@ -320,6 +340,12 @@ impl Reason {
             | Self::BadJsonBody
             | Self::BadMessage
             | Self::BadAccount
+            | Self::MissingAuthor
+            | Self::RepeatedAuthor
+            | Self::UnreadableAuthor
+            | Self::AuthorNotAllowed
+            | Self::HeaderTooLong
+            | Self::UnreadableHeader
             | Self::BadIdempotencyKey => StatusCode::BAD_REQUEST,
             // §15.5.15 : celui-ci existe exactement pour un chemin trop long, et
             // le distinguer d'un 400 dit au client que c'est la LONGUEUR qui
@@ -374,6 +400,12 @@ impl Reason {
             Self::BadPath => "le chemin est refusé",
             Self::BadJsonBody => "le corps de la requête est refusé",
             Self::BadMessage => "le message déposé est refusé",
+            Self::MissingAuthor => "le message n'a pas de champ From",
+            Self::RepeatedAuthor => "le message a plusieurs champs From",
+            Self::UnreadableAuthor => "le champ From doit porter une seule adresse",
+            Self::AuthorNotAllowed => "ce compte ne peut pas écrire sous cette adresse",
+            Self::HeaderTooLong => "l'en-tête du message est trop long",
+            Self::UnreadableHeader => "l'en-tête du message ne se lit pas",
             Self::BadAccount => "ce compte n'est pas acceptable",
             Self::PathTooLong => "le chemin est trop long",
             Self::NoSuchResource | Self::Forbidden => "aucune ressource ici",

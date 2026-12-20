@@ -36,6 +36,10 @@
 /// [`Cause::Usurpation`] fait exception, et à dessein : elle vient d'un compte
 /// AUTHENTIFIÉ, donc d'une identité que l'exploitant connaît et peut suspendre.
 /// Un hameçonnage interne refusé est exactement ce qu'il veut voir.
+///
+/// Les autres refus d'une soumission y sont pour la même raison, CHACUN SOUS SON
+/// MOTIF : un programme qui compose mal ses messages n'usurpe personne, et
+/// l'exploitant doit pouvoir le distinguer. Aucun motif ne cite le message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     /// Le magasin connaît ce compte, et sa boîte ne s'ouvre pas.
@@ -50,19 +54,51 @@ pub enum Cause {
     Usurpation,
     /// Le registre de réception n'a pas pu écrire un constat (0.2.44).
     Registre,
+    /// Une soumission sans champ `From:`.
+    SansAuteur,
+    /// Une soumission qui porte plusieurs champs `From:`.
+    PlusieursAuteurs,
+    /// Une soumission dont le `From:` ne donne pas une seule adresse.
+    AuteurIllisible,
+    /// Une soumission dont le bloc d'en-tête est trop long.
+    EnTeteTropLong,
+    /// Une soumission dont le bloc d'en-tête ne se lit pas.
+    EnTeteIllisible,
 }
 
 /// Toutes les causes, dans l'ordre où le bilan les dit.
-pub const TOUTES: [Cause; 6] = [
+pub const TOUTES: [Cause; 11] = [
     Cause::BoiteIntrouvable,
     Cause::Ecriture,
     Cause::Validation,
     Cause::SansFile,
     Cause::Usurpation,
     Cause::Registre,
+    Cause::SansAuteur,
+    Cause::PlusieursAuteurs,
+    Cause::AuteurIllisible,
+    Cause::EnTeteTropLong,
+    Cause::EnTeteIllisible,
 ];
 
 impl Cause {
+    /// Le motif du journal pour une soumission refusée. `None` si la transaction
+    /// était déjà fermée : le motif a été dit à ce moment-là.
+    #[must_use]
+    pub const fn d_un_refus(refus: ams_auth::Refusal) -> Option<Self> {
+        use ams_auth::Refusal;
+        use ams_mime::AuthorFault;
+        Some(match refus {
+            Refusal::Closed => return None,
+            Refusal::Author(AuthorFault::Missing) => Self::SansAuteur,
+            Refusal::Author(AuthorFault::Repeated) => Self::PlusieursAuteurs,
+            Refusal::Author(AuthorFault::Unreadable) => Self::AuteurIllisible,
+            Refusal::NotEntitled => Self::Usurpation,
+            Refusal::HeaderTooLong => Self::EnTeteTropLong,
+            Refusal::Unreadable => Self::EnTeteIllisible,
+        })
+    }
+
     /// Sa place dans le tableau des états.
     const fn rang(self) -> usize {
         match self {
@@ -72,6 +108,11 @@ impl Cause {
             Self::SansFile => 3,
             Self::Usurpation => 4,
             Self::Registre => 5,
+            Self::SansAuteur => 6,
+            Self::PlusieursAuteurs => 7,
+            Self::AuteurIllisible => 8,
+            Self::EnTeteTropLong => 9,
+            Self::EnTeteIllisible => 10,
         }
     }
 
@@ -109,6 +150,21 @@ impl Cause {
                  plein, droits changés). Les messages sont REFUSÉS TEMPORAIREMENT (451) tant \
                  que cela dure : aucun n'entre sans trace"
             }
+            Self::SansAuteur => {
+                "SOUMISSION REFUSÉE — un compte authentifié a soumis un message sans champ `From:` (RFC 5322 §3.6)"
+            }
+            Self::PlusieursAuteurs => {
+                "SOUMISSION REFUSÉE — un compte authentifié a soumis un message à plusieurs champs `From:` (RFC 5322 §3.6)"
+            }
+            Self::AuteurIllisible => {
+                "SOUMISSION REFUSÉE — un compte authentifié a soumis un message dont le `From:` ne donne pas une seule adresse"
+            }
+            Self::EnTeteTropLong => {
+                "SOUMISSION REFUSÉE — un compte authentifié a soumis un message dont l'en-tête dépasse la borne"
+            }
+            Self::EnTeteIllisible => {
+                "SOUMISSION REFUSÉE — un compte authentifié a soumis un message dont l'en-tête ne se lit pas"
+            }
         }
     }
 
@@ -122,6 +178,11 @@ impl Cause {
             Self::SansFile => "destinataire(s) acceptés par la politique puis refusés",
             Self::Usurpation => "tentative(s) d'écrire au nom d'un autre, refusées",
             Self::Registre => "constat(s) que le registre de réception n'a pas pu écrire",
+            Self::SansAuteur => "soumission(s) refusée(s) : aucun champ `From:`",
+            Self::PlusieursAuteurs => "soumission(s) refusée(s) : plusieurs champs `From:`",
+            Self::AuteurIllisible => "soumission(s) refusée(s) : `From:` sans adresse unique",
+            Self::EnTeteTropLong => "soumission(s) refusée(s) : en-tête trop long",
+            Self::EnTeteIllisible => "soumission(s) refusée(s) : en-tête illisible",
         }
     }
 }
@@ -172,9 +233,9 @@ struct Etat {
 pub struct Incidents {
     /// Un état par cause, rangé par [`Cause::rang`].
     ///
-    /// **UN SEUL VERROU POUR LES CINQ** : ils ne se prennent qu'au moment d'un
-    /// échec, c'est-à-dire jamais quand tout va bien, et cinq verrous
-    /// n'achèteraient de la concurrence que sur un serveur déjà en panne.
+    /// **UN SEUL VERROU POUR TOUS** : ils ne se prennent qu'au moment d'un
+    /// échec, c'est-à-dire jamais quand tout va bien, et un verrou par cause
+    /// n'achèterait de la concurrence que sur un serveur déjà en panne.
     etats: std::sync::Mutex<[Etat; TOUTES.len()]>,
 }
 

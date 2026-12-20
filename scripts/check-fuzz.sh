@@ -144,6 +144,7 @@ fuzz_ams_guard guard
 fuzz_ams_index_name index
 fuzz_ams_config config
 fuzz_ams_sasl sasl
+fuzz_ams_submission submission
 fuzz_ams_spf spf
 fuzz_ams_asl_fiche asl-fiche
 fuzz_ams_spf_eval spf-eval

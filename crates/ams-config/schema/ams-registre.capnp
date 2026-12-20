@@ -211,6 +211,9 @@ struct EnTetes {
   sauts @10 :UInt32;
   # Un en-tête a-t-il été tronqué à l'écriture ?
   tronque @11 :Bool;
+  # Combien de champs `From:`. Zéro aussi dans les fichiers d'avant 2026-12-20,
+  # et quand l'en-tête n'a pas été retenu.
+  nombreFrom @12 :UInt32;
 }
 
 enum IssueTransaction {
@@ -247,6 +250,9 @@ struct Transaction {
   tls @16 :Tls;
   # Ce que le pair a dit de lui par `XABOUT` (0.2.45).
   presentation @17 :Text;
+  # Le compte authentifié qui soumet ; vide pour du courrier entrant, et dans
+  # les fichiers d'avant 2026-12-20.
+  deposant @18 :Text;
 }
 
 # Une transaction écrite `acceptee`, que la remise n'a finalement pas pu

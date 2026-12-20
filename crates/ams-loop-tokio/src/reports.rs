@@ -591,7 +591,7 @@ impl ReportSpool {
                 Ok(()) => compte.sent = compte.sent.saturating_add(1),
                 // Ce qu'aucune reprise n'arrangerait : une adresse qu'on refuse
                 // d'écrire, un message qu'on n'a pas su composer.
-                Err(DeliveryFailure::Permanent) => {
+                Err(DeliveryFailure::Permanent | DeliveryFailure::Submission(_)) => {
                     compte.unsendable = compte.unsendable.saturating_add(1);
                 }
                 // Une écriture qui a échoué : le fichier reste, et c'est tout
@@ -636,7 +636,7 @@ impl ReportSpool {
         let destinataires = std::vec![String::from(adresse)];
         match file.deposer(&self.email, &destinataires, &[], "", &message, maintenant) {
             Ok(()) => compte.sent = compte.sent.saturating_add(1),
-            Err(DeliveryFailure::Permanent) => {
+            Err(DeliveryFailure::Permanent | DeliveryFailure::Submission(_)) => {
                 compte.unsendable = compte.unsendable.saturating_add(1);
             }
             Err(DeliveryFailure::Temporary) => {

@@ -71,6 +71,7 @@ mod appareil;
 mod applicatif;
 mod scram;
 mod store;
+mod submission;
 
 pub use appareil::{CLE_OCTETS, CONDENSAT_OCTETS, Cle, Refus, SIGNATURE_OCTETS, verifier};
 pub use applicatif::{
@@ -87,3 +88,4 @@ pub use store::{
     Account, DUMMY_HASH, Error, MEMORY_KIB, PARALLELISM, TIME_COST, authenticate, check_login,
     check_stored, hash_password, route,
 };
+pub use submission::{Gate, HEADER_MAX, Pass, Refusal, Step};

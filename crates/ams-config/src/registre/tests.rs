@@ -85,6 +85,7 @@ fn transaction(issue: IssueTransaction, complete: bool) -> Transaction {
         numero: 1,
         recue: 3,
         soumission: false,
+        deposant: String::from("jean"),
         mail_from: String::from("a@example.com"),
         destinataires: vec![
             Destinataire {
@@ -114,6 +115,7 @@ fn transaction(issue: IssueTransaction, complete: bool) -> Transaction {
             destinataires_visibles: 2,
             sauts: 3,
             tronque: true,
+            nombre_from: 2,
         },
         spf: complete.then(|| Spf {
             resultat: Resultat::Pass,
@@ -544,6 +546,12 @@ fn chaque_enregistrement_s_ecrit_en_json() {
         assert!(ligne.contains("\"type\":\"transaction\""), "{ligne}");
         assert!(ligne.contains("\"resultat\":\"softfail\""), "{ligne}");
     }
+    let ligne = en_json(&Enregistrement::Transaction(Box::new(transaction(
+        IssueTransaction::Acceptee,
+        true,
+    ))));
+    assert!(ligne.contains("\"deposant\":\"jean\""), "{ligne}");
+    assert!(ligne.contains("\"nombreFrom\":2"), "{ligne}");
     let abandon = en_json(&Enregistrement::Abandon(Abandon {
         session: [1; 16],
         numero: 2,
@@ -574,6 +582,7 @@ fn les_en_tetes_utiles_se_lisent() {
          Message-Id: <second@example.com>\r\n\
          From: A\r\n  <a@example.com>\r\n\
          Sender: s@example.com\r\n\
+         from: B <b@example.com>\r\n\
          Reply-To: r@autre.example\r\n\
          To: b@x.example, c@x.example\r\n\
          Cc: d@x.example\r\n\
@@ -591,6 +600,7 @@ fn les_en_tetes_utiles_se_lisent() {
     let vus = en_tetes(bloc.as_bytes());
     assert_eq!(vus.message_id, "<premier@example.com>");
     assert_eq!(vus.from, "A <a@example.com>");
+    assert_eq!(vus.nombre_from, 2, "le premier se garde, tous se comptent");
     assert_eq!(vus.sender, "s@example.com");
     assert_eq!(vus.reply_to, "r@autre.example");
     assert_eq!(vus.list_id, "<liste.example.com>");
@@ -602,7 +612,7 @@ fn les_en_tetes_utiles_se_lisent() {
     assert_eq!(vus.objet, Some(bonjour), "le premier objet l'emporte");
     // Des fins de ligne nues, et rien d'autre.
     let nu = en_tetes(b"ARC-Message-Signature: a\nARC-Authentication-Results: b\n");
-    assert!(nu.arc && nu.objet.is_none());
+    assert!(nu.arc && nu.objet.is_none() && nu.nombre_from == 0);
 }
 
 #[test]
@@ -648,4 +658,17 @@ fn une_liste_trop_longue_se_lit_bornee() {
         panic!("une transaction");
     };
     assert_eq!(relue, lue);
+}
+
+/// **UN FICHIER D'AVANT CES CHAMPS SE RELIT**, octets de l'époque à l'appui : ce
+/// qui manque vaut vide et zéro, et le reste est intact.
+#[test]
+fn une_transaction_d_avant_le_deposant_se_relit() {
+    let octets = include_bytes!("transaction-avant-deposant.bin");
+    let (relue, fin) = lire_trame(octets, 0).expect("relisible");
+    assert_eq!(fin, octets.len());
+    let mut attendue = transaction(IssueTransaction::Acceptee, true);
+    attendue.deposant = String::new();
+    attendue.entetes.nombre_from = 0;
+    assert_eq!(relue, Enregistrement::Transaction(Box::new(attendue)));
 }

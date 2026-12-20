@@ -589,7 +589,10 @@ impl TlsReports {
         match file.deposer(&self.email, &destinataires, &[], "", &message, maintenant()) {
             Ok(()) => Some(true),
             // Une adresse qu'on refuse d'écrire ne s'écrira pas mieux demain.
-            Err(crate::delivery::DeliveryFailure::Permanent) => Some(false),
+            Err(
+                crate::delivery::DeliveryFailure::Permanent
+                | crate::delivery::DeliveryFailure::Submission(_),
+            ) => Some(false),
             Err(crate::delivery::DeliveryFailure::Temporary) => None,
         }
     }

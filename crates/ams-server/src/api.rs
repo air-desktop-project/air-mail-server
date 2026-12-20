@@ -2267,8 +2267,9 @@ impl ApiMaildir {
     /// sait déjà qu'il l'a reçu, et lui montrer la liste révélerait les autres.
     fn submissions<'o>(&self, compte: &str, corps: &[u8], sortie: &'o mut [u8]) -> Served<'o> {
         let bornes = ams_mime::Limits::DEFAULT;
-        let Ok(message) = ams_mime::Message::parse(corps, &bornes) else {
-            return refus_de_depot(sortie);
+        let message = match ams_mime::Message::parse(corps, &bornes) {
+            Ok(message) => message,
+            Err(faute) => return self.refus_de_soumission(refus_d_en_tete(&faute), sortie),
         };
         // **LE CORPS SEUL SE SOUMET D'UN TENANT** — décision de l'exploitant :
         // les pièces jointes passent par un brouillon, par morceaux sur disque.
@@ -2289,14 +2290,11 @@ impl ApiMaildir {
                 .and_then(|table| table.droits(compte, titulaire))
                 .is_some_and(|droits| droits.contains(ams_config::Rights::SEND))
         };
-        let Some(expediteur) = ecrit_bien_en_son_nom(&vue, compte, peut_envoyer_pour, &message)
-        else {
-            // **LA MÊME RÈGLE QUE SMTP, ET DÉSORMAIS LE MÊME AVEU.** Cette porte
-            // refusait l'usurpation en silence : le `400` partait au déposant, et
-            // l'exploitant n'apprenait rien d'un compte authentifié qui tente
-            // d'écrire au nom d'un autre. C'est précisément ce qu'il veut voir.
-            crate::incidents::dire(&self.incidents, crate::incidents::Cause::Usurpation);
-            return refus_de_depot(sortie);
+        // **LA MÊME RÈGLE QUE SMTP, ET LE MÊME AVEU** : le motif part au déposant,
+        // et l'exploitant le lit au journal.
+        let expediteur = match auteur_permis(&vue, compte, peut_envoyer_pour, &message) {
+            Ok(adresse) => adresse,
+            Err(refus) => return self.refus_de_soumission(refus, sortie),
         };
         let Some(destinataires) = destinataires_de(&vue, &message, self.file.is_some()) else {
             return refus_de_depot(sortie);
@@ -2328,6 +2326,30 @@ impl ApiMaildir {
         self.copier_dans_envoyes(compte, &mut |ecrire| ecrire(corps));
         let combien = u64::try_from(destinataires.len()).unwrap_or(u64::MAX);
         rendre(render::write_metrics(&[("delivered", combien)], sortie))
+    }
+
+    /// Refuse une soumission : le motif au journal, et au déposant.
+    fn refus_de_soumission<'o>(
+        &self,
+        refus: ams_auth::Refusal,
+        sortie: &'o mut [u8],
+    ) -> Served<'o> {
+        use ams_api::Reason;
+        use ams_auth::Refusal;
+        use ams_mime::AuthorFault;
+        if let Some(cause) = crate::incidents::Cause::d_un_refus(refus) {
+            crate::incidents::dire(&self.incidents, cause);
+        }
+        let motif = match refus {
+            Refusal::Closed => Reason::BadMessage,
+            Refusal::Author(AuthorFault::Missing) => Reason::MissingAuthor,
+            Refusal::Author(AuthorFault::Repeated) => Reason::RepeatedAuthor,
+            Refusal::Author(AuthorFault::Unreadable) => Reason::UnreadableAuthor,
+            Refusal::NotEntitled => Reason::AuthorNotAllowed,
+            Refusal::HeaderTooLong => Reason::HeaderTooLong,
+            Refusal::Unreadable => Reason::UnreadableHeader,
+        };
+        probleme(motif, motif.status(), sortie)
     }
 
     /// Un geste sur un brouillon, qui ne rend rien de plus qu'un `204` ou une
@@ -2475,8 +2497,9 @@ impl ApiMaildir {
             Err(faute) => return faute_de_brouillon(faute, sortie),
         };
         let bornes = ams_mime::Limits::DEFAULT;
-        let Ok(message) = ams_mime::Message::parse(&corps, &bornes) else {
-            return refus_de_depot(sortie);
+        let message = match ams_mime::Message::parse(&corps, &bornes) {
+            Ok(message) => message,
+            Err(faute) => return self.refus_de_soumission(refus_d_en_tete(&faute), sortie),
         };
         let vue = self.comptes.vue();
         let peut_envoyer_pour = |titulaire: &str| {
@@ -2485,10 +2508,9 @@ impl ApiMaildir {
                 .and_then(|table| table.droits(compte, titulaire))
                 .is_some_and(|droits| droits.contains(ams_config::Rights::SEND))
         };
-        let Some(expediteur) = ecrit_bien_en_son_nom(&vue, compte, peut_envoyer_pour, &message)
-        else {
-            crate::incidents::dire(&self.incidents, crate::incidents::Cause::Usurpation);
-            return refus_de_depot(sortie);
+        let expediteur = match auteur_permis(&vue, compte, peut_envoyer_pour, &message) {
+            Ok(adresse) => adresse,
+            Err(refus) => return self.refus_de_soumission(refus, sortie),
         };
         let Some(destinataires) = destinataires_de(&vue, &message, self.file.is_some()) else {
             return refus_de_depot(sortie);
@@ -2498,24 +2520,17 @@ impl ApiMaildir {
         };
         let frontiere = format!("=_air_{id}_=");
         let mut remise = self.une_remise();
-        remise.begin(Some(expediteur));
-        // **CETTE PORTE AUSSI DOIT SE NOMMER** (0.2.46). `begin` remet
-        // l'identité à rien — « la boucle la repose juste après si le pair est
-        // authentifié » —, et la boucle SMTP le fait bien
-        // (`ams_loop_tokio::connection`, `delivery.submitter(compte)`). CETTE
-        // PORTE-LÀ NE LE FAISAIT PAS : la remise restait anonyme, et la garde de
-        // `deposer_les_sortants` — « une transaction anonyme n'émet jamais » —
-        // refusait DÉFINITIVEMENT tout destinataire d'ailleurs.
-        //
-        // Le défaut ne se voyait pas sur une remise locale, qui ne dépose rien
-        // en file : `POST /v1/drafts/{id}/send` rendait `{"delivered":1}` vers
-        // une boîte d'ici et échouait vers le monde entier. Mesuré le
-        // 2026-10-06 sur `mail.narro.ch` en 0.2.45.
+        // **CETTE PORTE AUSSI DIT QUI ÉCRIT**, comme la boucle SMTP et comme
+        // `deposer` : la remise contrôle alors l'auteur elle-même, et n'émet que
+        // pour un compte.
         //
         // **LE COMPTE AUTHENTIFIÉ, ET NON LE TITULAIRE DU `From:`** : c'est ce
-        // que la boucle SMTP nomme, et `ecrit_bien_en_son_nom` a déjà dit, juste
+        // que la boucle SMTP nomme, et `auteur_permis` a déjà dit, juste
         // au-dessus, que ce compte a le droit d'écrire sous cette adresse.
-        remise.submitter(compte.as_bytes());
+        remise.begin(
+            Some(expediteur),
+            ams_loop_tokio::Origin::Submission(compte.as_bytes()),
+        );
         for adresse in &destinataires {
             if remise.add_recipient(adresse).is_err() {
                 remise.abort();
@@ -4145,23 +4160,33 @@ fn boite_de<'r>(resource: &Resource<'r>) -> Option<&'r str> {
     }
 }
 
-/// Le `From:` du message appartient-il à ce compte ?
-fn ecrit_bien_en_son_nom<'m>(
+/// Pourquoi ce message ne se lit pas.
+fn refus_d_en_tete(faute: &ams_mime::Error) -> ams_auth::Refusal {
+    match faute {
+        ams_mime::Error::HeaderTooLong { .. } => ams_auth::Refusal::HeaderTooLong,
+        _ => ams_auth::Refusal::Unreadable,
+    }
+}
+
+/// L'auteur du message, si ce compte a le droit de l'affirmer.
+///
+/// **L'ADRESSE EST RENDUE, ET NON SEULEMENT VÉRIFIÉE** : c'est elle qui devient
+/// le chemin de retour d'un message mis en file, donc l'adresse à laquelle un
+/// rapport de non-remise reviendra. La retrouver ailleurs reviendrait à la relire
+/// deux fois, et deux lectures d'un même champ finissent par ne plus dire la même
+/// chose.
+fn auteur_permis<'m>(
     comptes: &[Account],
     compte: &str,
     peut_envoyer_pour: impl Fn(&str) -> bool,
     message: &ams_mime::Message<'m>,
-) -> Option<&'m [u8]> {
-    let champ = message.fields().find(|champ| champ.name_is(b"from"))?;
-    let adresse = ams_mime::bare_address(champ.raw_value())?;
-    // **L'ADRESSE EST RENDUE, ET NON SEULEMENT VÉRIFIÉE** : c'est elle qui
-    // devient le chemin de retour d'un message mis en file, donc l'adresse à
-    // laquelle un rapport de non-remise reviendra. La retrouver ailleurs
-    // reviendrait à la relire deux fois, et deux lectures d'un même champ
-    // finissent par ne plus dire la même chose.
+) -> Result<&'m [u8], ams_auth::Refusal> {
+    // **LA MÊME LECTURE QUE LA REMISE ET QUE LA SIGNATURE.**
+    let adresse = ams_mime::submission_author(message).map_err(ams_auth::Refusal::Author)?;
     ams_auth::route(comptes, adresse)
         .is_some_and(|vu| vu.login == compte || peut_envoyer_pour(&vu.login))
         .then_some(adresse)
+        .ok_or(ams_auth::Refusal::NotEntitled)
 }
 
 /// Les destinataires du message, s'ils sont tous lisibles et tous servables.
@@ -4596,9 +4621,8 @@ fn probleme(raison: ams_api::Reason, statut: StatusCode, sortie: &mut [u8]) -> S
 
 /// Un dépôt qu'on refuse.
 ///
-/// **UNE SEULE RÉPONSE POUR TOUTES LES RAISONS** : un en-tête illisible, un
-/// `From:` qui n'est pas à soi, un destinataire qu'on ne sait pas lire, un
-/// destinataire qui n'est pas d'ici. Les distinguer ferait de la soumission un
+/// **UNE SEULE RÉPONSE POUR LES DESTINATAIRES** : celui qu'on ne sait pas lire,
+/// et celui qui n'est pas d'ici. Les distinguer ferait de la soumission un
 /// moyen d'énumérer les comptes locaux, et un seul compte ouvert suffirait alors
 /// à dresser la liste de tous les autres.
 fn refus_de_depot(sortie: &mut [u8]) -> Served<'_> {
@@ -4672,14 +4696,13 @@ fn deposer(
     // **LE CHEMIN DE RETOUR D'ABORD**, comme la boucle SMTP le fait : c'est le
     // `From:` VÉRIFIÉ du déposant, donc l'une des adresses de son compte, et
     // c'est là qu'un rapport de non-remise reviendra.
-    remise.begin(Some(expediteur));
-    // **PUIS LE NOM DU DÉPOSANT** (0.2.46), comme la boucle SMTP le fait aussi
-    // (`ams_loop_tokio::connection`, `delivery.submitter(compte)`). `begin`
-    // remet l'identité à rien ; sans ce second geste la remise reste ANONYME, et
-    // la garde de `deposer_les_sortants` — « une transaction anonyme n'émet
-    // jamais » — refuse définitivement tout destinataire d'ailleurs. Le défaut
-    // ne se voyait pas en remise locale, qui ne dépose rien en file.
-    remise.submitter(compte.as_bytes());
+    //
+    // **ET LE NOM DU DÉPOSANT AVEC LUI** : la remise contrôle l'auteur et n'émet
+    // que pour un compte.
+    remise.begin(
+        Some(expediteur),
+        ams_loop_tokio::Origin::Submission(compte.as_bytes()),
+    );
     for adresse in destinataires {
         remise.add_recipient(adresse)?;
     }
@@ -4745,7 +4768,7 @@ fn pas_encore(sortie: &mut [u8]) -> Served<'_> {
 mod tests {
     use ams_session::imap::MessageInfo;
 
-    use super::{Resume, destinataires_de, ecrit_bien_en_son_nom, ligne_de, message_a_remettre};
+    use super::{Resume, auteur_permis, destinataires_de, ligne_de, message_a_remettre};
 
     /// Deux comptes du magasin, avec leurs adresses.
     fn comptes() -> std::vec::Vec<super::Account> {
@@ -4789,7 +4812,7 @@ mod tests {
         let brut = std::format!("{entete}\r\n\r\n");
         let bornes = ams_mime::Limits::DEFAULT;
         let message = ams_mime::Message::parse(brut.as_bytes(), &bornes).expect("lisible");
-        ecrit_bien_en_son_nom(&comptes(), compte, |_| false, &message).is_some()
+        auteur_permis(&comptes(), compte, |_| false, &message).is_ok()
     }
 
     /// **UN COMPTE N'ÉCRIT QU'EN SON NOM.**
@@ -5276,6 +5299,153 @@ mod porte_http {
             "une soumission pour l'ailleurs doit partir, pas échouer"
         );
         assert_eq!(en_file(&ephemere.0), 1, "le message doit être EN FILE");
+    }
+
+    /// **L'API CONTRÔLE L'AUTEUR COMME SMTP**, par la soumission directe comme par
+    /// le brouillon : rien n'atteint une boîte ni la file autrement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn l_auteur_d_une_soumission_est_toujours_controle() {
+        let long = "X-Remplissage: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n".repeat(4_700);
+        let vers = "To: marie@example.com, tiers@ailleurs.test\r\n";
+        let formes = [
+            (
+                "ordinaire",
+                std::format!("From: marie@example.com\r\n{vers}\r\ncorps\r\n"),
+            ),
+            (
+                "sans corps",
+                std::format!("From: marie@example.com\r\n{vers}"),
+            ),
+            (
+                "plus de 256 Kio d'en-tête",
+                std::format!("From: marie@example.com\r\n{vers}{long}\r\ncorps\r\n"),
+            ),
+            (
+                "deux auteurs, jean d'abord",
+                std::format!(
+                    "From: jean@example.com\r\nFrom: marie@example.com\r\n{vers}\r\ncorps\r\n"
+                ),
+            ),
+            (
+                "deux auteurs, jean ensuite",
+                std::format!(
+                    "From: marie@example.com\r\nFrom: jean@example.com\r\n{vers}\r\ncorps\r\n"
+                ),
+            ),
+            (
+                "un blanc avant les deux-points",
+                std::format!("From : marie@example.com\r\n{vers}\r\ncorps\r\n"),
+            ),
+            (
+                "deux auteurs, un blanc au second",
+                std::format!(
+                    "From: jean@example.com\r\nFrom : marie@example.com\r\n{vers}\r\ncorps\r\n"
+                ),
+            ),
+            (
+                "replié",
+                std::format!("From:\r\n marie@example.com\r\n{vers}\r\ncorps\r\n"),
+            ),
+            (
+                "première ligne malformée",
+                std::format!("nimporte quoi\r\nFrom: marie@example.com\r\n{vers}\r\ncorps\r\n"),
+            ),
+            ("aucun auteur", std::format!("{vers}\r\ncorps\r\n")),
+            (
+                "en-tête vide",
+                std::format!("\r\nFrom: marie@example.com\r\n{vers}\r\ncorps\r\n"),
+            ),
+            (
+                "fins de ligne nues",
+                std::format!("From: marie@example.com\r\n{vers}\r\ncorps\r\n")
+                    .replace("\r\n", "\n"),
+            ),
+        ];
+        for (nom, lettre) in &formes {
+            for brouillon in [false, true] {
+                let (ephemere, api, _) = api("auteur-controle");
+                let brouillons = Arc::new(crate::brouillons::Brouillons::new(
+                    ephemere.0.join("brouillons"),
+                    1_048_576,
+                ));
+                let api = api
+                    .avec_brouillons(brouillons)
+                    .avec_file(une_file(&ephemere.0), 1_048_576);
+                let mut sortie = std::vec![0_u8; 4096];
+                let statut = if brouillon {
+                    let rendu = api.creer_un_brouillon("jean", lettre.as_bytes(), &mut sortie);
+                    let corps = std::string::String::from_utf8_lossy(rendu.body).into_owned();
+                    match corps
+                        .split("\"id\":\"")
+                        .nth(1)
+                        .and_then(|r| r.split('"').next())
+                    {
+                        Some(id) => {
+                            let mut sortie = std::vec![0_u8; 4096];
+                            api.envoyer_le_brouillon("jean", id, &mut sortie).status
+                        }
+                        None => rendu.status,
+                    }
+                } else {
+                    api.submissions("jean", lettre.as_bytes(), &mut sortie)
+                        .status
+                };
+                let recus = std::fs::read_dir(ephemere.0.join("marie").join("new"))
+                    .map_or(0, Iterator::count);
+                let partis = en_file(&ephemere.0);
+                assert_eq!(
+                    recus + partis,
+                    0,
+                    "{nom} (brouillon : {brouillon}) : {statut:?}"
+                );
+                assert_ne!(statut.class(), 2, "{nom} (brouillon : {brouillon})");
+            }
+        }
+    }
+
+    /// **L'API DIT LE MOTIF DE SON REFUS**, au déposant comme au journal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chaque_refus_d_une_soumission_dit_son_motif() {
+        use crate::incidents::Cause;
+        let long = "X-Long: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n".repeat(7_000);
+        for (entete, motif, cause) in [
+            ("", "pas de champ From", Cause::SansAuteur),
+            (
+                "From: jean@example.com\r\nFrom: jean@example.com\r\n",
+                "plusieurs champs From",
+                Cause::PlusieursAuteurs,
+            ),
+            (
+                "From: marie@example.com <jean@example.com>\r\n",
+                "une seule adresse",
+                Cause::AuteurIllisible,
+            ),
+            (
+                "From: marie@example.com\r\n",
+                "ne peut pas écrire sous cette adresse",
+                Cause::Usurpation,
+            ),
+            (
+                "From: personne@example.com\r\n",
+                "ne peut pas écrire sous cette adresse",
+                Cause::Usurpation,
+            ),
+            (&long, "trop long", Cause::EnTeteTropLong),
+            (
+                "From : jean@example.com\r\n",
+                "ne se lit pas",
+                Cause::EnTeteIllisible,
+            ),
+        ] {
+            let (_ephemere, api, _) = api("motifs");
+            let lettre = std::format!("{entete}To: marie@example.com\r\n\r\ncorps\r\n");
+            let mut sortie = std::vec![0_u8; 4096];
+            let rendu = api.submissions("jean", lettre.as_bytes(), &mut sortie);
+            let corps = std::string::String::from_utf8_lossy(rendu.body);
+            assert_eq!(rendu.status, StatusCode::BAD_REQUEST, "{corps}");
+            assert!(corps.contains(motif), "{motif} : {corps}");
+            assert_eq!(api.incidents.bilan(), std::vec![(cause, 1)]);
+        }
     }
 
     /// La même chose par l'autre porte : le brouillon, qui compose puis envoie.

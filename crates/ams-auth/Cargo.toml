@@ -9,6 +9,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# L'en-tête d'un message soumis, et son auteur : `submission` juge ce que
+# `ams-mime` lit, et ne relit rien à sa façon.
+ams-mime = { workspace = true }
 ams-sasl = { workspace = true }
 argon2 = { workspace = true }
 # Le SCELLEMENT du vérificateur SCRAM (RFC 8439). DÉJÀ DANS L'ARBRE :
