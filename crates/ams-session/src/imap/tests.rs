@@ -25,6 +25,10 @@ const BORNES: Limits = Limits::DEFAULT;
 struct UnCompte(AvecScram);
 
 impl Authenticator for UnCompte {
+    fn available(&self) -> bool {
+        self.0 != AvecScram::Ferme
+    }
+
     fn authenticate(&self, credentials: &Credentials<'_>) -> bool {
         credentials.authentication_identity == COMPTE && credentials.password == SECRET
     }
@@ -7199,4 +7203,28 @@ fn rename_transcrit_les_noms_d_un_client_rev1() {
         texte.contains("a004 BAD RENAME expects two mailbox names"),
         "{texte}"
     );
+}
+
+/// **QUAND AUCUN COMPTE NE S'OUVRE, LE BON SECRET ET LE MAUVAIS LISENT LA MÊME
+/// ERREUR TEMPORAIRE** (§7.1 de RFC 9051), et aucun des deux n'est une faute.
+#[test]
+fn quand_rien_ne_s_ouvre_le_refus_est_temporaire_et_sans_faute() {
+    let mut session = nouvelle_scram(AvecScram::Ferme);
+    for commande in [
+        &b"a LOGIN jean ouvre-toi\r\n"[..],
+        b"a LOGIN jean autre\r\n",
+        b"a AUTHENTICATE PLAIN\r\n",
+        b"a AUTHENTICATE PLAIN AGplYW4Ab3V2cmUtdG9p\r\n",
+        b"a AUTHENTICATE SCRAM-SHA-256\r\n",
+    ] {
+        let mut sortie = [0_u8; 512];
+        let tour = session.handle(commande, &mut sortie).expect("réponse");
+        assert_eq!(
+            tour.reply(),
+            b"a NO [UNAVAILABLE] Temporary authentication failure\r\n"
+        );
+        assert_eq!(tour.action(), Action::Continue);
+        assert!(!tour.peer_fault());
+    }
+    assert_eq!(session.state(), State::NotAuthenticated);
 }

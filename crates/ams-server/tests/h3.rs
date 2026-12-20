@@ -565,6 +565,95 @@ async fn l_administration_se_sert_avec_le_bon_jeton() {
     );
 }
 
+/// **LES ADRESSES PERMISES VALENT AUSSI EN HTTP/3**, à l'ouverture comme à la
+/// requête suivante de la MÊME connexion.
+#[tokio::test(flavor = "current_thread")]
+async fn les_adresses_permises_valent_en_h3() {
+    let atelier = atelier("acces-h3");
+    let Some((autorite, cert, cle)) = materiel(atelier.chemin()) else {
+        eprintln!("SAUTÉ : {SANS_OPENSSL}");
+        return;
+    };
+    let chemin_cert = atelier.chemin().join("srv.pem");
+    let chemin_cle = atelier.chemin().join("srv.key");
+    std::fs::write(&chemin_cert, &cert).expect("le certificat s'écrit");
+    std::fs::write(&chemin_cle, &cle).expect("la clé s'écrit");
+    let magasin = ecrire_le_magasin(
+        atelier.chemin(),
+        &[ams_auth::Account {
+            login: String::from("jean"),
+            hash: ams_auth::hash_password(b"ouvre-toi", b"seize octets ici").expect("hachable"),
+            addresses: vec![String::from("jean@example.com")],
+        }],
+    );
+    let (smtp, http, h3) = (port_libre(), port_libre(), port_libre());
+    let config = configuration(
+        atelier.chemin(),
+        smtp,
+        http,
+        h3,
+        &chemin_cert,
+        &chemin_cle,
+        &magasin,
+    );
+    let acces = atelier.chemin().join("acces.bin");
+    let mut lue =
+        ams_config::decode(&std::fs::read(&config).expect("relisible")).expect("décodable");
+    lue.access = acces.display().to_string();
+    std::fs::write(&config, ams_config::encode(&lue).expect("encodable")).expect("écriture");
+    let serveur = lancer(&config, &format!("127.0.0.1:{h3}/udp"));
+    let adresse = format!("127.0.0.1:{h3}").parse().expect("une adresse");
+    let mut client = Client::new(config_client(&autorite), adresse).await;
+    serrer_la_main(&mut client).await;
+
+    // Le fichier nommé n'est pas là : personne n'entre.
+    let identifiants = br#"{"login":"jean","password":"ouvre-toi"}"#;
+    envoyer_une_requete(&mut client, 0, 20, b"/v1/tokens", None, identifiants).await;
+    let texte = String::from_utf8_lossy(&attendre_la_reponse(&mut client, 0).await).to_string();
+    assert!(texte.contains("\"status\":503"), "{texte}");
+    ams_fichier::poser(&acces, &ams_config::encode_access(&[]).expect("encodable"))
+        .expect("le fichier se pose");
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+
+    envoyer_une_requete(&mut client, 4, 20, b"/v1/tokens", None, identifiants).await;
+    let texte = String::from_utf8_lossy(&attendre_la_reponse(&mut client, 4).await).to_string();
+    let jeton = texte
+        .split_once("\"token\":\"")
+        .and_then(|(_, reste)| reste.split_once('"'))
+        .map(|(jeton, _)| jeton.to_string())
+        .unwrap_or_else(|| panic!("un jeton attendu : {texte} — {}", serveur.journal()));
+
+    let regle = ams_config::AccessRule {
+        login: String::from("jean"),
+        mode: ams_config::AccessMode::Enforce,
+        networks: vec![ams_guard::Network::parse("192.0.2.0/24").expect("un réseau")],
+    };
+    ams_fichier::poser(
+        &acces,
+        &ams_config::encode_access(&[regle]).expect("encodable"),
+    )
+    .expect("la règle se pose");
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+
+    // Le second chemin n'est pas de sa portée : il lit la même chose.
+    for (flux, chemin) in [(8, &b"/v1/mailboxes"[..]), (12, b"/v1/accounts")] {
+        envoyer_une_requete(&mut client, flux, 17, chemin, Some(&jeton), &[]).await;
+        let texte =
+            String::from_utf8_lossy(&attendre_la_reponse(&mut client, flux).await).to_string();
+        assert!(texte.contains("\"status\":401"), "{texte}");
+    }
+    envoyer_une_requete(&mut client, 16, 20, b"/v1/tokens", None, identifiants).await;
+    let texte = String::from_utf8_lossy(&attendre_la_reponse(&mut client, 16).await).to_string();
+    assert!(texte.contains("\"status\":401"), "{texte}");
+    assert!(
+        serveur
+            .journal()
+            .contains("ALERTE adresse-non-permise compte=\"jean\" source=127.0.0.1"),
+        "{}",
+        serveur.journal()
+    );
+}
+
 /// Frappe un jeton portant cette portée, comme `air-mail-admin token` le ferait.
 fn frapper_un_jeton(portee: ams_api::Scope) -> String {
     let clef = ams_api::key_from_hex(CLEF).expect("le secret d'essai est licite");

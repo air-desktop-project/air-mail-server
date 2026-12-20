@@ -114,8 +114,9 @@ COMMANDES
                         mots de passe applicatifs : sans cela, un compte recréé
                         sous le même nom en hériterait.
     access init <accès>
-                        crée un fichier sans règle, que nommera ensuite
-                        `config write … --access`.
+                        crée un fichier sans règle. À FAIRE AVANT de nommer ce
+                        fichier par `config write … --access` : absent au
+                        démarrage du serveur, il ferme tous les comptes.
     access add <accès> --accounts <comptes> --login <nom>
                --network <réseau>... [--audit <répertoire>]
                         borne les adresses d'où un compte peut s'authentifier,
@@ -1152,6 +1153,16 @@ fn ecrire(fichier: &Path, arguments: &[&str]) -> ExitCode {
         eprintln!("air-mail-admin : `{}` : {erreur}", fichier.display());
         return ExitCode::FAILURE;
     }
+    if !config.access.is_empty()
+        && let Err(erreur) = std::fs::metadata(&config.access)
+    {
+        eprintln!(
+            "air-mail-admin : ATTENTION, `{0}` : {erreur}. Le serveur qui démarre sans pouvoir \
+             lire ce fichier N'OUVRE AUCUN COMPTE. S'il n'existe pas encore : \
+             `air-mail-admin access init {0}`.",
+            config.access
+        );
+    }
     println!(
         "écrit : {} ({} octets) — domaine `{}`, écoute `{}`",
         fichier.display(),
@@ -1471,7 +1482,14 @@ fn afficher(config: &Configuration) {
         if config.access.is_empty() {
             String::from("AUCUN FICHIER — aucun compte n'est restreint")
         } else {
-            format!("fichier `{}`", config.access)
+            format!(
+                "fichier `{}`{}",
+                config.access,
+                match std::fs::metadata(&config.access) {
+                    Ok(_) => "",
+                    Err(_) => " — INTROUVABLE D'ICI ; absent, il ferme tous les comptes",
+                }
+            )
         }
     );
     println!(

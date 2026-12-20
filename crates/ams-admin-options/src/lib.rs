@@ -741,9 +741,11 @@ OPTIONS DE `config write`
                         autre.
     --access <chemin>
                         les adresses permises par compte : d'où chacun peut
-                        s'authentifier. `air-mail-admin access init` le crée.
-                        Sans cette option, aucun compte n'est restreint.
-                        CETTE VERSION L'ÉCRIT ET NE L'APPLIQUE PAS ENCORE.
+                        s'authentifier. Sans cette option, aucun compte n'est
+                        restreint. CRÉEZ-LE D'ABORD, par `air-mail-admin access
+                        init` : ABSENT OU ILLISIBLE AU DÉMARRAGE, IL FERME TOUS
+                        LES COMPTES jusqu'à ce qu'il se lise ; le courrier
+                        arrive.
     --drafts <répertoire>
                         où l'API compose les messages avec pièces jointes :
                         le corps d'abord, les pièces jointes ensuite, par

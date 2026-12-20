@@ -224,6 +224,13 @@ pub enum Reason {
     /// `"status":400` — sous une ligne `503`. C'est exactement le défaut que
     /// `pas_encore()` avait déjà porté, et que son commentaire raconte.
     DeliveryUnavailable,
+    /// **Aucun compte ne s'ouvre pour l'instant**, quel que soit ce qu'on
+    /// présente : le serveur ne sait pas lire les règles qui disent d'où
+    /// chacun peut entrer.
+    ///
+    /// `503`, et rendue AVANT de regarder ce qui est présenté : la même à tous,
+    /// elle ne dit rien d'un secret. Le client réessaie plus tard.
+    AccountsUnavailable,
     /// Le message n'a aucun champ `From:`.
     MissingAuthor,
     /// Le message porte plusieurs champs `From:`.
@@ -285,12 +292,12 @@ impl Reason {
         }
     }
 
-    /// Les trente-huit motifs, pour les ÉNUMÉRER.
+    /// Les trente-neuf motifs, pour les ÉNUMÉRER.
     ///
     /// **C'EST UN TABLEAU, ET NON UN `match`** : il faut pouvoir les parcourir —
     /// le document OpenAPI énumère les types de refus, et un `match` ne se
     /// parcourt pas. Un essai exige qu'il les porte tous, une fois chacun.
-    pub const TOUS: [Self; 38] = [
+    pub const TOUS: [Self; 39] = [
         Self::BadPath,
         Self::PathTooLong,
         Self::NoSuchResource,
@@ -323,6 +330,7 @@ impl Reason {
         Self::TooManyRequests,
         Self::AttestationRefused,
         Self::DeliveryUnavailable,
+        Self::AccountsUnavailable,
         Self::MissingAuthor,
         Self::RepeatedAuthor,
         Self::UnreadableAuthor,
@@ -382,7 +390,9 @@ impl Reason {
             // §15.6.4 de RFC 9110 : « the server is currently unable to handle
             // the request due to a temporary overload or scheduled
             // maintenance ». Une file qui n'a pas pris est de cet ordre.
-            Self::DeliveryUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::DeliveryUnavailable | Self::AccountsUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -441,6 +451,9 @@ impl Reason {
             }
             Self::AttestationRefused => "l'attestation de la clef n'est pas recevable",
             Self::DeliveryUnavailable => "la remise n'est pas possible pour l'instant ; réessayez",
+            Self::AccountsUnavailable => {
+                "aucun compte ne s'ouvre pour l'instant ; réessayez plus tard"
+            }
             Self::UnknownEncoding => {
                 "cette partie porte un encodage que le serveur ne sait pas défaire ; lisez le message brut"
             }

@@ -11,9 +11,19 @@ const COMPTE: &[u8] = b"jean";
 const SECRET: &[u8] = b"ouvre-toi";
 
 /// Une politique qui connaît un compte.
-struct UnCompte;
+struct UnCompte {
+    /// Aucun compte ne s'ouvre pour l'instant.
+    ferme: bool,
+}
+
+/// Un compte, et le service qui va.
+const OUVERT: UnCompte = UnCompte { ferme: false };
 
 impl Authenticator for UnCompte {
+    fn available(&self) -> bool {
+        !self.ferme
+    }
+
     fn authenticate(&self, credentials: &Credentials<'_>) -> bool {
         credentials.authentication_identity == COMPTE && credentials.password == SECRET
     }
@@ -78,7 +88,7 @@ impl Mailbox for Boite {
 }
 
 fn session() -> Session<UnCompte, Boite> {
-    Session::new(Limits::DEFAULT, true, UnCompte)
+    Session::new(Limits::DEFAULT, true, OUVERT)
 }
 
 /// Joue une ligne et rend la réponse.
@@ -299,7 +309,7 @@ fn stls_ne_se_repete_pas_et_n_existe_pas_sans_de_quoi_chiffrer() {
         "-ERR Already using TLS\r\n"
     );
 
-    let mut sans = Session::new(Limits::DEFAULT, false, UnCompte);
+    let mut sans = Session::new(Limits::DEFAULT, false, OUVERT);
     assert_eq!(
         jouer(&mut sans, b"STLS\r\n"),
         "-ERR Command not supported\r\n"
@@ -316,7 +326,7 @@ fn les_capacites_disent_ce_qui_est_reellement_servi() {
     assert_eq!(tour.action(), Action::SendListing);
     assert_eq!(
         multiligne(&mut session),
-        ["TOP\r\n", "UIDL\r\n", "STLS\r\n", ".\r\n"]
+        ["TOP\r\n", "UIDL\r\n", "RESP-CODES\r\n", "STLS\r\n", ".\r\n"]
     );
 
     // Une fois chiffré : `USER` apparaît, `STLS` disparaît.
@@ -324,7 +334,7 @@ fn les_capacites_disent_ce_qui_est_reellement_servi() {
     session.handle(b"CAPA\r\n", &mut tampon).expect("réponse");
     assert_eq!(
         multiligne(&mut session),
-        ["TOP\r\n", "UIDL\r\n", "USER\r\n", ".\r\n"]
+        ["TOP\r\n", "UIDL\r\n", "RESP-CODES\r\n", "USER\r\n", ".\r\n"]
     );
 }
 
@@ -686,7 +696,7 @@ fn un_nom_trop_long_pour_la_session_est_refuse_meme_si_la_grammaire_l_accepte() 
         max_argument_octets: 200,
         ..Limits::DEFAULT
     };
-    let mut session = Session::new(larges, true, UnCompte);
+    let mut session = Session::new(larges, true, OUVERT);
     session.on_tls_established();
     let long = std::format!("USER {}\r\n", "a".repeat(100));
     assert_eq!(
@@ -772,4 +782,24 @@ fn la_boite_de_test_ne_repond_pas_pour_un_message_qui_n_existe_pas() {
     assert!(boite.uid(hors_bornes).is_none());
     let mut effacable = boite;
     assert!(!effacable.mark_deleted(hors_bornes));
+}
+
+/// **QUAND AUCUN COMPTE NE S'OUVRE, LE BON SECRET ET LE MAUVAIS LISENT LA MÊME
+/// ERREUR TEMPORAIRE**, et aucun des deux n'est une faute.
+#[test]
+fn quand_rien_ne_s_ouvre_le_refus_est_temporaire_et_sans_faute() {
+    let mut session: Session<UnCompte, Boite> =
+        Session::new(Limits::DEFAULT, true, UnCompte { ferme: true });
+    session.on_tls_established();
+    jouer(&mut session, b"USER jean\r\n");
+    for secret in [&b"PASS ouvre-toi\r\n"[..], b"PASS autre\r\n"] {
+        let mut tampon = [0_u8; 512];
+        let tour = session.handle(secret, &mut tampon).expect("réponse");
+        assert_eq!(
+            tour.reply(),
+            b"-ERR [SYS/TEMP] Temporary authentication failure\r\n"
+        );
+        assert_eq!(tour.action(), Action::Continue);
+        assert!(!tour.peer_fault());
+    }
 }

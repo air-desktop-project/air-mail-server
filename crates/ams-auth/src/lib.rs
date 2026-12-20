@@ -86,6 +86,6 @@ pub use scram::{
 };
 pub use store::{
     Account, DUMMY_HASH, Error, MEMORY_KIB, PARALLELISM, TIME_COST, authenticate, check_login,
-    check_stored, hash_password, route,
+    check_stored, est_ce_compte, hash_password, route,
 };
 pub use submission::{Gate, HEADER_MAX, Pass, Refusal, Step};

@@ -249,7 +249,9 @@ règle n'est pas restreint. Le serveur lit le fichier que <code>--access</code>
 nomme ; ces commandes l'écrivent.</p>
 <dl>
 <dt>access init &lt;accès&gt;</dt>
-<dd><p>crée un fichier sans règle, et refuse d'en écraser un.</p></dd>
+<dd><p>crée un fichier sans règle, et refuse d'en écraser un. À faire avant de le
+nommer dans la configuration : absent au démarrage, il ferme tous les
+comptes.</p></dd>
 <dt>access add &lt;accès&gt; --accounts &lt;comptes&gt; --login &lt;nom&gt; --network &lt;réseau&gt;... [--audit &lt;répertoire&gt;]</dt>
 <dd><p>pose la règle d'un compte, ou ajoute des réseaux à celle qu'il a.
 <strong>Une règle naît en observation</strong> : elle journalise et ne refuse
@@ -279,7 +281,24 @@ source vue depuis trente jours serait coupée, à moins de
 délégués : <code>--delegations</code> les nomme. Un jeton d'administration de
 l'API peut la déléguer.</p></dd>
 </dl>
-<p><strong>Cette version écrit ces règles et ne les applique pas encore.</strong></p>
+<p>Tout changement vaut sans redémarrage, en une seconde. La règle s'applique à
+chaque authentification du compte, sous n'importe lequel de ses noms, et à
+chaque requête de l'API ; les sessions SMTP, IMAP et POP3 déjà ouvertes
+continuent jusqu'à leur fin. Le pair refusé lit la réponse d'un mauvais mot de
+passe. La source est celle de la connexion : derrière un mandataire, celle du
+mandataire.</p>
+<p>Une preuve juste venue d'une adresse non permise s'écrit au journal du
+service, au niveau <em>alerte</em>, avec le mot
+<strong>adresse-non-permise</strong> et les champs <strong>compte=</strong>,
+<strong>source=</strong>, <strong>preuve=</strong> et <strong>suite=</strong>,
+au plus une fois par heure pour une même adresse :</p>
+<pre>journalctl -u air-mail-server -p alert</pre>
+<p>Pour lever une règle, employez <strong>access remove</strong>, et n'effacez
+pas le fichier. <strong>ABSENT OU ILLISIBLE AU DÉMARRAGE DU SERVEUR, IL FERME
+TOUS LES COMPTES</strong> jusqu'à ce qu'il se lise ; le courrier entrant, lui,
+est reçu. Illisible en marche, les dernières règles lues restent appliquées. Un
+fichier abîmé ne se répare pas : refaites ses règles dans un fichier neuf, à
+côté, puis mettez-le à sa place par <code>mv</code>.</p>
 
 <h3>SCRAM</h3>
 <dl>

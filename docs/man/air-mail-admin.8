@@ -232,7 +232,8 @@ règle n'est pas restreint. Le serveur lit le fichier que
 nomme ; ces commandes l'écrivent.
 .TP
 .BI "access init " accès
-crée un fichier sans règle, et refuse d'en écraser un.
+crée un fichier sans règle, et refuse d'en écraser un. À faire avant de le
+nommer dans la configuration : absent au démarrage, il ferme tous les comptes.
 .TP
 .BI "access add " "accès " \-\-accounts " comptes " \-\-login " nom " \
 \-\-network " réseau" "\&... [" \-\-audit " répertoire" ]
@@ -281,7 +282,37 @@ délégués :
 .B \-\-delegations
 les nomme. Un jeton d'administration de l'API peut la déléguer.
 .PP
-.B Cette version écrit ces règles et ne les applique pas encore.
+Tout changement vaut sans redémarrage, en une seconde. La règle s'applique à
+chaque authentification du compte, sous n'importe lequel de ses noms, et à
+chaque requête de l'API ; les sessions SMTP, IMAP et POP3 déjà ouvertes
+continuent jusqu'à leur fin. Le pair refusé lit la réponse d'un mauvais mot de
+passe. La source est celle de la connexion : derrière un mandataire, celle du
+mandataire.
+.PP
+Une preuve juste venue d'une adresse non permise s'écrit au journal du service,
+au niveau
+.IR alerte ,
+avec le mot
+.B adresse\-non\-permise
+et les champs
+.BR compte= ", " source= ", " preuve= " et " suite= ,
+au plus une fois par heure pour une même adresse :
+.PP
+.nf
+.RS
+journalctl \-u air\-mail\-server \-p alert
+.RE
+.fi
+.PP
+Pour lever une règle, employez
+.BR "access remove" ,
+et n'effacez pas le fichier.
+.B ABSENT OU ILLISIBLE AU DÉMARRAGE DU SERVEUR, IL FERME TOUS LES COMPTES
+jusqu'à ce qu'il se lise ; le courrier entrant, lui, est reçu. Illisible en
+marche, les dernières règles lues restent appliquées. Un fichier abîmé ne se
+répare pas : refaites ses règles dans un fichier neuf, à côté, puis mettez-le à
+sa place par
+.BR mv .
 .
 .SS SCRAM
 .TP

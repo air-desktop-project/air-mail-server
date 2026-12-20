@@ -22,7 +22,7 @@ use crate::error::Reason;
 /// Le `match` ci-dessous la rend exhaustive **à la compilation** : un motif de
 /// plus ne compile pas tant qu'on ne l'y a pas mis. C'est la même discipline
 /// que `Resource::scope`, et pour la même raison.
-fn toutes() -> [Reason; 38] {
+fn toutes() -> [Reason; 39] {
     // Ce `match` ne sert qu'à faire échouer la compilation si un motif
     // s'ajoute : sa valeur est jetée, sa VÉRIFICATION est tout l'objet.
     const fn _exhaustive(reason: Reason) -> u8 {
@@ -65,6 +65,7 @@ fn toutes() -> [Reason; 38] {
             Reason::AuthorNotAllowed => 35,
             Reason::HeaderTooLong => 36,
             Reason::UnreadableHeader => 37,
+            Reason::AccountsUnavailable => 38,
         }
     }
     [
@@ -106,6 +107,7 @@ fn toutes() -> [Reason; 38] {
         Reason::AuthorNotAllowed,
         Reason::HeaderTooLong,
         Reason::UnreadableHeader,
+        Reason::AccountsUnavailable,
     ]
 }
 
@@ -193,9 +195,10 @@ fn nos_propres_fautes_se_disent_pareil() {
     // parce que le client a quelque chose à en tirer : l'un lui dit que
     // l'exploitant n'a pas configuré la capacité — inutile d'insister —, l'autre
     // que ce n'est que pour l'instant, et donc qu'il peut revenir.
-    const NOMMES: [(Reason, &str); 2] = [
+    const NOMMES: [(Reason, &str); 3] = [
         (Reason::NotImplemented, "/problems/not-implemented"),
         (Reason::DeliveryUnavailable, "/problems/service-unavailable"),
+        (Reason::AccountsUnavailable, "/problems/service-unavailable"),
     ];
     for (reason, type_attendu) in NOMMES {
         assert!(

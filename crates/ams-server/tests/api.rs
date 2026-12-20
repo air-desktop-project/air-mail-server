@@ -4455,6 +4455,319 @@ fn un_mot_de_passe_applicatif_ouvre_smtp_et_pas_l_api() {
     assert_eq!(code, "404", "révoquer deux fois rend 404");
 }
 
+/// Pose une règle d'adresses sur `marie`, et laisse au serveur le temps de la
+/// voir — sans le redémarrer.
+fn poser_la_regle(fichier: &Path, mode: ams_config::AccessMode, reseau: &str) {
+    let regle = ams_config::AccessRule {
+        login: String::from("marie"),
+        mode,
+        networks: vec![ams_guard::Network::parse(reseau).expect("un réseau")],
+    };
+    ams_fichier::poser(
+        fichier,
+        &ams_config::encode_access(&[regle]).expect("encodable"),
+    )
+    .expect("la règle se pose");
+    std::thread::sleep(Duration::from_millis(1_200));
+}
+
+/// **UN COMPTE RESTREINT NE S'OUVRE QUE DE SES RÉSEAUX, PAR TOUTES SES PORTES,
+/// ET LE REFUS NE DIT RIEN** : mot de passe, applicatif, clef d'appareil,
+/// invitation, et jeton déjà frappé.
+///
+/// Le client est en `127.0.0.1` : la règle permet d'abord un réseau où il n'est
+/// pas, puis le sien.
+#[test]
+fn les_adresses_permises_valent_a_chaque_porte_et_a_chaque_requete() {
+    let atelier = atelier("api-acces");
+    let Some((cert, cle)) = paire(&atelier.0) else {
+        panic!("{SANS_OPENSSL}");
+    };
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("IGNORÉ : `curl` est absent — cet essai n'a RIEN éprouvé.");
+        return;
+    }
+    let empreinte =
+        ams_auth::hash_password(b"secret-initial", b"seize octets ici").expect("hachable");
+    let magasin = atelier.0.join("comptes.bin");
+    ams_fichier::poser(
+        &magasin,
+        &ams_config::encode_accounts(&[ams_auth::Account {
+            login: String::from("marie"),
+            hash: empreinte,
+            addresses: vec![String::from("marie@example.com")],
+        }])
+        .expect("encodable"),
+    )
+    .expect("le magasin s'écrit");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&magasin, std::fs::Permissions::from_mode(0o600))
+            .expect("permissions");
+    }
+    let acces = atelier.0.join("acces.bin");
+    let audit = atelier.0.join("audit");
+    let port_smtp = port_libre();
+    let port_http = port_libre();
+    let config = configuration_complete(
+        &atelier,
+        port_smtp,
+        Tls {
+            certificate_chain_path: cert.display().to_string(),
+            private_key_path: cle.display().to_string(),
+        },
+        &magasin.display().to_string(),
+        &atelier.0.join("appareils.bin").display().to_string(),
+        "",
+        &format!("127.0.0.1:{port_http}"),
+        "",
+        CLEF,
+    );
+    let mut lue = ams_config::decode(&std::fs::read(&config).expect("config")).expect("décodable");
+    lue.app_passwords = atelier.0.join("applicatifs.bin").display().to_string();
+    lue.audit = audit.display().to_string();
+    lue.access = acces.display().to_string();
+    // Tous ces refus viennent d'une seule adresse : le garde la bannirait.
+    lue.guard.invalid_frames_per_minute = 1_000;
+    std::fs::write(&config, ams_config::encode(&lue).expect("encodable")).expect("écriture");
+    let serveur = lancer_avec_api(&config, port_smtp, port_http);
+    let base = format!("https://127.0.0.1:{port_http}");
+
+    let appeler = |methode: &str, chemin: &str, corps: &str, jeton: &str| {
+        let mut commande = std::process::Command::new("curl");
+        commande
+            .args(["-s", "-S", "--insecure", "--http2", "-X", methode])
+            .args(["-w", "\n%{http_code}"]);
+        if !corps.is_empty() {
+            commande
+                .args(["-H", "Content-Type: application/json"])
+                .args(["-d", corps]);
+        }
+        if !jeton.is_empty() {
+            commande.args(["-H", &format!("Authorization: Bearer {jeton}")]);
+        }
+        let sortie = commande
+            .arg(format!("{base}{chemin}"))
+            .output()
+            .expect("curl s'exécute");
+        let tout = reponse_de_curl(&serveur, &sortie);
+        let (corps, code) = tout.rsplit_once('\n').unwrap_or(("", ""));
+        (corps.to_string(), code.to_string())
+    };
+    let champ = |corps: &str, nom: &str| -> String {
+        corps
+            .split_once(&format!("\"{nom}\":\""))
+            .and_then(|(_, reste)| reste.split_once('"'))
+            .map(|(valeur, _)| valeur.to_string())
+            .unwrap_or_else(|| panic!("`{nom}` dans {corps}"))
+    };
+    let lettre = atelier.0.join("lettre.eml");
+    std::fs::write(
+        &lettre,
+        "From: <marie@example.com>\r\nSubject: essai\r\n\r\ncorps\r\n",
+    )
+    .expect("écriture");
+    // Rend le code de sortie de curl : 67 est « authentification refusée ».
+    let soumettre = |secret: &str| {
+        std::process::Command::new("curl")
+            .args(["-s", "-S", "--insecure", "--ssl-reqd"])
+            .args(["-u", &format!("Marie@Example.com:{secret}")])
+            .args(["--mail-from", "marie@example.com"])
+            .args(["--mail-rcpt", "marie@example.com"])
+            .arg("-T")
+            .arg(&lettre)
+            .arg(format!("smtp://127.0.0.1:{port_smtp}"))
+            .output()
+            .expect("curl s'exécute")
+            .status
+            .code()
+    };
+    const JUSTE: &str = r#"{"login":"marie","password":"secret-initial"}"#;
+    const FAUX: &str = r#"{"login":"marie","password":"secret-errone"}"#;
+
+    // ── LE FICHIER NOMMÉ N'EST PAS LÀ : personne n'entre, et tous lisent la
+    //    même erreur temporaire, invitation juste ou fausse ─────────────────
+    let refus = appeler("POST", "/v1/tokens", FAUX, "");
+    assert_eq!(refus.1, "503", "{}", refus.0);
+    assert!(refus.0.contains("\"status\":503"), "{}", refus.0);
+    assert_eq!(appeler("POST", "/v1/tokens", JUSTE, ""), refus);
+    let admin = jeton_d_administration();
+    let inviter = || {
+        let (corps, code) = appeler("POST", "/v1/invitations", r#"{"login":"marie"}"#, &admin);
+        assert_eq!(code, "201", "{corps}");
+        champ(&corps, "invitation")
+    };
+    let presenter = |invitation: &str, clef: &str| {
+        appeler(
+            "POST",
+            "/v1/devices",
+            &format!(r#"{{"invitation":"{invitation}","publicKey":"{clef}","name":"t"}}"#),
+            "",
+        )
+    };
+    let enroler = |invitation: &str, graine: u8| {
+        presenter(invitation, &en_base64url(&cle_publique_de(graine)))
+    };
+    for invitation in ["une-invitation-fausse", &inviter()] {
+        assert_eq!(presenter(invitation, "AA"), refus);
+    }
+    ams_fichier::poser(&acces, &ams_config::encode_access(&[]).expect("encodable"))
+        .expect("le fichier se pose");
+    std::thread::sleep(Duration::from_millis(1_200));
+
+    // ── SANS RÈGLE, AUCUNE RESTRICTION : on prépare chaque accès ────────────
+    let (corps, code) = appeler("POST", "/v1/tokens", JUSTE, "");
+    assert_eq!(code, "201", "{corps}");
+    let jeton = champ(&corps, "token");
+    let (corps, code) = appeler(
+        "POST",
+        "/v1/me/app-passwords",
+        r#"{"name":"poste"}"#,
+        &jeton,
+    );
+    assert_eq!(code, "201", "{corps}");
+    let applicatif = champ(&corps, "password");
+    let (corps, code) = enroler(&inviter(), 7);
+    assert_eq!(code, "201", "{corps}");
+    let appareil = champ(&corps, "id");
+    let defier = || {
+        let (corps, code) = appeler(
+            "POST",
+            "/v1/sessions/challenge",
+            &format!(r#"{{"login":"marie","deviceId":"{appareil}"}}"#),
+            "",
+        );
+        assert_eq!(code, "201", "{corps}");
+        let defi = champ(&corps, "challenge");
+        let condensat = condensat_a_signer(
+            &champ(&corps, "role"),
+            &champ(&corps, "serverIdentity"),
+            &defi,
+        );
+        (defi, condensat)
+    };
+    let ouvrir = |defi: &str, signature: &str| {
+        appeler(
+            "POST",
+            "/v1/sessions",
+            &format!(r#"{{"challenge":"{defi}","signature":"{signature}"}}"#),
+            "",
+        )
+    };
+
+    // ── OBSERVER : tout passe, et se voit ───────────────────────────────────
+    poser_la_regle(&acces, ams_config::AccessMode::Observe, "192.0.2.0/24");
+    assert_eq!(appeler("POST", "/v1/tokens", JUSTE, "").1, "201");
+    assert_eq!(appeler("GET", "/v1/mailboxes", "", &jeton).1, "200");
+    assert_eq!(soumettre("secret-initial"), Some(0));
+    attendre_le_journal(
+        &serveur,
+        "adresse-non-permise compte=\"marie\" source=127.0.0.1 preuve=smtp suite=observee",
+    );
+
+    // ── REFUSER, PARTOUT, ET COMME UN MAUVAIS SECRET ────────────────────────
+    let autre_invitation = inviter();
+    poser_la_regle(&acces, ams_config::AccessMode::Enforce, "192.0.2.0/24");
+    let refus = appeler("POST", "/v1/tokens", FAUX, "");
+    assert_eq!(refus.1, "401");
+    assert_eq!(
+        appeler("POST", "/v1/tokens", JUSTE, ""),
+        refus,
+        "LA RÉPONSE DIT QUE LE MOT DE PASSE ÉTAIT JUSTE"
+    );
+    let (defi, condensat) = defier();
+    let signature = signer_avec(&cle_privee_de(7), &condensat);
+    let refus = ouvrir(&defi, &signer_avec(&cle_privee_de(8), &condensat));
+    assert_eq!(refus.1, "401");
+    assert_eq!(
+        ouvrir(&defi, &signature),
+        refus,
+        "LA RÉPONSE DIT QUE LA SIGNATURE ÉTAIT JUSTE"
+    );
+    let refus = enroler("une-invitation-fausse", 9);
+    assert_eq!(refus.1, "401");
+    assert_eq!(
+        enroler(&autre_invitation, 9),
+        refus,
+        "LA RÉPONSE DIT QUE L'INVITATION ÉTAIT JUSTE"
+    );
+    // Une clef illisible ne la dit pas davantage.
+    for invitation in ["une-invitation-fausse", &autre_invitation] {
+        assert_eq!(presenter(invitation, "AA"), refus, "{invitation}");
+    }
+    for secret in ["secret-initial", &applicatif, "secret-errone"] {
+        assert_eq!(soumettre(secret), Some(67), "{}", serveur.journal());
+    }
+    // Un jeton frappé AVANT la règle s'arrête à la requête suivante.
+    let ferme = appeler("GET", "/v1/mailboxes", "", &jeton);
+    assert_eq!(ferme.1, "401");
+    // ET RIEN NE DIT CE QU'IL OUVRAIT : ni un verbe, ni une portée, ni un corps.
+    for (methode, chemin, corps) in [
+        ("DELETE", "/v1/mailboxes", ""),
+        ("GET", "/v1/accounts", ""),
+        ("GET", "/v1/mailboxes?before=3", ""),
+    ] {
+        assert_eq!(appeler(methode, chemin, corps, &jeton), ferme, "{chemin}");
+    }
+    // L'administration n'est pas une session de compte.
+    assert_eq!(appeler("GET", "/v1/accounts", "", &admin).1, "200");
+    let journal = attendre_le_journal(
+        &serveur,
+        "ALERTE adresse-non-permise compte=\"marie\" source=127.0.0.1 preuve=session \
+         suite=refusee",
+    );
+    for preuve in ["password", "device", "enrol", "smtp"] {
+        assert!(
+            journal.contains(&format!("preuve={preuve} suite=refusee")),
+            "{preuve} : {journal}"
+        );
+    }
+
+    // ── PERMETTRE CETTE ADRESSE : tout revient, sans rien refaire ───────────
+    poser_la_regle(&acces, ams_config::AccessMode::Enforce, "127.0.0.0/8");
+    assert_eq!(appeler("GET", "/v1/mailboxes", "", &jeton).1, "200");
+    assert_eq!(appeler("DELETE", "/v1/mailboxes", "", &jeton).1, "405");
+    assert_eq!(appeler("POST", "/v1/tokens", JUSTE, "").1, "201");
+    assert_eq!(
+        ouvrir(&defi, &signature).1,
+        "201",
+        "un refus d'adresse a consommé le défi : il a donc écrit sur le disque"
+    );
+    // L'invitation, elle, est enfin LUE : `409`, car elle n'amorce qu'un premier
+    // appareil — et non plus le `401` d'une invitation fausse.
+    assert_eq!(enroler(&autre_invitation, 9).1, "409");
+    for secret in ["secret-initial", &applicatif] {
+        assert_eq!(soumettre(secret), Some(0), "{}", serveur.journal());
+    }
+
+    // ── LE JOURNAL D'AUDIT DISTINGUE LES DEUX REFUS ─────────────────────────
+    std::thread::sleep(Duration::from_millis(300));
+    let ecrit = std::fs::read_to_string(audit.join("marie.jsonl")).expect("le journal d'audit");
+    let compter = |evenement: &str, detail: &str| {
+        ecrit
+            .lines()
+            .filter(|ligne| {
+                ligne.contains(&format!(r#""event":"{evenement}""#))
+                    && ligne.contains(&format!(r#""detail":"{detail}""#))
+            })
+            .count()
+    };
+    for preuve in ["password", "device", "enrol", "session", "smtp"] {
+        assert_eq!(compter("address.refused", preuve), 1, "{preuve} : {ecrit}");
+    }
+    for preuve in ["password", "session", "smtp"] {
+        assert_eq!(compter("address.observed", preuve), 1, "{preuve} : {ecrit}");
+    }
+    // UN SEUL REFUS PAR ESSAI : ceux-ci sont les vrais mauvais secrets.
+    for porte in ["password", "device", "smtp"] {
+        assert_eq!(compter("auth.refused", porte), 1, "{porte} : {ecrit}");
+    }
+}
+
 /// **UN MESSAGE DE PLUS DE 64 KIO ARRIVE ENTIER, ET AU-DELÀ D'UN MÉBIOCTET
 /// IL SE REFUSE** — contre le vrai serveur, par `curl` en HTTP/2.
 ///

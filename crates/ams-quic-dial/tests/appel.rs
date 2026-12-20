@@ -91,23 +91,21 @@ impl ams_loop_tokio::http::Api for ApiEssai {
         _issued_at_ms: u64,
         _challenge: &str,
         _signature: &str,
+        _source: ams_guard::Source,
     ) -> Option<ams_api::Scope> {
         None
     }
 
-    fn authenticate(&self, login: &str, password: &[u8]) -> Option<ams_api::Scope> {
+    fn authenticate(
+        &self,
+        login: &str,
+        password: &[u8],
+        _source: ams_guard::Source,
+    ) -> Option<ams_api::Scope> {
         (login == "marc" && password == b"secret").then(|| {
             ams_api::Scope::one(ams_api::Area::Mail, ams_api::Rights::Read)
                 .with(ams_api::Area::Observe, ams_api::Rights::Read)
         })
-    }
-
-    fn refused(
-        &self,
-        _account: &str,
-        _door: ams_loop_tokio::http::Door,
-        _source: ams_guard::Source,
-    ) {
     }
 
     fn nonce(&self) -> u64 {
@@ -130,6 +128,7 @@ impl ams_loop_tokio::http::Api for ApiEssai {
         _login: &str,
         _nonce: u64,
         _maintenant: u64,
+        _source: ams_guard::Source,
     ) -> ams_loop_tokio::http::Admission {
         ams_loop_tokio::http::Admission::Open
     }

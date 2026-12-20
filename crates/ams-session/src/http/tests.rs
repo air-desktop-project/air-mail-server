@@ -2577,3 +2577,109 @@ fn le_document_ne_s_ecrit_pas() {
         );
     }
 }
+
+/// **UN JETON JUSTE NE SE DEVINE PAS À UNE REQUÊTE MAL FAITE** : tout ce qu'on
+/// refuse après le sceau ne part que si la session du porteur est admise. Un
+/// jeton faux, lui, lit `401` quoi qu'il demande.
+#[test]
+fn ce_qui_se_refuse_a_un_porteur_attend_que_sa_session_soit_admise() {
+    let portee = Scope::one(Area::Mail, Rights::Write);
+    let porte = jeton("marc", portee);
+    for (methode, chemin, type_du_corps, status) in [
+        (
+            &b"DELETE"[..],
+            &b"/v1/mailboxes"[..],
+            &b"application/json"[..],
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            b"POST",
+            b"/v1/mailboxes/INBOX/messages",
+            b"text/html",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            b"GET",
+            b"/v1/mailboxes?before=3",
+            b"application/json",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            b"GET",
+            b"/v1/accounts",
+            b"application/json",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let session = une_session();
+        let corps: &[u8] = if methode == b"POST" { b"{}" } else { b"" };
+        let mut champs = requete(methode, chemin, porte.as_bytes());
+        champs.push((&b"content-type"[..], type_du_corps));
+        let mut place = [0_u8; PLACE];
+        let tour = session.request(&entete(&champs), corps, MAINTENANT, &mut place);
+        assert_eq!(tour.status(), status);
+        assert_eq!(
+            tour.next(),
+            Next::RespondTo {
+                account: "marc",
+                nonce: IDENTIFIANT,
+                scope: portee,
+            }
+        );
+
+        let mut champs = requete(methode, chemin, b"Bearer un-jeton-faux");
+        champs.push((&b"content-type"[..], type_du_corps));
+        let mut place = [0_u8; PLACE];
+        let tour = session.request(&entete(&champs), corps, MAINTENANT, &mut place);
+        assert_eq!(tour.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(tour.next(), Next::Respond);
+    }
+}
+
+/// **QUAND AUCUN COMPTE NE S'OUVRE, TOUTES LES PORTES SANS JETON RENDENT LE
+/// MÊME `503`**, que l'invitation soit juste ou fausse ; ce qui ne demande pas
+/// de compte, et un jeton déjà frappé, restent ce qu'ils étaient.
+#[test]
+fn quand_rien_ne_s_ouvre_les_portes_le_disent_avant_de_lire() {
+    let session = une_session();
+    let invitation = std::format!(
+        r#"{{"invitation":"{}","publicKey":"BAECAwQ"}}"#,
+        une_invitation("marc", MAINTENANT + HEURE)
+    );
+    let mut vus = std::vec::Vec::new();
+    for (chemin, corps) in [
+        (&b"/v1/devices"[..], invitation.as_str()),
+        (b"/v1/devices", r#"{"invitation":"x","publicKey":"AA"}"#),
+        (b"/v1/tokens", r#"{"login":"marc","password":"x"}"#),
+        (b"/v1/sessions", r#"{"challenge":"x","signature":"y"}"#),
+        (b"/v1/sessions/challenge", "{"),
+    ] {
+        let mut champs = champs_d_enrolement();
+        champs[3].1 = chemin;
+        let mut place = [0_u8; PLACE];
+        let tour = session.request_when(
+            false,
+            &entete(&champs),
+            corps.as_bytes(),
+            MAINTENANT,
+            &mut place,
+        );
+        assert_eq!(tour.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(tour.next(), Next::Respond);
+        vus.push(texte(tour.body()));
+    }
+    vus.dedup();
+    assert_eq!(vus.len(), 1, "{vus:?}");
+
+    let porte = jeton("marc", Scope::one(Area::Mail, Rights::Read));
+    for (chemin, status) in [
+        (&b"/v1/mailboxes"[..], StatusCode::OK),
+        (b"/v1/openapi.json", StatusCode::OK),
+        (b"/v1/tokens", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let champs = requete(b"GET", chemin, porte.as_bytes());
+        let mut place = [0_u8; PLACE];
+        let tour = session.request_when(false, &entete(&champs), b"", MAINTENANT, &mut place);
+        assert_eq!(tour.status(), status);
+    }
+}

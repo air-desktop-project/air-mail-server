@@ -29,6 +29,16 @@ pub enum RecipientVerdict {
 /// et une méthode sans usage finit par être remplie n'importe comment. SMTP, lui,
 /// a besoin des deux — d'où [`Policy`], qui exige celui-ci.
 pub trait Authenticator {
+    /// Un compte peut-il s'ouvrir, en ce moment ?
+    ///
+    /// La session le demande **avant de lire le moindre identifiant**. À
+    /// `false`, elle répond une erreur temporaire, la même à tous, et ce n'est
+    /// pas une faute du pair : il n'a rien fait de mal, et le lui compter
+    /// bannirait des clients honnêtes pour une panne d'ici.
+    fn available(&self) -> bool {
+        true
+    }
+
     /// Ces identifiants ouvrent-ils une session ?
     ///
     /// # Pourquoi CELUI-CI a un défaut alors que les destinataires n'en ont pas
@@ -153,6 +163,10 @@ pub struct ScramFirst {
 }
 
 impl<T: Authenticator + ?Sized> Authenticator for &T {
+    fn available(&self) -> bool {
+        (**self).available()
+    }
+
     fn authenticate(&self, credentials: &Credentials<'_>) -> bool {
         (**self).authenticate(credentials)
     }
@@ -270,6 +284,24 @@ mod tests {
         // défaut acceptable là où celui des destinataires ne le serait pas :
         // celui-ci ne peut ouvrir aucune porte, il ne peut que les fermer toutes.
         assert!(!authentifier(Toujours(RecipientVerdict::Accept)));
+    }
+
+    /// Demande **par générique** si un compte s'ouvre.
+    fn ouverte<P: Authenticator>(politique: P) -> bool {
+        politique.available()
+    }
+
+    #[test]
+    fn une_reference_partagee_dit_aussi_que_rien_ne_s_ouvre() {
+        struct Ferme;
+        impl Authenticator for Ferme {
+            fn available(&self) -> bool {
+                false
+            }
+        }
+        assert!(!ouverte(&Ferme));
+        assert!(!ouverte(Ferme));
+        assert!(ouverte(Toujours(RecipientVerdict::Accept)));
     }
 
     #[test]

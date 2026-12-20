@@ -607,6 +607,7 @@ air-mail-admin access remove  /var/lib/air-mail/acces.bin --login sonde
   `/128` en IPv6. Chez certains hébergeurs, un même `/64` se partage entre
   plusieurs clients : l'autoriser autoriserait des inconnus. Écrivez le préfixe
   quand le réseau entier est à vous ;
+- **tout changement vaut sans redémarrage**, en une seconde ;
 - un préfixe plus court que `/8` (IPv4) ou `/16` (IPv6) se refuse, et un réseau
   dont l'adresse déborde du préfixe (`192.0.2.7/24`) aussi. De même un réseau
   IPv6 qui contient toute l'IPv4 traduite : `2002::/16`, `64:ff9b::/96`, ou
@@ -622,7 +623,90 @@ air-mail-admin access remove  /var/lib/air-mail/acces.bin --login sonde
   compte, non restreint : il n'écrit pas la règle, mais il la contourne. Gardez
   ces jetons comme l'outil lui-même.
 
-**Cette version écrit ces règles et ne les applique pas encore.**
+**Où la règle s'applique.** À chaque authentification du compte : mot de passe,
+mot de passe applicatif, SCRAM, en SMTP, IMAP et POP3 ; ouverture d'une session
+de l'API par mot de passe ou par clef d'appareil ; enrôlement sur invitation ; et
+**à chaque requête** de l'API, en HTTP/2 comme en HTTP/3. Alias, casse et adresse
+complète désignent le même compte, donc la même règle. Les jetons
+d'administration n'en relèvent pas, et aucun ne peut la lever : seul l'outil,
+sur la machine, écrit ce fichier.
+
+**Ce que voit le pair : un mauvais mot de passe.** La réponse est la même, le
+travail fait avant elle aussi, et le garde compte l'échec pareil.
+
+**Ce que vous voyez, vous.** Une preuve juste venue d'ailleurs est peut-être un
+secret qui a fui. Le journal du service la dit au niveau *alerte*, sous une
+forme stable, au plus une fois par heure pour une même adresse :
+
+```
+air-mail-server : ALERTE adresse-non-permise compte="sonde" source=198.51.100.9 preuve=imap suite=refusee — …
+```
+
+```sh
+journalctl -u air-mail-server -p alert                  # les alertes seulement
+journalctl -u air-mail-server -g adresse-non-permise    # et ce qui s'observe
+```
+
+En observation, `suite=observee`, au niveau *warning*. Le journal d'audit du
+compte porte `address.refused` et `address.observed`, distincts de
+`auth.refused`.
+
+**Les sessions déjà ouvertes** quand une règle est posée : celles de l'API
+s'arrêtent à leur requête suivante ; celles de SMTP, IMAP et POP3 continuent
+jusqu'à leur fin, car elles ne s'authentifient qu'une fois. Un client IMAP peut
+rester connecté des jours : `systemctl restart air-mail-server` les ferme.
+
+**Derrière un mandataire, la source est celle du mandataire.** Le serveur lit
+l'adresse de la connexion — TCP, ou QUIC — et ne croit aucun en-tête
+`Forwarded` ou `X-Forwarded-For`, que n'importe qui écrirait. Permettre
+l'adresse d'un mandataire permet donc tous ceux qu'il sert.
+
+**Si le fichier ne se lit pas :**
+
+| Quand | Ce que fait le serveur |
+|---|---|
+| illisible ou effacé **en marche** | il garde les dernières règles lues, et le dit (`ALERTE acces-illisible`) |
+| illisible, absent ou lien brisé **au démarrage** | il démarre et reçoit le courrier, mais **n'ouvre aucun compte** : il ne sait pas lesquels sont restreints |
+
+Sans `--access` dans la configuration, rien de tout cela n'a lieu : aucun
+compte n'est restreint.
+
+Quand aucun compte ne s'ouvre, le serveur le dit **avant de regarder le moindre
+secret**, et à tous pareil, par une erreur temporaire : `454 4.7.0` en SMTP,
+`NO [UNAVAILABLE]` en IMAP, `-ERR [SYS/TEMP]` en POP3, `503` pour l'API. Les
+clients réessaient, et aucun n'est banni pour cela.
+
+Il relit le fichier chaque seconde où quelqu'un se présente : le remettre en
+état suffit, sans redémarrage. Un droit de lecture perdu se rend
+(`chown`, `chmod`). **Un contenu abîmé, lui, ne se répare pas** : refaites les
+règles à côté, et mettez le fichier neuf en place d'un seul geste. Il n'y a
+ainsi aucun moment où le serveur lirait un fichier sans règles.
+
+```sh
+cd /var/lib/air-mail
+air-mail-admin access init acces.neuf
+air-mail-admin access add  acces.neuf --accounts comptes.bin --login sonde \
+    --network 192.0.2.0/24
+air-mail-admin access enforce acces.neuf --login sonde --audit audit
+air-mail-admin access list acces.neuf
+mv acces.neuf acces.bin
+```
+
+Pour lever une règle, employez `access remove` : effacer le fichier ne lève
+rien en marche, et ferme tous les comptes au redémarrage suivant.
+
+**Revenir à une version antérieure** (0.2.80 ou avant) laisse le fichier intact
+mais **n'applique plus les règles, et le journal n'en dit pas un mot** : les
+comptes redeviennent ouverts de partout. Avant de revenir en arrière :
+
+1. `air-mail-admin access list /var/lib/air-mail/acces.bin` — notez quels
+   comptes sont restreints ;
+2. pour chacun, changez le mot de passe, révoquez ses mots de passe applicatifs
+   s'il peut s'en passer, ou retirez le compte : son secret vaudra de nouveau
+   de partout ;
+3. n'écrivez pas la configuration avec l'ancien outil : son `config write`
+   oublie `--access`. Au retour à la version récente, vérifiez-le par
+   `config show`.
 
 ---
 

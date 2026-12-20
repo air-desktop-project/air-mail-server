@@ -283,6 +283,13 @@ fuzz_target!(|entree: Entree| {
                 );
             }
         }
+        // **CE QUI DIT QU'UN JETON EST JUSTE PORTE SON COMPTE**, pour que
+        // l'appelant admette la session avant de le dire.
+        Next::RespondTo { account, .. } => {
+            assert!(!entree.en_clair && scelle && maintenant < expiry);
+            assert_eq!(account, entree.compte);
+            assert_eq!(tour.status().class(), 4);
+        }
         Next::CheckCredentials { .. } => {
             assert!(!entree.en_clair, "une requête en clair a été servie");
             assert_eq!(tour.status(), StatusCode::OK);
@@ -469,7 +476,7 @@ fuzz_target!(|entree: Entree| {
     }
 
     // PROPRIÉTÉ 5 : un refus est tiré d'un vocabulaire fini.
-    if matches!(tour.next(), Next::Respond) && tour.status().class() >= 4 {
+    if matches!(tour.next(), Next::Respond | Next::RespondTo { .. }) && tour.status().class() >= 4 {
         let mut place = [0_u8; 256];
         let connu = RAISONS.into_iter().any(|raison| {
             ams_api::problem(raison, &mut place).is_ok_and(|attendu| attendu == tour.body())
@@ -487,7 +494,7 @@ fuzz_target!(|entree: Entree| {
     let ailleurs = autre.request(&tete, entree.corps, maintenant, &mut place);
     if scelle {
         assert!(
-            !matches!(ailleurs.next(), Next::Serve { .. }),
+            !matches!(ailleurs.next(), Next::Serve { .. } | Next::RespondTo { .. }),
             "un jeton scellé ailleurs a été servi"
         );
     }

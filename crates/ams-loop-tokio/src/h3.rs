@@ -27,7 +27,7 @@ use ams_quic_tls::Connection;
 use ams_session::http::{Http, Next};
 
 use crate::guard::SharedGuard;
-use crate::http::{Admission, Api, Door};
+use crate::http::{Admission, Api};
 
 /// Ce qu'un tampon de travail de la session doit faire.
 ///
@@ -174,16 +174,20 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
         let maintenant = crate::http::maintenant();
 
         // La session décide, et ne touche à rien.
-        let tour = self
-            .session
-            .request(tete, corps, maintenant, &mut self.travail);
+        let tour = self.session.request_when(
+            self.api.accounts_open(),
+            tete,
+            corps,
+            maintenant,
+            &mut self.travail,
+        );
         // Ce que la ressource dit de sa divisibilité (§14 de RFC 9110).
         let mut portee: (bool, Option<crate::http::ContentRange>) = (false, None);
         // La disposition d'une partie servie : elle ne vient que d'un `Serve`.
         let mut piece: Option<&str> = None;
         // **UNE SEULE ADMISSION PAR REQUÊTE** : elle prend un jeton au seau de
         // l'appareil.
-        let admission = crate::http::admettre(self.api, tour.next(), maintenant);
+        let admission = crate::http::admettre(self.api, tour.next(), maintenant, self.source);
         // **CE QUE LA SESSION A DÉJÀ DÉCIDÉ NE SE DEVINE PAS ICI**, et ce
         // composeur-ci avait déjà payé une liste écrite à part : la sienne ne
         // portait ni `no-store`, ni `nosniff`, ni le `www-authenticate` d'un
@@ -192,7 +196,7 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
         let (status, media, a_ecrire) = match tour.next() {
             Next::Respond => (tour.status(), tour.media(), tour.body()),
             Next::CheckCredentials { login, password } => {
-                let accorde = self.api.authenticate(login, password);
+                let accorde = self.api.authenticate(login, password, self.source);
                 // **L'IDENTIFIANT SE TIRE UNE FOIS**, et il sert deux fois : à sceller
                 // le jeton, et à inscrire la session. En tirer deux donnerait une
                 // session que le jeton ne désigne pas — donc un jeton refusé au
@@ -210,7 +214,6 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
                     // **UN REFUS D'IDENTIFIANTS EST UNE TRAME INVALIDE** pour le
                     // videur : c'est ce qui borne une attaque par essais.
                     self.guard.observe(self.source, GuardEvent::InvalidFrame);
-                    self.api.refused(login, Door::Password, self.source);
                 } else if suite.status().class() < 4 {
                     // La même règle qu'en HTTP/2, et pour la même raison.
                     self.api.open_session(
@@ -234,9 +237,14 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
                 challenge,
                 signature,
             } => {
-                let accorde =
-                    self.api
-                        .verify_device(account, device, issued_at_ms, challenge, signature);
+                let accorde = self.api.verify_device(
+                    account,
+                    device,
+                    issued_at_ms,
+                    challenge,
+                    signature,
+                    self.source,
+                );
                 let identifiant = self.api.nonce();
                 let suite = self.session.on_credentials(
                     accorde.is_some(),
@@ -248,7 +256,6 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
                 );
                 if accorde.is_none() {
                     self.guard.observe(self.source, GuardEvent::InvalidFrame);
-                    self.api.refused(account, Door::Device, self.source);
                 } else if suite.status().class() < 4 {
                     self.api.open_session(
                         account,
@@ -281,14 +288,14 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
             // d'administration reste IRRÉVOCABLE jusqu'à son heure. C'est
             // l'état d'avant, que cette tranche n'aggrave pas — et la raison
             // pour laquelle l'outil le frappe court par défaut.
-            Next::Serve { .. } if admission == Admission::Closed => {
+            Next::Serve { .. } | Next::RespondTo { .. } if admission == Admission::Closed => {
                 let corps = ams_api::problem(ams_api::Reason::SessionClosed, &mut self.rendu)
                     .unwrap_or_default();
                 (StatusCode::UNAUTHORIZED, ams_api::PROBLEM_MEDIA_TYPE, corps)
             }
             // **LE MÊME DÉBIT QU'EN HTTP/2** : un appareil qui changerait de
             // version du protocole ne doit pas y trouver un second seau.
-            Next::Serve { .. } if admission == Admission::Throttled => {
+            Next::Serve { .. } | Next::RespondTo { .. } if admission == Admission::Throttled => {
                 let corps = ams_api::problem(ams_api::Reason::TooManyRequests, &mut self.rendu)
                     .unwrap_or_default();
                 (
@@ -297,6 +304,7 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
                     corps,
                 )
             }
+            Next::RespondTo { .. } => (tour.status(), tour.media(), tour.body()),
             // **LA MÊME RÈGLE QUE DANS L'AUTRE CONDUCTEUR** : deux
             // conducteurs qui n'enrôleraient pas pareil offriraient une porte
             // par la version du protocole.

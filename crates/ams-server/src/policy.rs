@@ -111,6 +111,8 @@ pub struct BoitesConnues {
     /// Le journal d'audit, où SMTP, IMAP et POP3 écrivent leurs ouvertures et
     /// leurs refus (0.2.38). `None` : rien ne s'écrit.
     audit: Option<std::sync::Arc<crate::audit::Audit>>,
+    /// Les adresses permises par compte. `None` : aucun n'est restreint.
+    acces: Option<std::sync::Arc<crate::acces::Acces>>,
     /// L'adresse du postmaster de ce serveur, composée une fois.
     postmaster: String,
     /// Les domaines que ce serveur DÉCLARE servir, en minuscules.
@@ -154,6 +156,7 @@ impl BoitesConnues {
             // voir `avec_applicatifs`.
             applicatifs: None,
             audit: None,
+            acces: None,
             postmaster,
             // **EN MINUSCULES UNE FOIS**, plutôt qu'à chaque `RCPT` : un nom de
             // domaine se compare sans égard à la casse (RFC 5321 §2.4), et le
@@ -230,6 +233,42 @@ impl BoitesConnues {
     pub fn avec_audit(mut self, audit: std::sync::Arc<crate::audit::Audit>) -> Self {
         self.audit = Some(audit);
         self
+    }
+
+    /// Lui donne les adresses permises.
+    #[must_use]
+    pub fn avec_acces(mut self, acces: std::sync::Arc<crate::acces::Acces>) -> Self {
+        self.acces = Some(acces);
+        self
+    }
+
+    /// Cette identité, qui vient de se prouver, entre-t-elle d'ici ? Le refus
+    /// est journalisé.
+    ///
+    /// **LE PAIR N'EN VOIT RIEN** : même réponse qu'un mauvais mot de passe, et
+    /// même travail — la même ligne au journal, la même file d'audit.
+    fn entre_d_ici(&self, comptes: &[ams_auth::Account], mecanisme: &str, identite: &[u8]) -> bool {
+        use crate::acces::Issue;
+        let Some(acces) = self.acces.as_ref() else {
+            return true;
+        };
+        let pair = ams_loop_tokio::current_peer();
+        let issue = acces.decider(
+            self.audit.as_deref(),
+            comptes,
+            identite,
+            pair.map(|(source, _)| source),
+            pair.map_or("inconnue", |(_, porte)| porte.name()),
+        );
+        match issue {
+            Issue::Passe => return true,
+            Issue::Adresse => self.dire_le_refus(mecanisme, identite),
+            Issue::Illisible => {
+                self.dire_le_refus(mecanisme, identite);
+                self.temoigner_du_refus(identite);
+            }
+        }
+        false
     }
 
     /// Donne à cette politique les mots de passe applicatifs.
@@ -372,6 +411,10 @@ impl BoitesConnues {
 }
 
 impl Authenticator for BoitesConnues {
+    fn available(&self) -> bool {
+        self.acces.as_ref().is_none_or(|acces| acces.disponible())
+    }
+
     /// # Deux précautions, et aucune n'est facultative
     ///
     /// 1. **`block_in_place`** : Argon2id est délibérément lent. L'exécuter sur
@@ -394,12 +437,15 @@ impl Authenticator for BoitesConnues {
     /// Quand il a servi, sa date de dernière utilisation se note — à l'heure
     /// près, et sans jamais refuser la session si le disque ne suit pas.
     fn authenticate(&self, credentials: &Credentials<'_>) -> bool {
+        // **UNE SEULE VUE DES COMPTES** pour la preuve et pour l'adresse : deux
+        // vues pourraient désigner deux comptes par le même nom.
+        let comptes = self.comptes.vue();
         let ouverture = tokio::task::block_in_place(|| {
             self.places.occuper(|| match self.applicatifs.as_ref() {
                 Some(applicatifs) => {
-                    ams_auth::authenticate_all(&self.comptes.vue(), &applicatifs.vue(), credentials)
+                    ams_auth::authenticate_all(&comptes, &applicatifs.vue(), credentials)
                 }
-                None => match ams_auth::authenticate(&self.comptes.vue(), credentials) {
+                None => match ams_auth::authenticate(&comptes, credentials) {
                     true => ams_auth::Ouverture::Principal,
                     false => ams_auth::Ouverture::Refusee,
                 },
@@ -412,6 +458,7 @@ impl Authenticator for BoitesConnues {
                 self.temoigner_du_refus(identite);
                 false
             }
+            _ if !self.entre_d_ici(&comptes, "", identite) => false,
             ams_auth::Ouverture::Principal => {
                 self.temoigner_de_l_ouverture(identite, None);
                 true
@@ -521,6 +568,7 @@ impl Authenticator for BoitesConnues {
                 self.dire_le_refus(" SCRAM", login);
                 self.temoigner_du_refus(login);
             }
+            Some(_) if !self.entre_d_ici(&self.comptes.vue(), " SCRAM", login) => return None,
             Some(_) => self.temoigner_de_l_ouverture(login, None),
         }
         issue

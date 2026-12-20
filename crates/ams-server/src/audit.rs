@@ -83,6 +83,18 @@ pub enum Evenement<'a> {
         /// courrier.
         porte: &'static str,
     },
+    /// Une preuve JUSTE est venue d'une adresse que la règle du compte ne
+    /// permet pas : refusée, et distincte d'un mauvais mot de passe.
+    AdresseRefusee {
+        /// `password`, `device`, `session` ou `enrol` pour l'API ; `smtp`,
+        /// `imap` ou `pop3` pour le courrier.
+        preuve: &'static str,
+    },
+    /// La même, quand la règle observe : rien n'a été refusé.
+    AdresseObservee {
+        /// Voir [`Evenement::AdresseRefusee`].
+        preuve: &'static str,
+    },
     /// Un appareil a été enrôlé sur invitation.
     AppareilEnrole {
         /// Son identifiant.
@@ -159,6 +171,8 @@ impl Evenement<'_> {
         match self {
             Self::SessionOuverte { .. } | Self::ConnexionCourrier { .. } => "session.opened",
             Self::Refus { .. } => "auth.refused",
+            Self::AdresseRefusee { .. } => "address.refused",
+            Self::AdresseObservee { .. } => "address.observed",
             Self::AppareilEnrole { .. } => "device.enrolled",
             Self::AppareilAppaire { .. } => "device.paired",
             Self::AppareilRevoque { .. } => "device.revoked",
@@ -189,6 +203,9 @@ pub fn ligne(evenement: Evenement<'_>, source: Option<&str>, quand: u64) -> Vec<
         ),
         Evenement::Refus { porte } | Evenement::ConnexionCourrier { porte, .. } => {
             (None, Some(porte))
+        }
+        Evenement::AdresseRefusee { preuve } | Evenement::AdresseObservee { preuve } => {
+            (None, Some(preuve))
         }
         Evenement::AppareilEnrole { appareil, nom }
         | Evenement::AppareilAppaire { appareil, nom } => (Some(appareil), Some(nom)),
@@ -314,16 +331,8 @@ pub struct Audit {
     perdues: AtomicU64,
     /// Quand chaque entrée regroupée a été écrite pour la dernière fois — voir
     /// [`Audit::noter_au_plus`].
-    recentes: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    recentes: crate::recentes::Recentes,
 }
-
-/// Combien d'entrées regroupées se retiennent au plus.
-///
-/// **LA TABLE EST BORNÉE** : ses clefs portent l'adresse du pair, et un
-/// attaquant qui dispose d'un `/64` en fabriquerait autant qu'il veut. Pleine,
-/// elle oublie d'abord ce qui a plus d'une heure, puis tout : on écrit alors
-/// une entrée de trop, jamais une de moins.
-const RECENTES_MAX: usize = 4096;
 
 impl Audit {
     /// Ouvre le journal sous cette racine, qui naît en `0700`, et lance son fil.
@@ -346,7 +355,7 @@ impl Audit {
             racine,
             envoi,
             perdues: AtomicU64::new(0),
-            recentes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            recentes: crate::recentes::Recentes::default(),
         }))
     }
 
@@ -375,6 +384,7 @@ impl Audit {
         }
         let detail = match evenement {
             Evenement::Refus { porte } | Evenement::ConnexionCourrier { porte, .. } => porte,
+            Evenement::AdresseRefusee { preuve } | Evenement::AdresseObservee { preuve } => preuve,
             _ => "",
         };
         let applicatif = match evenement {
@@ -386,24 +396,8 @@ impl Audit {
             evenement.nom(),
             source.unwrap_or_default()
         );
-        {
-            let mut recentes = self
-                .recentes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if recentes
-                .get(&clef)
-                .is_some_and(|derniere| derniere.saturating_add(intervalle) > quand)
-            {
-                return;
-            }
-            if recentes.len() >= RECENTES_MAX {
-                recentes.retain(|_, derniere| derniere.saturating_add(3600) > quand);
-                if recentes.len() >= RECENTES_MAX {
-                    recentes.clear();
-                }
-            }
-            recentes.insert(clef, quand);
+        if !self.recentes.a_dire(clef, quand, intervalle) {
+            return;
         }
         self.noter(compte, evenement, source, quand);
     }

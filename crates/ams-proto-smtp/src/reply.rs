@@ -413,6 +413,10 @@ impl Code {
     pub const TOO_MANY_RECIPIENTS: Self = Self(452);
     /// `454` — `STARTTLS` indisponible pour l'instant (RFC 3207 §4).
     pub const TLS_UNAVAILABLE: Self = Self(454);
+    /// `454` — l'authentification échoue pour l'instant, et ce n'est pas la
+    /// faute des identifiants (RFC 4954 §6). Même valeur que
+    /// [`Code::TLS_UNAVAILABLE`], et c'est la RFC qui le veut ainsi.
+    pub const AUTH_TEMPORARY: Self = Self(454);
     /// `500` — erreur de syntaxe : la commande n'a pas été comprise.
     pub const SYNTAX_ERROR: Self = Self(500);
     /// `501` — erreur de syntaxe dans les arguments.

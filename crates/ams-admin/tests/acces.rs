@@ -309,10 +309,26 @@ fn ce_qui_est_mal_dit_se_refuse_sans_toucher_au_fichier() {
     assert_eq!(atelier.sonde().0, AccessMode::Enforce);
 }
 
-/// `init` crée un fichier sans règle, et n'en écrase aucun.
+/// Le serveur veut ce fichier dès que la configuration le nomme : `init` le
+/// crée sans règle, et `config write` prévient s'il manque.
 #[test]
-fn un_fichier_sans_regle_se_cree_et_ne_remplace_rien() {
+fn un_fichier_sans_regle_se_cree_avant_d_etre_nomme() {
     let atelier = atelier("init");
+    let configuration = atelier.racine.join("ams.conf").display().to_string();
+    let ecrire = || {
+        let fini = Command::new(env!("CARGO_BIN_EXE_air-mail-admin"))
+            .args(["config", "write", &configuration, "--domain"])
+            .args(["mx.example.com", "--access", &atelier.acces])
+            .output()
+            .expect("l'outil se lance");
+        let dit = String::from_utf8_lossy(&fini.stderr).into_owned();
+        assert!(fini.status.success(), "{dit}");
+        dit
+    };
+    assert!(ecrire().contains("access init"));
+    let dit = outil(&["config", "show", &configuration]).expect("ok");
+    assert!(dit.contains("INTROUVABLE"), "{dit}");
+
     // Un lien brisé n'est pas une absence.
     let ailleurs = atelier.racine.join("ailleurs");
     std::os::unix::fs::symlink(&ailleurs, &atelier.acces).expect("lié");
@@ -323,6 +339,9 @@ fn un_fichier_sans_regle_se_cree_et_ne_remplace_rien() {
 
     atelier.acces("init", &[]).expect("créé");
     assert!(atelier.regles().is_empty());
+    assert!(!ecrire().contains("access init"));
+    let dit = outil(&["config", "show", &configuration]).expect("ok");
+    assert!(!dit.contains("INTROUVABLE"), "{dit}");
 }
 
 /// Un journal d'audit : une ligne par source, la plus récente en dernier.
