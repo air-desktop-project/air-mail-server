@@ -4659,6 +4659,25 @@ fn les_adresses_permises_valent_a_chaque_porte_et_a_chaque_requete() {
         )
     };
 
+    // La réponse ENTIÈRE, en-têtes compris.
+    let tout_lire = |methode: &str, chemin: &str, jeton: &str| {
+        let sortie = std::process::Command::new("curl")
+            .args(["-s", "-S", "-i", "--insecure", "--http2", "-X", methode])
+            .args(["-H", &format!("Authorization: Bearer {jeton}")])
+            .arg(format!("{base}{chemin}"))
+            .output()
+            .expect("curl s'exécute");
+        reponse_de_curl(&serveur, &sortie)
+    };
+    let (corps, code) = appeler("POST", "/v1/tokens", JUSTE, "");
+    assert_eq!(code, "201", "{corps}");
+    let clos = champ(&corps, "token");
+    assert_eq!(appeler("DELETE", "/v1/tokens/current", "", &clos).1, "204");
+    assert!(
+        tout_lire("GET", "/v1/mailboxes", &clos).contains("la session a été fermée"),
+        "d'une adresse permise, une session fermée le dit"
+    );
+
     // ── OBSERVER : tout passe, et se voit ───────────────────────────────────
     poser_la_regle(&acces, ams_config::AccessMode::Observe, "192.0.2.0/24");
     assert_eq!(appeler("POST", "/v1/tokens", JUSTE, "").1, "201");
@@ -4713,6 +4732,14 @@ fn les_adresses_permises_valent_a_chaque_porte_et_a_chaque_requete() {
     ] {
         assert_eq!(appeler(methode, chemin, corps, &jeton), ferme, "{chemin}");
     }
+    // Et d'ici, un jeton juste, un jeton clos et un jeton faux lisent la même
+    // réponse, en-têtes compris : ni « fermée », ni la liste des verbes.
+    for methode in ["GET", "DELETE"] {
+        let faux = tout_lire(methode, "/v1/mailboxes", "un-jeton-faux");
+        assert!(faux.contains("401"), "{faux}");
+        assert_eq!(tout_lire(methode, "/v1/mailboxes", &jeton), faux);
+        assert_eq!(tout_lire(methode, "/v1/mailboxes", &clos), faux);
+    }
     // L'administration n'est pas une session de compte.
     assert_eq!(appeler("GET", "/v1/accounts", "", &admin).1, "200");
     let journal = attendre_le_journal(
@@ -4731,6 +4758,10 @@ fn les_adresses_permises_valent_a_chaque_porte_et_a_chaque_requete() {
     poser_la_regle(&acces, ams_config::AccessMode::Enforce, "127.0.0.0/8");
     assert_eq!(appeler("GET", "/v1/mailboxes", "", &jeton).1, "200");
     assert_eq!(appeler("DELETE", "/v1/mailboxes", "", &jeton).1, "405");
+    assert!(
+        tout_lire("DELETE", "/v1/mailboxes", &jeton).contains("\nallow: "),
+        "admise, la session lit les verbes permis"
+    );
     assert_eq!(appeler("POST", "/v1/tokens", JUSTE, "").1, "201");
     assert_eq!(
         ouvrir(&defi, &signature).1,
@@ -5197,4 +5228,193 @@ fn un_message_avec_piece_jointe_passe_par_un_brouillon() {
     let (corps, code) = appeler("POST", &format!("/v1/drafts/{id}/send"), "", &[], b"");
     assert_eq!(code, "200", "{corps} — {}", serveur.journal());
     assert!(corps.contains(r#""delivered":1"#), "{corps}");
+}
+
+/// **UNE SESSION EST CELLE D'UN COMPTE, SOUS QUELQUE NOM QU'ON L'OUVRE** : la
+/// boîte, le journal d'audit, la règle d'adresses et la fin de la session
+/// suivent le compte, et non ce qui a été tapé.
+///
+/// `bob@example.com` est ici une adresse d'`anne` ET le nom d'un autre compte :
+/// un magasin que les commandes refusent d'écrire, et que le serveur sert.
+#[test]
+fn une_session_ouverte_sous_une_adresse_est_celle_du_compte() {
+    let atelier = atelier("api-resolu");
+    let Some((cert, cle)) = paire(&atelier.0) else {
+        panic!("{SANS_OPENSSL}");
+    };
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("IGNORÉ : `curl` est absent — cet essai n'a RIEN éprouvé.");
+        return;
+    }
+    let compte = |login: &str, secret: &[u8], adresses: &[&str]| ams_auth::Account {
+        login: String::from(login),
+        hash: ams_auth::hash_password(secret, b"seize octets ici").expect("hachable"),
+        addresses: adresses.iter().map(|a| String::from(*a)).collect(),
+    };
+    let magasin = atelier.0.join("comptes.bin");
+    let poser = |comptes: &[ams_auth::Account]| {
+        ams_fichier::poser(
+            &magasin,
+            &ams_config::encode_accounts(comptes).expect("encodable"),
+        )
+        .expect("le magasin s'écrit");
+    };
+    let bob = compte("bob@example.com", b"secret-de-bob", &[]);
+    poser(&[
+        compte(
+            "anne",
+            b"secret-d-anne",
+            &["anne@example.com", "bob@example.com"],
+        ),
+        bob.clone(),
+        compte("marie", b"secret-de-marie", &["marie@example.com"]),
+    ]);
+    let acces = atelier.0.join("acces.bin");
+    ams_fichier::poser(&acces, &ams_config::encode_access(&[]).expect("encodable"))
+        .expect("le fichier se pose");
+    let audit = atelier.0.join("audit");
+    let port_smtp = port_libre();
+    let port_http = port_libre();
+    let config = configuration_complete(
+        &atelier,
+        port_smtp,
+        Tls {
+            certificate_chain_path: cert.display().to_string(),
+            private_key_path: cle.display().to_string(),
+        },
+        &magasin.display().to_string(),
+        "",
+        "",
+        &format!("127.0.0.1:{port_http}"),
+        "",
+        CLEF,
+    );
+    let mut lue = ams_config::decode(&std::fs::read(&config).expect("config")).expect("décodable");
+    lue.audit = audit.display().to_string();
+    lue.access = acces.display().to_string();
+    lue.guard.invalid_frames_per_minute = 1_000;
+    std::fs::write(&config, ams_config::encode(&lue).expect("encodable")).expect("écriture");
+    let serveur = lancer_avec_api(&config, port_smtp, port_http);
+    // Le conflit se dit, et le serveur sert.
+    attendre_le_journal(&serveur, "ALERTE comptes-homonymes");
+
+    let appeler = |methode: &str, chemin: &str, corps: &str, jeton: &str| {
+        let mut commande = std::process::Command::new("curl");
+        commande
+            .args(["-s", "-S", "--insecure", "--http2", "-X", methode])
+            .args(["-w", "\n%{http_code}"]);
+        if !corps.is_empty() {
+            commande
+                .args(["-H", "Content-Type: application/json"])
+                .args(["-d", corps]);
+        }
+        if !jeton.is_empty() {
+            commande.args(["-H", &format!("Authorization: Bearer {jeton}")]);
+        }
+        let sortie = commande
+            .arg(format!("https://127.0.0.1:{port_http}{chemin}"))
+            .output()
+            .expect("curl s'exécute");
+        let tout = reponse_de_curl(&serveur, &sortie);
+        let (corps, code) = tout.rsplit_once('\n').unwrap_or(("", ""));
+        (corps.to_string(), code.to_string())
+    };
+    let ouvrir = |login: &str, secret: &str| {
+        let corps = format!(r#"{{"login":"{login}","password":"{secret}"}}"#);
+        let (corps, code) = appeler("POST", "/v1/tokens", &corps, "");
+        assert_eq!(code, "201", "{login} : {corps}");
+        corps
+            .split_once("\"token\":\"")
+            .and_then(|(_, reste)| reste.split_once('"'))
+            .map(|(jeton, _)| jeton.to_string())
+            .expect("un jeton")
+    };
+    let lire = |jeton: &str| appeler("GET", "/v1/mailboxes", "", jeton);
+
+    // ── LA BOÎTE EST CELLE DU COMPTE QUI S'EST PROUVÉ ───────────────────────
+    let par_adresse = ouvrir("Bob@Example.com", "secret-d-anne");
+    let (corps, code) = appeler("PUT", "/v1/mailboxes/Temoin", "", &par_adresse);
+    assert_eq!(code, "204", "{corps}");
+    let par_nom = ouvrir("anne", "secret-d-anne");
+    assert!(lire(&par_nom).0.contains("Temoin"), "{}", lire(&par_nom).0);
+
+    // ── UN NOM NE DEVIENT PAS L'ADRESSE D'UN AUTRE, DANS LES DEUX SENS ──────
+    let admin = jeton_d_administration();
+    for (methode, chemin, corps) in [
+        (
+            "POST",
+            "/v1/accounts",
+            r#"{"login":"Marie@example.com","password":"p","addresses":[]}"#,
+        ),
+        (
+            "PUT",
+            "/v1/accounts/marie",
+            r#"{"password":"p","addresses":["BOB@example.com"]}"#,
+        ),
+        (
+            "PUT",
+            "/v1/accounts/marie/addresses",
+            r#"{"addresses":["marie@example.com","bob@example.com"]}"#,
+        ),
+    ] {
+        let (dit, code) = appeler(methode, chemin, corps, &admin);
+        assert_eq!(code, "409", "{methode} {chemin} : {dit}");
+    }
+
+    // ── RETIRER L'ADRESSE : la session reste celle du compte, et sa règle la suit
+    let (corps, code) = appeler(
+        "PUT",
+        "/v1/accounts/anne/addresses",
+        r#"{"addresses":["anne@example.com"]}"#,
+        &admin,
+    );
+    assert_eq!(code, "200", "{corps}");
+    assert!(lire(&par_adresse).0.contains("Temoin"));
+    // L'adresse ne désigne plus qu'un compte : l'autre, avec son propre secret.
+    let de_bob = ouvrir("bob@example.com", "secret-de-bob");
+    assert!(!lire(&de_bob).0.contains("Temoin"));
+    let regle = ams_config::AccessRule {
+        login: String::from("anne"),
+        mode: ams_config::AccessMode::Enforce,
+        networks: vec![ams_guard::Network::parse("192.0.2.0/24").expect("un réseau")],
+    };
+    ams_fichier::poser(
+        &acces,
+        &ams_config::encode_access(&[regle]).expect("encodable"),
+    )
+    .expect("la règle se pose");
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(lire(&par_adresse).1, "401");
+    assert_eq!(lire(&de_bob).1, "200");
+
+    // ── RETIRER LE COMPTE : la session finit, par l'API comme hors d'elle ───
+    let de_marie = ouvrir("marie@example.com", "secret-de-marie");
+    assert_eq!(lire(&de_marie).1, "200");
+    assert_eq!(appeler("DELETE", "/v1/accounts/marie", "", &admin).1, "204");
+    assert_eq!(lire(&de_marie).1, "401");
+    poser(&[compte("autre", b"secret", &["autre@example.com"])]);
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(lire(&de_bob).1, "401");
+
+    // ── LE JOURNAL D'AUDIT PORTE LE NOM DU COMPTE ───────────────────────────
+    std::thread::sleep(Duration::from_millis(300));
+    let ecrit = std::fs::read_to_string(audit.join("anne.jsonl")).expect("le journal d'audit");
+    assert_eq!(ecrit.matches("session.opened").count(), 2, "{ecrit}");
+    let fichiers: Vec<String> = std::fs::read_dir(&audit)
+        .expect("lisible")
+        .map(|entree| {
+            let nom = entree.expect("une entrée").file_name();
+            nom.to_string_lossy().into_owned()
+        })
+        .collect();
+    assert!(
+        !fichiers
+            .iter()
+            .any(|nom| nom.starts_with("Bob@") || nom.starts_with("marie@")),
+        "{fichiers:?}"
+    );
 }

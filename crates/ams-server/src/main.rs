@@ -1346,6 +1346,18 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         std::path::PathBuf::from(&options.accounts),
         charges,
     ));
+    // **UN NOM QUI EST AUSSI L'ADRESSE D'UN AUTRE SE DIT, ET N'ARRÊTE RIEN** : le
+    // magasin date peut-être d'avant ce refus, et le courrier passe d'abord.
+    for compte in comptes.vue().iter() {
+        if let Some(autre) = ams_auth::homonyme(&comptes.vue(), &compte.login, &compte.addresses) {
+            eprintln!(
+                "air-mail-server : ALERTE comptes-homonymes — entre `{}` et `{}`, le nom de l'un \
+                 est une adresse de l'autre : ce nom n'ouvre que le premier des deux dans le \
+                 magasin. Renommez le compte, ou retirez l'adresse.",
+                compte.login, autre.login
+            );
+        }
+    }
     // **LE MÊME TRAITEMENT POUR LES APPAREILS** : un enrôlement fait depuis un
     // terminal doit être vu par le serveur sans qu'on l'arrête, et une
     // révocation surtout — c'est elle qui presse.

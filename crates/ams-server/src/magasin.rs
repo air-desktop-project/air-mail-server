@@ -122,6 +122,9 @@ pub enum Faute {
     /// sans rien modifier —, et une variante qu'aucun chemin ne construit serait
     /// une garde inatteignable.
     Introuvable(&'static str),
+    /// L'état demandé en contredirait un autre : un nom de compte qui serait
+    /// l'adresse d'un autre.
+    Conflit(String),
     /// Le disque n'a pas voulu. **Ce n'est pas la faute du demandeur.**
     Ecriture(String),
 }
@@ -134,6 +137,7 @@ impl core::fmt::Display for Faute {
                 "le magasin qui en résulterait n'en serait pas un : {cause}"
             ),
             Self::Introuvable(quoi) => write!(f, "{quoi} n'existe pas"),
+            Self::Conflit(quoi) => f.write_str(quoi),
             Self::Ecriture(cause) => write!(f, "le disque n'a pas voulu : {cause}"),
         }
     }

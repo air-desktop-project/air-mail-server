@@ -55,9 +55,9 @@ pub fn conduire(quoi: &str, fichier: &Path, reste: &[&str]) -> ExitCode {
         ("add", Some(login)) => ajouter(fichier, login, &demande),
         ("replace", Some(login)) => remplacer(fichier, login, &demande),
         ("remove", Some(login)) => retirer(fichier, login, &demande.reseaux),
-        ("enforce", Some(login)) => refuser(fichier, login, demande.audit, demande.couper),
+        ("enforce", Some(login)) => refuser(fichier, login, &demande),
         // `lire` n'a laissé passer que les mots qu'elle connaît.
-        (_, Some(login)) => observer(fichier, login, demande.audit),
+        (_, Some(login)) => observer(fichier, login, &demande),
     };
     match rendu {
         Ok(()) => ExitCode::SUCCESS,
@@ -73,11 +73,11 @@ pub fn conduire(quoi: &str, fichier: &Path, reste: &[&str]) -> ExitCode {
 fn lire<'a>(quoi: &str, reste: &[&'a str]) -> Result<Demande<'a>, String> {
     let permises: &[&str] = match quoi {
         "add" => &["--accounts", "--login", "--network", "--audit"],
-        "replace" => &["--login", "--old", "--new", "--audit"],
+        "replace" => &["--accounts", "--login", "--old", "--new", "--audit"],
         "init" => &[],
         "remove" => &["--login", "--network"],
-        "enforce" => &["--login", "--audit", "--cut-recent"],
-        "observe" => &["--login", "--audit"],
+        "enforce" => &["--accounts", "--login", "--audit", "--cut-recent"],
+        "observe" => &["--accounts", "--login", "--audit"],
         "list" => &["--login", "--delegations"],
         _ => {
             return Err(format!(
@@ -276,7 +276,7 @@ fn ajouter(fichier: &Path, designe: &str, demande: &Demande<'_>) -> Result<(), S
         );
     }
     if let Some(audit) = demande.audit {
-        montrer_les_sources(&vues(audit, &regle.login)?, &regle);
+        montrer_les_sources(&vues(audit, &regle.login, demande.comptes)?, &regle);
     }
     Ok(())
 }
@@ -287,7 +287,7 @@ fn remplacer(fichier: &Path, login: &str, demande: &Demande<'_>) -> Result<(), S
         return Err(String::from("`--old` et `--new` sont exigés"));
     };
     let sources = match demande.audit {
-        Some(audit) => Some(vues(audit, login)?),
+        Some(audit) => Some(vues(audit, login, demande.comptes)?),
         None => None,
     };
     let (avant, regle) = modifier(fichier, |regles| {
@@ -310,6 +310,7 @@ fn remplacer(fichier: &Path, login: &str, demande: &Demande<'_>) -> Result<(), S
     // pas encore changé d'adresse.
     let entre = |regle: &AccessRule| {
         sources
+            .siennes
             .iter()
             .any(|vue| vue.recente() && vue.permise(regle))
     };
@@ -359,20 +360,20 @@ fn retirer(fichier: &Path, login: &str, reseaux: &[Network]) -> Result<(), Strin
 /// Les sources se lisent AVANT d'écrire : les montrer après coup ferait
 /// découvrir la machine oubliée une fois qu'elle est dehors. Une source récente
 /// que la règle ne permet pas arrête tout ; `--cut-recent` dit qu'on le sait.
-fn refuser(fichier: &Path, login: &str, audit: Option<&Path>, couper: bool) -> Result<(), String> {
-    let sources = match audit {
-        Some(audit) => Some(vues(audit, login)?),
+fn refuser(fichier: &Path, login: &str, demande: &Demande<'_>) -> Result<(), String> {
+    let sources = match demande.audit {
+        Some(audit) => Some(vues(audit, login, demande.comptes)?),
         None => None,
     };
     let regle = modifier(fichier, |regles| {
         let regle = la_regle(regles, login)?;
         let coupees: Vec<&str> = sources
             .iter()
-            .flatten()
+            .flat_map(|sources| &sources.siennes)
             .filter(|vue| vue.recente() && !vue.permise(regle))
             .map(|vue| vue.source.as_str())
             .collect();
-        if !coupees.is_empty() && !couper {
+        if !coupees.is_empty() && !demande.couper {
             return Err(format!(
                 "RIEN N'EST CHANGÉ : cette règle couperait des sources vues depuis trente jours \
                  — {}{}. Ajoutez-les (`access add`), ou dites que c'est voulu : `--cut-recent`",
@@ -381,6 +382,30 @@ fn refuser(fichier: &Path, login: &str, audit: Option<&Path>, couper: bool) -> R
                     .unwrap_or(&coupees)
                     .join(", "),
                 et_les_autres(coupees.len())
+            ));
+        }
+        // Un fichier qu'on ne sait pas attribuer porte peut-être une machine de
+        // ce compte.
+        let douteux: Vec<&str> = sources
+            .iter()
+            .flat_map(|sources| &sources.autres)
+            .filter(|(_, vues)| vues.iter().any(|vue| vue.recente() && !vue.permise(regle)))
+            .map(|(fichier, _)| fichier.as_str())
+            .collect();
+        if !douteux.is_empty() && !demande.couper {
+            return Err(format!(
+                "RIEN N'EST CHANGÉ : ces journaux portent le nom d'une adresse, et des sources \
+                 récentes que cette règle couperait — {}{}. {}, ou dites que c'est voulu : \
+                 `--cut-recent`",
+                douteux
+                    .get(..SOURCES_MONTREES)
+                    .unwrap_or(&douteux)
+                    .join(", "),
+                et_les_autres(douteux.len()),
+                match demande.comptes {
+                    None => "Donnez `--accounts`, qui dit à quel compte est chaque adresse",
+                    Some(_) => "Aucun compte ne porte plus ces adresses : lisez-les",
+                }
             ));
         }
         regle.mode = AccessMode::Enforce;
@@ -402,15 +427,15 @@ fn refuser(fichier: &Path, login: &str, audit: Option<&Path>, couper: bool) -> R
 }
 
 /// La règle ne fait plus que journaliser.
-fn observer(fichier: &Path, login: &str, audit: Option<&Path>) -> Result<(), String> {
+fn observer(fichier: &Path, login: &str, demande: &Demande<'_>) -> Result<(), String> {
     let regle = modifier(fichier, |regles| {
         let regle = la_regle(regles, login)?;
         regle.mode = AccessMode::Observe;
         Ok(regle.clone())
     })?;
     montrer(&regle);
-    if let Some(audit) = audit {
-        montrer_les_sources(&vues(audit, login)?, &regle);
+    if let Some(audit) = demande.audit {
+        montrer_les_sources(&vues(audit, login, demande.comptes)?, &regle);
     }
     Ok(())
 }
@@ -488,37 +513,91 @@ impl Vue {
     }
 }
 
-/// D'où ce compte s'est authentifié, la plus récente d'abord.
+/// Ce que le journal d'audit sait des sources d'un compte.
+struct Sources {
+    /// D'où ce compte s'est authentifié, la plus récente d'abord.
+    siennes: Vec<Vue>,
+    /// Les fichiers au nom d'une adresse dont on ne sait pas de qui elle est.
+    autres: Vec<(String, Vec<Vue>)>,
+}
+
+/// D'où ce compte s'est authentifié.
 ///
 /// Le journal d'audit sait déjà d'où chaque session s'est ouverte, et d'où une
 /// règle qui observe a laissé passer (`address.observed`). Un refus, lui, n'est
 /// pas une machine qu'on aurait oubliée.
-fn vues(racine: &Path, login: &str) -> Result<Vec<Vue>, String> {
+///
+/// # UN FICHIER PEUT PORTER UNE ADRESSE DU COMPTE
+///
+/// Le journal porte le nom du compte ; un fichier plus ancien peut porter celui
+/// d'une de ses adresses. `comptes` dit alors à qui il est. Sans lui, ou si
+/// plus personne ne porte cette adresse, le fichier se rend à part : **il ne se
+/// tait jamais**.
+fn vues(racine: &Path, login: &str, comptes: Option<&Path>) -> Result<Sources, String> {
+    let tous = match comptes {
+        Some(comptes) => crate::lire_magasin(comptes, false)?,
+        None => Vec::new(),
+    };
+    let dire = |erreur: std::io::Error| format!("`{}` : {erreur}", racine.display());
+    let mut siennes = Vec::new();
+    let mut autres = Vec::new();
     // Un répertoire mal tapé ressemblerait à un compte jamais connecté.
-    std::fs::read_dir(racine).map_err(|erreur| format!("`{}` : {erreur}", racine.display()))?;
-    let mut vues: Vec<Vue> = Vec::new();
-    for nom in [format!("{login}.jsonl"), format!("{login}.1.jsonl")] {
-        let chemin = racine.join(nom);
-        let octets = match std::fs::read(&chemin) {
-            Ok(octets) => octets,
-            Err(erreur) if erreur.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(erreur) => return Err(format!("`{}` : {erreur}", chemin.display())),
+    for entree in std::fs::read_dir(racine).map_err(dire)? {
+        let fichier = entree
+            .map_err(dire)?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        let Some(entier) = fichier.strip_suffix(".jsonl") else {
+            continue;
         };
-        for vue in String::from_utf8_lossy(&octets)
-            .lines()
-            .rev()
-            .filter_map(une_venue)
+        // `<nom>.1.jsonl` est l'ancien fichier de `<nom>`.
+        let noms = [entier, entier.strip_suffix(".1").unwrap_or(entier)];
+        let est_a = |compte: &ams_auth::Account| {
+            noms.iter()
+                .any(|nom| ams_auth::est_ce_compte(compte, nom.as_bytes()))
+        };
+        if noms.contains(&login)
+            || tous
+                .iter()
+                .any(|compte| compte.login == login && est_a(compte))
         {
-            if !vues.iter().any(|connue| connue.source == vue.source) {
-                vues.push(vue);
-            }
+            siennes.extend(lire_les_vues(&racine.join(&fichier))?);
+        } else if entier.contains('@') && !tous.iter().any(est_a) {
+            let vues = lire_les_vues(&racine.join(&fichier))?;
+            autres.push((fichier, vues));
         }
     }
-    Ok(vues)
+    siennes.sort_by_key(|vue: &Vue| std::cmp::Reverse(vue.quand));
+    let mut connues = std::collections::BTreeSet::new();
+    siennes.retain(|vue| connues.insert(vue.source.clone()));
+    autres.sort_by(|un: &(String, Vec<Vue>), autre| un.0.cmp(&autre.0));
+    Ok(Sources { siennes, autres })
+}
+
+/// Les venues d'un fichier d'audit, la dernière écrite d'abord.
+fn lire_les_vues(chemin: &Path) -> Result<Vec<Vue>, String> {
+    let octets =
+        std::fs::read(chemin).map_err(|erreur| format!("`{}` : {erreur}", chemin.display()))?;
+    Ok(String::from_utf8_lossy(&octets)
+        .lines()
+        .rev()
+        .filter_map(une_venue)
+        .collect())
 }
 
 /// Montre ces sources, et ce que la règle en dit.
-fn montrer_les_sources(vues: &[Vue], regle: &AccessRule) {
+fn montrer_les_sources(sources: &Sources, regle: &AccessRule) {
+    let vues = &sources.siennes;
+    if !sources.autres.is_empty() {
+        let noms: Vec<&str> = sources.autres.iter().map(|(nom, _)| nom.as_str()).collect();
+        println!(
+            "ATTENTION : journaux au nom d'une adresse, NON ATTRIBUÉS — {}{}. Ils sont peut-être \
+             de ce compte ; `--accounts` dit à qui est chaque adresse.",
+            noms.get(..SOURCES_MONTREES).unwrap_or(&noms).join(", "),
+            et_les_autres(noms.len())
+        );
+    }
     if vues.is_empty() {
         println!("aucune connexion au journal d'audit pour ce compte");
         return;

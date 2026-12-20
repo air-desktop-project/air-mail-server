@@ -101,10 +101,11 @@ impl ams_loop_tokio::http::Api for ApiEssai {
         login: &str,
         password: &[u8],
         _source: ams_guard::Source,
-    ) -> Option<ams_api::Scope> {
+    ) -> Option<(String, ams_api::Scope)> {
         (login == "marc" && password == b"secret").then(|| {
-            ams_api::Scope::one(ams_api::Area::Mail, ams_api::Rights::Read)
-                .with(ams_api::Area::Observe, ams_api::Rights::Read)
+            let portee = ams_api::Scope::one(ams_api::Area::Mail, ams_api::Rights::Read)
+                .with(ams_api::Area::Observe, ams_api::Rights::Read);
+            (String::from(login), portee)
         })
     }
 

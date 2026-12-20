@@ -120,9 +120,11 @@ impl Api for ApiEssai {
         login: &str,
         password: &[u8],
         _source: ams_guard::Source,
-    ) -> Option<Scope> {
-        (matches!(login, "marc" | "horloge") && password == b"secret")
-            .then(|| Scope::one(Area::Mail, Rights::Read).with(Area::Observe, Rights::Read))
+    ) -> Option<(String, Scope)> {
+        (matches!(login, "marc" | "horloge") && password == b"secret").then(|| {
+            let portee = Scope::one(Area::Mail, Rights::Read).with(Area::Observe, Rights::Read);
+            (String::from(login), portee)
+        })
     }
 
     fn nonce(&self) -> u64 {

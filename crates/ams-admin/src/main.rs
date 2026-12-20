@@ -128,15 +128,18 @@ COMMANDES
                         entre plusieurs clients d'un hébergeur.
                         `--audit` montre d'où le compte s'est déjà connecté.
     access replace <accès> --login <nom> --old <réseau> --new <réseau>
-                   [--audit <répertoire>]
+                   [--audit <répertoire>] [--accounts <comptes>]
                         remplace un réseau, sans changer le mode de la règle.
     access enforce <accès> --login <nom> [--audit <répertoire>]
-                   [--cut-recent]
+                   [--accounts <comptes>] [--cut-recent]
                         la règle REFUSE désormais. Avec `--audit`, RIEN NE
                         CHANGE si une source vue depuis trente jours serait
                         coupée, à moins de `--cut-recent`.
     access observe <accès> --login <nom> [--audit <répertoire>]
-                        la règle ne fait plus que journaliser.
+                   [--accounts <comptes>]
+                        la règle ne fait plus que journaliser. Un journal
+                        d'audit peut porter le nom d'une adresse :
+                        `--accounts` dit de quel compte elle est.
     access remove <accès> --login <nom> [--network <réseau>]...
                         retire ces réseaux — ou, sans `--network`, la règle.
     access list <accès> [--login <nom>] [--delegations <délégations>]
@@ -2301,6 +2304,9 @@ fn ajouter_ou_dire(
     // un nom de répertoire, et le dire ici coûte une seconde plutôt qu'un
     // démarrage refusé.
     ams_auth::check_login(nom).map_err(|cause| format!("nom de compte : {cause}"))?;
+    // Une première fois AVANT de poser le vérificateur, qui s'écrit à part ; la
+    // seconde, sous le verrou, est celle qui compte.
+    sans_homonyme(&lire_magasin(fichier, true)?, nom, adresses)?;
     let secret = lire_mot_de_passe()?;
     let empreinte = ams_auth::hash_password(&secret, &sel()?)
         .map_err(|erreur| format!("hachage : {erreur}"))?;
@@ -2321,6 +2327,7 @@ fn ajouter_ou_dire(
     let _verrou = ams_fichier::verrouiller(fichier)
         .map_err(|erreur| format!("`{}` : {erreur}", fichier.display()))?;
     let mut comptes = lire_magasin(fichier, true)?;
+    sans_homonyme(&comptes, nom, adresses)?;
     let remplace = comptes.iter().any(|compte| compte.login == nom);
     comptes.retain(|compte| compte.login != nom);
     comptes.push(Account {
@@ -2337,6 +2344,19 @@ fn ajouter_ou_dire(
         .map_err(|erreur| format!("le magasin écrit ne se relit pas : {erreur}"))?;
     ecrire_magasin(fichier, &comptes)?;
     Ok(remplace)
+}
+
+/// Refuse un nom de compte qui serait l'adresse d'un autre, dans les deux sens
+/// — voir [`ams_auth::homonyme`].
+fn sans_homonyme(comptes: &[Account], nom: &str, adresses: &[String]) -> Result<(), String> {
+    match ams_auth::homonyme(comptes, nom, adresses) {
+        None => Ok(()),
+        Some(autre) => Err(format!(
+            "entre `{nom}` et le compte `{}`, le nom de l'un serait une adresse de l'autre : ce \
+             qu'on tape désignerait deux comptes. RIEN N'EST CHANGÉ",
+            autre.login
+        )),
+    }
 }
 
 /// Change le secret d'un compte, ET RIEN D'AUTRE.

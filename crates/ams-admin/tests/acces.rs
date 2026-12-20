@@ -566,3 +566,85 @@ fn les_delegues_se_nomment_et_la_regle_part_avec_son_compte() {
         .collect();
     assert_eq!(noms, ["jean"]);
 }
+
+/// **UN JOURNAL AU NOM D'UNE ADRESSE NE SE TAIT PAS** : attribué, il compte ;
+/// sinon, il arrête `enforce` s'il porte une source qu'on couperait.
+#[test]
+fn un_journal_au_nom_d_une_adresse_compte_ou_se_signale() {
+    let atelier = atelier("adresse");
+    atelier
+        .acces("add", &["--login", "sonde", "--network", "192.0.2.0/24"])
+        .expect("posée");
+    let (maintenant, _) = dates();
+    let ailleurs = [(maintenant, "session.opened", "198.51.100.9")];
+    let permise = [(maintenant, "session.opened", "192.0.2.5")];
+    let audit = journal(&atelier, "ALERTES@example.com.1", &ailleurs);
+    let comptes = atelier.comptes.clone();
+    let enforce = |reste: &[&str]| {
+        let debut = ["--login", "sonde", "--audit", &audit];
+        atelier.acces("enforce", &[&debut[..], reste].concat())
+    };
+
+    // Sans les comptes, on ne sait pas de qui il est ; avec eux, si.
+    let plainte = enforce(&[]).expect_err("refusé");
+    assert!(
+        plainte.contains("ALERTES@example.com.1.jsonl") && plainte.contains("--accounts"),
+        "{plainte}"
+    );
+    let plainte = enforce(&["--accounts", &comptes]).expect_err("refusé");
+    assert!(plainte.contains("198.51.100.9"), "{plainte}");
+    assert_eq!(atelier.sonde().0, AccessMode::Observe);
+    let dit = enforce(&["--cut-recent"]).expect("voulu");
+    assert!(dit.contains("NON ATTRIBUÉS"), "{dit}");
+    let dit = atelier
+        .acces(
+            "observe",
+            &[
+                "--login",
+                "sonde",
+                "--audit",
+                &audit,
+                "--accounts",
+                &comptes,
+            ],
+        )
+        .expect("ok");
+    assert!(dit.contains("198.51.100.9  NON PERMISE"), "{dit}");
+
+    // Celui d'un autre compte ne regarde pas celui-ci ; celui d'une adresse que
+    // plus personne ne porte, peut-être.
+    journal(&atelier, "ALERTES@example.com.1", &permise);
+    journal(&atelier, "jean@example.com", &ailleurs);
+    enforce(&["--accounts", &comptes]).expect("rien à couper");
+    journal(&atelier, "ancienne@example.com", &ailleurs);
+    let plainte = enforce(&["--accounts", &comptes]).expect_err("refusé");
+    assert!(
+        plainte.contains("ancienne@example.com.jsonl") && !plainte.contains("jean@"),
+        "{plainte}"
+    );
+    // Sans rien à couper, il se signale et n'arrête rien.
+    journal(&atelier, "ancienne@example.com", &permise);
+    let dit = enforce(&["--accounts", &comptes]).expect("rien à couper");
+    assert!(dit.contains("ancienne@example.com.jsonl"), "{dit}");
+}
+
+/// **UN NOM DE COMPTE N'EST PAS L'ADRESSE D'UN AUTRE**, dans les deux sens, et
+/// un refus ne change rien.
+#[test]
+fn un_nom_de_compte_n_est_pas_l_adresse_d_un_autre() {
+    let atelier = atelier("homonyme");
+    let ajouter = |login: &str, adresse: &str| {
+        let compte = ["account", "add", &atelier.comptes, "--login", login];
+        outil(&[&compte[..], &["--address", adresse]].concat())
+    };
+    ajouter("paul@example.com", "paul@example.com").expect("son propre nom");
+    let avant = std::fs::read(&atelier.comptes).expect("lisible");
+    for (login, adresse) in [
+        ("Jean@example.com", "autre@example.com"),
+        ("sonde", "PAUL@example.com"),
+    ] {
+        let plainte = ajouter(login, adresse).expect_err("refusé");
+        assert!(plainte.contains("RIEN N'EST CHANGÉ"), "{plainte}");
+    }
+    assert_eq!(std::fs::read(&atelier.comptes).expect("lisible"), avant);
+}

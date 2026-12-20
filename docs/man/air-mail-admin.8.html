@@ -263,16 +263,20 @@ clients ; l'autoriser autoriserait des inconnus. Un réseau qui contient toute
 l'IPv4 traduite (<code>2002::/16</code>, <code>64:ff9b::/96</code>) se
 refuse.</p>
 <p><code>--audit</code> montre d'où le compte s'est déjà connecté, et ce que la
-règle en dirait.</p></dd>
-<dt>access replace &lt;accès&gt; --login &lt;nom&gt; --old &lt;réseau&gt; --new &lt;réseau&gt; [--audit &lt;répertoire&gt;]</dt>
+règle en dirait. Un journal peut porter le nom d'une adresse :
+<code>--accounts</code> dit de quel compte elle est, pour <code>replace</code>,
+<code>enforce</code> et <code>observe</code> aussi. Celui qu'on ne sait pas
+attribuer se signale.</p></dd>
+<dt>access replace &lt;accès&gt; --login &lt;nom&gt; --old &lt;réseau&gt; --new &lt;réseau&gt; [--audit &lt;répertoire&gt;] [--accounts &lt;comptes&gt;]</dt>
 <dd><p>remplace un réseau, sans changer le mode : c'est la commande d'une adresse
 domestique qui a changé. Avec <code>--audit</code>, prévient si plus aucune
 source récente n'entrerait.</p></dd>
-<dt>access enforce &lt;accès&gt; --login &lt;nom&gt; [--audit &lt;répertoire&gt;] [--cut-recent]</dt>
+<dt>access enforce &lt;accès&gt; --login &lt;nom&gt; [--audit &lt;répertoire&gt;] [--accounts &lt;comptes&gt;] [--cut-recent]</dt>
 <dd><p>la règle refuse désormais. Avec <code>--audit</code>, rien ne change si une
-source vue depuis trente jours serait coupée, à moins de
+source vue depuis trente jours serait coupée, ou pourrait l'être d'après un
+journal non attribué, à moins de
 <code>--cut-recent</code>. Sans lui, rien n'est vérifié.</p></dd>
-<dt>access observe &lt;accès&gt; --login &lt;nom&gt; [--audit &lt;répertoire&gt;]</dt>
+<dt>access observe &lt;accès&gt; --login &lt;nom&gt; [--audit &lt;répertoire&gt;] [--accounts &lt;comptes&gt;]</dt>
 <dd><p>la règle ne fait plus que journaliser.</p></dd>
 <dt>access remove &lt;accès&gt; --login &lt;nom&gt; [--network &lt;réseau&gt;]...</dt>
 <dd><p>retire ces réseaux — ou la règle entière, sans <code>--network</code>.</p></dd>

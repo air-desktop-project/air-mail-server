@@ -197,6 +197,21 @@ impl Acces {
         )
     }
 
+    /// Cette identité peut-elle entrer d'ici ? **Sans rien écrire** : c'est la
+    /// question qu'on pose d'une session qui ne vaut déjà plus.
+    pub fn permet(&self, comptes: &[Account], identite: &[u8], source: Source) -> bool {
+        let regles = self.regles();
+        matches!(
+            juger(
+                regles.as_deref().map(Vec::as_slice),
+                comptes,
+                identite,
+                Some(source),
+            ),
+            Jugement::Permise | Jugement::Dehors(_, AccessMode::Observe)
+        )
+    }
+
     fn decider_a(
         &self,
         audit: Option<&Audit>,

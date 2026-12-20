@@ -600,6 +600,8 @@ async fn les_adresses_permises_valent_en_h3() {
     let mut lue =
         ams_config::decode(&std::fs::read(&config).expect("relisible")).expect("décodable");
     lue.access = acces.display().to_string();
+    let audit = atelier.chemin().join("audit");
+    lue.audit = audit.display().to_string();
     std::fs::write(&config, ams_config::encode(&lue).expect("encodable")).expect("écriture");
     let serveur = lancer(&config, &format!("127.0.0.1:{h3}/udp"));
     let adresse = format!("127.0.0.1:{h3}").parse().expect("une adresse");
@@ -607,7 +609,7 @@ async fn les_adresses_permises_valent_en_h3() {
     serrer_la_main(&mut client).await;
 
     // Le fichier nommé n'est pas là : personne n'entre.
-    let identifiants = br#"{"login":"jean","password":"ouvre-toi"}"#;
+    let identifiants = br#"{"login":"Jean@Example.com","password":"ouvre-toi"}"#;
     envoyer_une_requete(&mut client, 0, 20, b"/v1/tokens", None, identifiants).await;
     let texte = String::from_utf8_lossy(&attendre_la_reponse(&mut client, 0).await).to_string();
     assert!(texte.contains("\"status\":503"), "{texte}");
@@ -645,6 +647,19 @@ async fn les_adresses_permises_valent_en_h3() {
     envoyer_une_requete(&mut client, 16, 20, b"/v1/tokens", None, identifiants).await;
     let texte = String::from_utf8_lossy(&attendre_la_reponse(&mut client, 16).await).to_string();
     assert!(texte.contains("\"status\":401"), "{texte}");
+    // Un mauvais verbe (`DELETE`), jeton juste ou faux : la même réponse,
+    // champs compris.
+    let mut reponses = Vec::new();
+    for (flux, porte) in [(20, jeton.as_str()), (24, "un-jeton-faux")] {
+        envoyer_une_requete(&mut client, flux, 16, b"/v1/mailboxes", Some(porte), &[]).await;
+        attendre_la_reponse(&mut client, flux).await;
+        // Le flux entier : l'essai d'un corps ne verrait pas les champs.
+        reponses.push(client.recu(flux).to_vec());
+    }
+    assert_eq!(reponses.first(), reponses.last());
+    // La session, ouverte sous une adresse, s'est inscrite au nom du compte.
+    assert!(audit.join("jean.jsonl").exists());
+    assert!(!audit.join("Jean@Example.com.jsonl").exists());
     assert!(
         serveur
             .journal()

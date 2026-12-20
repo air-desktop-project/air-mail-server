@@ -595,7 +595,7 @@ air-mail-admin access replace /var/lib/air-mail/acces.bin --login sonde \
 
 # Refuser pour de bon ; revenir à l'observation ; lister ; retirer.
 air-mail-admin access enforce /var/lib/air-mail/acces.bin --login sonde \
-    --audit /var/lib/air-mail/audit
+    --audit /var/lib/air-mail/audit --accounts /var/lib/air-mail/comptes.bin
 air-mail-admin access observe /var/lib/air-mail/acces.bin --login sonde
 air-mail-admin access list    /var/lib/air-mail/acces.bin
 air-mail-admin access remove  /var/lib/air-mail/acces.bin --login sonde
@@ -616,7 +616,13 @@ air-mail-admin access remove  /var/lib/air-mail/acces.bin --login sonde
   dirait : c'est ce qui évite d'oublier une machine. Avec lui, **`enforce`
   refuse de changer quoi que ce soit** si une source vue depuis trente jours
   serait coupée ; `--cut-recent` dit que c'est voulu. Sans lui, rien n'est
-  vérifié ;
+  vérifié. Un journal d'audit peut porter le nom d'une **adresse** du compte :
+  `--accounts` dit à qui elle est. Un tel journal qu'on ne sait pas attribuer se
+  signale, et arrête `enforce` s'il porte une source qui serait coupée ;
+- **un nom de compte ne peut pas être l'adresse d'un autre** : `account add` et
+  l'API le refusent dans les deux sens. Un magasin plus ancien qui en porte se
+  charge ; le serveur le dit au démarrage (`comptes-homonymes`), et une session
+  est toujours celle du compte dont le secret a été présenté ;
 - la règle borne **qui s'authentifie**. La boîte d'un compte restreint reste
   atteignable par ses délégués : `access list … --delegations <magasin>` les
   nomme. Et **un jeton d'administration de l'API peut la déléguer** à un autre
@@ -687,7 +693,8 @@ cd /var/lib/air-mail
 air-mail-admin access init acces.neuf
 air-mail-admin access add  acces.neuf --accounts comptes.bin --login sonde \
     --network 192.0.2.0/24
-air-mail-admin access enforce acces.neuf --login sonde --audit audit
+air-mail-admin access enforce acces.neuf --login sonde --audit audit \
+    --accounts comptes.bin
 air-mail-admin access list acces.neuf
 mv acces.neuf acces.bin
 ```

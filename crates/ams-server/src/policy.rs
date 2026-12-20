@@ -596,7 +596,10 @@ impl Authenticator for BoitesConnues {
 ///
 /// **LE MÊME CHOIX QU'`ams_auth::authenticate`**, le premier qui réponde : la
 /// preuve, la règle d'adresses, la boîte et le journal parlent d'un seul compte.
-fn designe<'a>(comptes: &'a [ams_auth::Account], identite: &[u8]) -> Option<&'a ams_auth::Account> {
+pub(crate) fn designe<'a>(
+    comptes: &'a [ams_auth::Account],
+    identite: &[u8],
+) -> Option<&'a ams_auth::Account> {
     comptes
         .iter()
         .find(|compte| ams_auth::est_ce_compte(compte, identite))
@@ -608,25 +611,46 @@ fn designe<'a>(comptes: &'a [ams_auth::Account], identite: &[u8]) -> Option<&'a 
 ///
 /// `jean` et `jean@example.com` désignent un même compte, donc rendent un même
 /// sel. Pour un inconnu, deux sels factices différents diraient l'inverse, et la
-/// comparaison suffirait à distinguer les comptes. Une adresse inconnue répond
-/// donc **comme sa partie locale** : le sel du compte qui porte ce nom, ou le
-/// sel factice de ce nom. Elle n'ouvre rien pour autant : `scram_final` exige un
-/// compte désigné.
+/// comparaison suffirait à distinguer les comptes. Ce qui ne désigne aucun
+/// compte répond donc **comme sa partie locale**, la sienne s'il n'a pas de
+/// domaine : le sel du compte qui porte ce nom, ou une adresse de cette partie
+/// locale, ou le sel factice de ce nom. Cela n'ouvre rien pour autant :
+/// `scram_final` exige un compte désigné.
+///
+/// # CE QUE LE SEL DIT TOUT DE MÊME
+///
+/// Deux adresses d'UN compte rendent UN sel, quand leurs parties locales
+/// diffèrent ; deux inconnues en rendraient deux. Qui les essaie toutes deux
+/// apprend donc qu'elles vont au même compte. C'est inhérent à SCRAM : le client
+/// dérive sa preuve du sel du compte, quelle que soit l'adresse tapée.
 fn nom_du_sel(comptes: &[ams_auth::Account], identite: &[u8]) -> std::vec::Vec<u8> {
-    if let Some(compte) = designe(comptes, identite) {
-        return compte.login.as_bytes().to_vec();
-    }
-    let Some(arobase) = identite.iter().rposition(|octet| *octet == b'@') else {
-        return identite.to_vec();
-    };
-    let locale = identite.get(..arobase).unwrap_or_default();
-    comptes
-        .iter()
-        .find(|compte| compte.login.as_bytes().eq_ignore_ascii_case(locale))
+    let locale = partie_locale(identite);
+    designe(comptes, identite)
+        .or_else(|| {
+            comptes
+                .iter()
+                .find(|compte| compte.login.as_bytes().eq_ignore_ascii_case(locale))
+        })
+        .or_else(|| {
+            comptes.iter().find(|compte| {
+                compte
+                    .addresses
+                    .iter()
+                    .any(|adresse| partie_locale(adresse.as_bytes()).eq_ignore_ascii_case(locale))
+            })
+        })
         .map_or_else(
             || locale.to_ascii_lowercase(),
             |compte| compte.login.as_bytes().to_vec(),
         )
+}
+
+/// Ce qui précède le dernier `@`, ou tout s'il n'y en a pas.
+fn partie_locale(identite: &[u8]) -> &[u8] {
+    match identite.iter().rposition(|octet| *octet == b'@') {
+        Some(arobase) => identite.get(..arobase).unwrap_or_default(),
+        None => identite,
+    }
 }
 
 /// Le `n=` d'un `client-first-bare`, encore échappé.
@@ -737,6 +761,12 @@ mod tests {
             ("JEAN@EXAMPLE.COM", "jean"),
             ("Jean@ailleurs.example", "jean"),
             ("contact@example.com", "jean"),
+            // Le nom nu d'une adresse répond comme elle.
+            ("contact", "jean"),
+            ("Contact", "jean"),
+            ("contact@ailleurs.example", "jean"),
+            ("JEAN", "jean"),
+            ("Paul", "paul"),
             ("paul", "paul"),
             ("paul@example.com", "paul"),
             ("Paul@Example.com", "paul"),

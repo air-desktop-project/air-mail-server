@@ -253,23 +253,30 @@ contient toute l'IPv4 traduite
 se refuse.
 .IP
 .B \-\-audit
-montre d'où le compte s'est déjà connecté, et ce que la règle en dirait.
+montre d'où le compte s'est déjà connecté, et ce que la règle en dirait. Un
+journal peut porter le nom d'une adresse :
+.B \-\-accounts
+dit de quel compte elle est, pour
+.BR replace ", " enforce " et " observe
+aussi. Celui qu'on ne sait pas attribuer se signale.
 .TP
 .BI "access replace " "accès " \-\-login " nom " \-\-old " réseau " \-\-new " réseau " \
-"[" \-\-audit " répertoire" ]
+"[" \-\-audit " répertoire" "] [" \-\-accounts " comptes" ]
 remplace un réseau, sans changer le mode : c'est la commande d'une adresse
 domestique qui a changé. Avec
 .BR \-\-audit ,
 prévient si plus aucune source récente n'entrerait.
 .TP
-.BI "access enforce " "accès " \-\-login " nom " "[" \-\-audit " répertoire" "] [" \-\-cut\-recent ]
+.BI "access enforce " "accès " \-\-login " nom " "[" \-\-audit " répertoire" "] \
+[" \-\-accounts " comptes" "] [" \-\-cut\-recent ]
 la règle refuse désormais. Avec
 .BR \-\-audit ,
-rien ne change si une source vue depuis trente jours serait coupée, à moins de
+rien ne change si une source vue depuis trente jours serait coupée, ou pourrait
+l'être d'après un journal non attribué, à moins de
 .BR \-\-cut\-recent .
 Sans lui, rien n'est vérifié.
 .TP
-.BI "access observe " "accès " \-\-login " nom " "[" \-\-audit " répertoire" ]
+.BI "access observe " "accès " \-\-login " nom " "[" \-\-audit " répertoire" "] [" \-\-accounts " comptes" ]
 la règle ne fait plus que journaliser.
 .TP
 .BI "access remove " "accès " \-\-login " nom " "[" \-\-network " réseau" "]..."
