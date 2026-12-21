@@ -44,7 +44,8 @@ et la plainte nomme toujours le chemin réellement tenté.
 .B «\ CONFIG WRITE\ » NE LE DEVINE PAS,
 et refuse en disant pourquoi : elle remplace le fichier
 .BR entier ,
-et ce qu'elle ne nomme pas est effacé. Une commande incomplète tapée par
+et ce qu'elle ne nomme pas est effacé \(em sauf le secret de scellement et la
+signature DKIM, repris du fichier existant. Une commande incomplète tapée par
 habitude réécrirait la configuration vivante avec le seul jeu d'options frappé
 — dont le registre, sans lequel la réception refuse par
 .BR 451 .
@@ -123,7 +124,7 @@ Une option absente de la ligne de commande est
 ci\-dessous, qui n'est pas un conseil de prudence mais la seule procédure sûre.
 .IP
 .B "config write --help"
-liste les 89 options et dit, pour chaque seuil, où zéro veut dire «\ jamais\ »
+liste les 90 options et dit, pour chaque seuil, où zéro veut dire «\ jamais\ »
 et où il veut dire «\ tout de suite\ ».
 .IP
 .B ET ELLE NE DEVINE PAS SA CIBLE,
@@ -441,7 +442,7 @@ l'index. En lecture seule — elle n'adopte rien et ne réécrit pas l'index, do
 sans danger sur une boîte que le serveur tient ouverte.
 .
 .SH OPTIONS DE «\ CONFIG WRITE\ »
-Elles sont au nombre de 89, et
+Elles sont au nombre de 90, et
 .B "air-mail-admin config write --help"
 en est la référence exhaustive. Les recopier ici les ferait vieillir. Par
 famille\ :
@@ -470,7 +471,13 @@ ne se voit pas tant qu'on n'essaie pas en IPv6.
 .BR \-\-tls-cert ,
 .BR \-\-tls-key ,
 .BR \-\-dkim-selector ,
-.BR \-\-dkim-key .
+.BR \-\-dkim-key ,
+.BR \-\-no-dkim .
+.B Sur un fichier EXISTANT qui signe, l'absence de
+.B \-\-dkim-*\~
+REPREND la signature du fichier et le dit ;
+.B \-\-no-dkim
+la retire explicitement, et refuse les deux options.
 .B Le type de clé DKIM se décide AVEC la zone
 : une clé Ed25519 sous un enregistrement
 .B k=rsa
@@ -574,6 +581,17 @@ la configuration le
 — et
 .B config write
 le dit : «\ secret REPRIS du fichier existant\ ».
+.TP
+.B 3. La signature DKIM, elle, se voit et se reprend.
+Sur un fichier existant qui signe, l'absence de
+.B \-\-dkim-selector\~/\-\-dkim-key
+la
+.B reprend
+(«\ DKIM : sélecteur REPRIS du fichier existant\ ») ;
+.B \-\-no-dkim
+la retire. Et
+.B config show
+affiche le sélecteur et le chemin de la clé — jamais son contenu.
 .PP
 La procédure sûre, dans cet ordre\ :
 .PP

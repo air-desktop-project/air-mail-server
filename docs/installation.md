@@ -1005,6 +1005,11 @@ chmod 600 /var/lib/air-mail/dkim.pem
 
 puis `--dkim-selector s1 --dkim-key /var/lib/air-mail/dkim.pem`.
 
+**Réécrire la configuration sans ces deux options ne retire pas la
+signature** : sur un fichier existant qui signe, `config write` reprend le
+sélecteur et le chemin du fichier et le dit ; `--no-dkim` les retire
+explicitement. `config show` affiche le sélecteur et le chemin de la clé.
+
 **Le serveur imprime au démarrage l'enregistrement à publier**, prêt à coller :
 
 ```

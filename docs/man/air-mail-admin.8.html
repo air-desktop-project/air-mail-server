@@ -122,7 +122,8 @@ tenté.</p>
 <div class="cri">
 <p><strong><code>config write</code> ne le devine pas</strong>, et refuse en
 disant pourquoi : elle remplace le fichier <strong>entier</strong>, et ce qu'elle
-ne nomme pas est effacé. Une commande incomplète tapée par habitude réécrirait la
+ne nomme pas est effacé — sauf le secret de scellement et la signature DKIM,
+repris du fichier existant. Une commande incomplète tapée par habitude réécrirait la
 configuration vivante avec le seul jeu d'options frappé — dont le registre, sans
 lequel la réception refuse par <code>451</code>.</p>
 </div>
@@ -173,7 +174,7 @@ de la ligne de commande est <strong>absente de la configuration écrite</strong>
 donc effacée. Voir <a href="#reecrire">Réécrire une configuration vivante</a>,
 qui n'est pas un conseil de prudence mais la seule procédure sûre.</p>
 </div>
-<p><code>config write --help</code> liste les 89 options et dit, pour chaque
+<p><code>config write --help</code> liste les 90 options et dit, pour chaque
 seuil, où zéro veut dire « jamais » et où il veut dire « tout de suite ».</p>
 <p><strong>Et elle ne devine pas sa cible</strong>, à la différence des quatre
 autres familles : sans chemin, elle refuse par un code 2 et dit pourquoi.</p>
@@ -398,7 +399,7 @@ une boîte que le serveur tient ouverte.</p></dd>
 </dl>
 
 <h2>Options de « config write »</h2>
-<p>Elles sont au nombre de 89, et <code>air-mail-admin config write --help</code>
+<p>Elles sont au nombre de 90, et <code>air-mail-admin config write --help</code>
 en est la référence exhaustive. Les recopier ici les ferait vieillir. Par
 famille :</p>
 <dl>
@@ -415,7 +416,10 @@ pris au mot depuis la 0.2.45 et ne sert que l'IPv4, ce qui ne se voit pas tant
 qu'on n'essaie pas en IPv6.</p></dd>
 <dt>TLS et DKIM</dt>
 <dd><p><code>--tls-cert</code>, <code>--tls-key</code>,
-<code>--dkim-selector</code>, <code>--dkim-key</code>.</p>
+<code>--dkim-selector</code>, <code>--dkim-key</code>, <code>--no-dkim</code>.
+<strong>Sur un fichier existant qui signe, l'absence de <code>--dkim-*</code>
+reprend la signature du fichier et le dit</strong> ; <code>--no-dkim</code> la retire
+explicitement, et refuse les deux options.</p>
 <p><strong>Le type de clé DKIM se décide avec la zone</strong> : une clé Ed25519
 sous un enregistrement <code>k=rsa</code> échoue en silence.</p></dd>
 <dt>Magasins</dt>
@@ -475,6 +479,13 @@ neuf.</strong> Tous les jetons d'API en cours cesseraient de valoir. Écrite
 <strong>sur une copie du fichier vivant</strong>, la configuration le
 <strong>reprend</strong> — et <code>config write</code> le dit : « secret REPRIS
 du fichier existant ».</p>
+</div>
+<div class="cri">
+<p><strong>3. La signature DKIM, elle, se voit et se reprend.</strong> Sur un fichier existant
+qui signe, l'absence de <code>--dkim-selector</code>/<code>--dkim-key</code> la
+<strong>reprend</strong> (« DKIM : sélecteur REPRIS du fichier existant ») ;
+<code>--no-dkim</code> la retire. Et <code>config show</code> affiche le sélecteur et
+le chemin de la clé — jamais son contenu.</p>
 </div>
 <p>La procédure sûre, dans cet ordre :</p>
 <pre><code>config show &lt;vivante&gt;              -&gt; la référence
