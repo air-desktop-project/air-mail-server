@@ -72,6 +72,9 @@ pub struct Options {
     pub dkim_selector: Option<String>,
     /// La clé privée DKIM, en PEM.
     pub dkim_key: Option<PathBuf>,
+    /// `--no-dkim` : retirer la signature DKIM explicitement. Refusé avec
+    /// `--dkim-selector`/`--dkim-key`.
+    pub no_dkim: bool,
     /// La clé privée, au format PEM. Vide : pas de chiffrement.
     pub tls_key: Option<PathBuf>,
     /// Le fichier de comptes. Vide : pas d'`AUTH`.
@@ -304,6 +307,7 @@ impl Default for Options {
             tls_cert: None,
             dkim_selector: None,
             dkim_key: None,
+            no_dkim: false,
             tls_key: None,
             // PAS DE COMPTES PAR DÉFAUT : un serveur qui n'a personne à qui
             // répondre oui n'annonce pas `AUTH`.
@@ -709,6 +713,10 @@ OPTIONS DE `config write`
     ait rien pu dire.
     --dkim-selector <s>    sélecteur DKIM publié dans le DNS
     --dkim-key <chemin>    clé privée DKIM, en PEM
+    --no-dkim              retirer la signature DKIM (refusé avec les deux
+                           options ci-dessus). Sur un fichier EXISTANT qui
+                           signe, l'absence des deux options REPREND la
+                           signature du fichier et le dit.
     --tls-cert <chemin>    chaîne de certificats, en PEM
     --tls-key <chemin>     clé privée, en PEM
     --accounts <chemin>    fichier de comptes (`air-mail-admin account add`)
@@ -1047,6 +1055,12 @@ OPTIONS DE `config write`
     Sans elles, il émet non signé, ce qui reste recevable — mais un domaine qui
     publie DMARC ne s'aligne plus alors que par SPF. Il n'y a pas de troisième
     réglage : un sélecteur sans clé ne veut dire ni « signe » ni « ne signe pas ».
+
+    **SUR UN FICHIER EXISTANT QUI SIGNE, L'ABSENCE DES DEUX OPTIONS NE RETIRE
+    RIEN** : le sélecteur et le chemin de la clé sont REPRIS du fichier, et
+    `config write` le dit (« DKIM : sélecteur `x` REPRIS du fichier existant »).
+    `--no-dkim` retire la signature explicitement, et refuse les deux options
+    ci-dessus.
 
     La clé se publie dans le DNS sous `<sélecteur>._domainkey.<domaine>`, et le
     serveur refuse de démarrer si elle est lisible par tout le monde. Les formats
@@ -1519,6 +1533,7 @@ where
             "--tls-cert" => options.tls_cert = Some(PathBuf::from(valeur()?)),
             "--dkim-selector" => options.dkim_selector = Some(valeur()?),
             "--dkim-key" => options.dkim_key = Some(PathBuf::from(valeur()?)),
+            "--no-dkim" => options.no_dkim = true,
             "--tls-key" => options.tls_key = Some(PathBuf::from(valeur()?)),
             "--accounts" => options.accounts = Some(PathBuf::from(valeur()?)),
             "--scram-key" => options.scram_key = Some(PathBuf::from(valeur()?)),
@@ -2077,6 +2092,12 @@ where
         return Err(ArgError::new(format!("`--asl-announce` : {quoi}")));
     }
 
+    if options.no_dkim && (options.dkim_selector.is_some() || options.dkim_key.is_some()) {
+        return Err(ArgError::new(
+            "`--no-dkim` refuse `--dkim-selector` et `--dkim-key` : on ne signe pas ET on ne \
+             signe pas en même temps",
+        ));
+    }
     if options.dkim_selector.is_some() != options.dkim_key.is_some() {
         return Err(ArgError::new(
             "`--dkim-selector` et `--dkim-key` vont ENSEMBLE : l'un sans l'autre ne veut dire ni \
@@ -3596,6 +3617,36 @@ mod tests {
         let config = ecrire(&["--dkim-selector", "s1", "--dkim-key", "/etc/ams/dkim.pem"])
             .en_configuration();
         assert!(config.dkim.est_configure());
+    }
+
+    /// **`--no-dkim` RETIRE LA SIGNATURE, et refuse de la poser en même temps.**
+    ///
+    /// Retirer explicitement doit être possible — sans quoi une signature
+    /// posée une fois ne pourrait plus partir — mais « retirer » et « poser »
+    /// dans la même commande ne veulent rien dire.
+    #[test]
+    fn no_dkim_refuse_dkim_selector_et_dkim_key() {
+        for arguments in [
+            ["--no-dkim", "--dkim-selector", "s1"].as_slice(),
+            &["--no-dkim", "--dkim-key", "/etc/ams/dkim.pem"],
+            &[
+                "--no-dkim",
+                "--dkim-selector",
+                "s1",
+                "--dkim-key",
+                "/etc/ams/dkim.pem",
+            ],
+        ] {
+            let erreur = parse(arguments).expect_err("refusé");
+            assert!(
+                erreur.message.contains("`--no-dkim` refuse"),
+                "« {} »",
+                erreur.message
+            );
+        }
+        // SEUL, il écrit une configuration qui ne signe pas.
+        let config = ecrire(&["--no-dkim"]).en_configuration();
+        assert!(!config.dkim.est_configure());
     }
 
     // ── LES DÉLAIS DE SESSION ───────────────────────────────────────────────

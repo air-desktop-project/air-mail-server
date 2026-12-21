@@ -39,7 +39,8 @@ LE CHEMIN DE LA CONFIGURATION SE DEVINE, LES AUTRES NON
     Un chemin fourni reste prioritaire.
 
     `config write` NE LE DEVINE PAS : elle remplace le fichier ENTIER, et ce
-    qu'elle ne nomme pas est effacé. Elle exige donc sa cible.
+    qu'elle ne nomme pas est effacé — sauf le secret de scellement et la
+    signature DKIM, REPRIS du fichier existant. Elle exige donc sa cible.
 
     LES MAGASINS NE SE DEVINENT PAS NON PLUS — comptes, applicatifs,
     appareils, délégations, adresses permises, SCRAM. Ils sont nommés DANS la configuration, en
@@ -847,7 +848,8 @@ fn main() -> ExitCode {
         ["config", "write", reste @ ..] if sans_chemin(reste) => {
             eprintln!("air-mail-admin : `config write` exige le chemin du fichier à écrire.");
             eprintln!("  Cette commande REMPLACE le fichier entier : ce qu'elle ne nomme pas");
-            eprintln!("  est effacé. Elle ne devine donc pas sa cible, à la différence de");
+            eprintln!("  est effacé (sauf le secret de scellement et la signature DKIM, repris).");
+            eprintln!("  Elle ne devine donc pas sa cible, à la différence de");
             eprintln!("  `config show`, `token`, `audit` et `registre`.");
             eprintln!("  Pour modifier la configuration en service, écrivez SUR UNE COPIE");
             eprintln!("  d'elle — le secret de scellement est alors REPRIS — et comparez les");
@@ -1065,6 +1067,35 @@ fn sceller(fichier: &Path, config: &Configuration, renouveler: bool) -> Result<S
     })
 }
 
+/// Décide de la signature DKIM à écrire, et rend le sélecteur REPRIS s'il y a lieu.
+///
+/// **REPRENDRE PLUTÔT QU'EFFACER**, comme le secret de scellement : la
+/// signature d'un fichier existant se reporte telle quelle quand la commande
+/// ne dit rien — un exploitant qui change autre chose ne perd pas sa
+/// signature en silence. Les deux options la remplacent, et `--no-dkim` la
+/// retire explicitement.
+///
+/// **ON NE RELIT QUE POUR REPRENDRE** : un fichier illisible ou qui ne se
+/// décode pas n'est pas signalé ici, `sceller` le refuse déjà.
+fn appliquer_dkim(
+    fichier: &Path,
+    options: &ams_admin_options::Options,
+    config: &mut Configuration,
+) -> Option<String> {
+    if options.no_dkim || options.dkim_selector.is_some() {
+        return None;
+    }
+    let ancienne = std::fs::read(fichier)
+        .ok()
+        .and_then(|octets| ams_config::decode(&octets).ok())?;
+    if !ancienne.dkim.est_configure() {
+        return None;
+    }
+    let selecteur = ancienne.dkim.selector.clone();
+    config.dkim = ancienne.dkim;
+    Some(selecteur)
+}
+
 /// Trente-deux octets du noyau, en hexadécimal.
 ///
 /// **C'EST LA LONGUEUR QUE `key_from_hex` EXIGE**, et non un choix de confort :
@@ -1133,6 +1164,7 @@ fn ecrire(fichier: &Path, arguments: &[&str]) -> ExitCode {
         }
     };
     config.token_key = scellement.clef;
+    let dkim_reprise = appliquer_dkim(fichier, &options, &mut config);
     let octets = match ams_config::encode(&config) {
         Ok(octets) => octets,
         Err(erreur) => {
@@ -1175,6 +1207,9 @@ fn ecrire(fichier: &Path, arguments: &[&str]) -> ExitCode {
     );
     if let Some(dit) = scellement.dire {
         println!("scellement : {dit}");
+    }
+    if let Some(selecteur) = dkim_reprise {
+        println!("DKIM : sélecteur `{selecteur}` REPRIS du fichier existant");
     }
     println!(
         "garde : {} conn./min, {} cmd./min, {} trames invalides/min, ban {} s, \
@@ -1333,6 +1368,19 @@ fn lignes_des_ecoutes(
             )
         })
         .collect()
+}
+
+/// La ligne `DKIM` de `config show` : le sélecteur et le CHEMIN de la clé —
+/// **JAMAIS le contenu de la clé**, qui ne se lit nulle part ici.
+fn ligne_dkim(config: &Configuration) -> String {
+    if config.dkim.est_configure() {
+        format!(
+            "DKIM               sélecteur `{}`, clé `{}`",
+            config.dkim.selector, config.dkim.private_key_path
+        )
+    } else {
+        String::from("DKIM               AUCUNE — le courrier émis n'est pas signé")
+    }
 }
 
 /// Rend une configuration lisible par un humain.
@@ -1736,6 +1784,7 @@ fn afficher(config: &Configuration) {
             String::from("AUCUNE — ce serveur reçoit, il n'émet pas pour ses comptes")
         }
     );
+    println!("{}", ligne_dkim(config));
     println!(
         "préfixes comptés   IPv4 /{}, IPv6 /{}",
         config.guard.ipv4_prefix_bits, config.guard.ipv6_prefix_bits
@@ -3012,13 +3061,13 @@ fn resumer(racine: &Path) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{avertissements, lignes_des_ecoutes};
+    use super::{appliquer_dkim, avertissements, ligne_dkim, lignes_des_ecoutes};
 
-    /// La configuration que cette ligne de commande produit.
+    /// Les options que cette ligne de commande produit.
     ///
     /// **ON PASSE PAR L'ANALYSEUR RÉEL**, et non par une structure montée à la
     /// main : ce qu'on éprouve est ce qu'un exploitant obtient en tapant ceci.
-    fn config_de(arguments: &[&str]) -> ams_config::Configuration {
+    fn options_de(arguments: &[&str]) -> ams_admin_options::Options {
         // `parse` ne reçoit QUE les options : le nom du fichier est traité à
         // part par `ecrire`.
         let mut ligne = std::vec![
@@ -3035,9 +3084,22 @@ mod tests {
         ];
         ligne.extend_from_slice(arguments);
         match ams_admin_options::parse(ligne).expect("ligne recevable") {
-            ams_admin_options::Demande::Ecrire(options) => options.en_configuration(),
+            ams_admin_options::Demande::Ecrire(options) => *options,
             autre => std::panic!("attendu une écriture, obtenu {autre:?}"),
         }
+    }
+
+    /// La configuration que cette ligne de commande produit.
+    fn config_de(arguments: &[&str]) -> ams_config::Configuration {
+        options_de(arguments).en_configuration()
+    }
+
+    /// Un fichier temporaire qui porte la configuration donnée, et son chemin.
+    fn fichier_avec(nom: &str, config: &ams_config::Configuration) -> std::path::PathBuf {
+        let fichier = std::env::temp_dir().join(format!("ams-test-{nom}-{}", std::process::id()));
+        let octets = ams_config::encode(config).expect("encodage");
+        std::fs::write(&fichier, octets).expect("écriture du fichier temporaire");
+        fichier
     }
 
     /// Y a-t-il un avertissement qui porte ce fragment ?
@@ -3215,6 +3277,62 @@ mod tests {
             &config_de(&["--ban-seconds", "3600"]),
             "aucun bannissement"
         ));
+    }
+
+    /// **RÉÉCRIRE SANS LES OPTIONS DKIM GARDE LA SIGNATURE.**
+    ///
+    /// Un fichier existant qui signe, réécrit sans `--dkim-selector`/`--dkim-key`,
+    /// doit GARDER sa signature — comme le secret de scellement. C'est ce test
+    /// qui échoue sur le code qui écrivait la configuration des seules options.
+    #[test]
+    fn reecrire_sans_les_options_dkim_garde_la_signature() {
+        let avec = config_de(&["--dkim-selector", "s1", "--dkim-key", "/etc/ams/dkim.pem"]);
+        let fichier = fichier_avec("dkim-reprise", &avec);
+        let options = options_de(&[]);
+        let mut config = options.en_configuration();
+        let repris = appliquer_dkim(&fichier, &options, &mut config);
+        let _ = std::fs::remove_file(&fichier);
+        assert_eq!(repris.as_deref(), Some("s1"), "la reprise se dit");
+        assert!(config.dkim.est_configure());
+        assert_eq!(config.dkim.selector, "s1");
+        assert_eq!(config.dkim.private_key_path, "/etc/ams/dkim.pem");
+    }
+
+    /// **`--no-dkim` RETIRE CE QUE LE FICHIER EXISTANT PORTAIT.**
+    #[test]
+    fn no_dkim_retire_la_signature_du_fichier_existant() {
+        let avec = config_de(&["--dkim-selector", "s1", "--dkim-key", "/etc/ams/dkim.pem"]);
+        let fichier = fichier_avec("dkim-retrait", &avec);
+        let options = options_de(&["--no-dkim"]);
+        let mut config = options.en_configuration();
+        let repris = appliquer_dkim(&fichier, &options, &mut config);
+        let _ = std::fs::remove_file(&fichier);
+        assert!(repris.is_none(), "rien n'est repris ni dit");
+        assert!(!config.dkim.est_configure());
+    }
+
+    /// **`config show` DIT LE SÉLECTEUR ET LE CHEMIN, JAMAIS LE CONTENU DE LA CLÉ.**
+    #[test]
+    fn la_ligne_dkim_montre_le_selecteur_et_le_chemin_pas_la_cle() {
+        let ligne = ligne_dkim(&config_de(&[
+            "--dkim-selector",
+            "s1",
+            "--dkim-key",
+            "/etc/ams/dkim.pem",
+        ]));
+        assert!(
+            ligne.contains("s1") && ligne.contains("/etc/ams/dkim.pem"),
+            "sélecteur et chemin doivent y être : {ligne}"
+        );
+        assert!(
+            !ligne.contains("PRIVATE KEY"),
+            "jamais le contenu de la clé : {ligne}"
+        );
+        let sans = ligne_dkim(&config_de(&[]));
+        assert!(
+            sans.contains("AUCUNE — le courrier émis n'est pas signé"),
+            "l'absence se dit : {sans}"
+        );
     }
 
     /// **UNE CONFIGURATION SAINE NE DIT RIEN**, et c'est ce qui rend les autres
