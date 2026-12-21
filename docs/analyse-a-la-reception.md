@@ -24,8 +24,10 @@ frère) ont reçu réponse le 2026-12-21. Elles sont devenues des **décisions d
 BDFL**, numérotées **D1 à D13** dans l'ordre des anciennes questions, et
 reportées dans le texte à l'endroit qu'elles gouvernent. Le BDFL a aussi
 tranché le même jour le principe du partage de réputation entre serveurs : ce
-sont **D14 à D19** (§7.5.1). **Ne restent ouvertes que trois questions sur la
-forme de cet échange** — protocole, fréquence, format (§11).
+sont **D14 à D19** (§7.5.1). Le même jour encore, un hameçonnage reçu que ce
+plan n'aurait pas vu a conduit à **D20 à D26** (§3.5, §3.6). **Restent ouvertes
+trois questions sur la forme de cet échange** — protocole, fréquence, format —
+et **trois points d'interprétation** de D20 à D25 (§11).
 
 | # | Décision du BDFL (2026-12-21) | Reportée en |
 |---|---|---|
@@ -43,6 +45,13 @@ forme de cet échange** — protocole, fréquence, format (§11).
 | D12 | Chiffrement de l'annuaire : **clef du serveur, propre à chaque compte** (garde le signal d'analyse et CardDAV) | document frère §2.7 ; étape 29 |
 | D13 | Agent IA et contacts : par défaut **seulement** « cette adresse est-elle un contact ? » → oui/non + nom. La liste entière exige **l'accord explicite de l'utilisateur pour la session**, inscrit au journal | document frère §2.7 ; étape 33 |
 | D14–D19 | Réputation entre serveurs AMS : permise, tiers compris, **seulement** sur déclaration explicite des deux administrateurs, en commençant par les deux serveurs de l'exploitant ; accord révocable ; pairs authentifiés par clef, échange chiffré ; seulement des verdicts sur des identités authentifiées ; réputation reçue pondérée, jamais rouge seule, pair coupable ; journal des échanges | §7.5.1 ; étapes 55 à 60 |
+| D20 | **Usurpation de marque par le nom affiché** : un nom affiché qui est celui d'une marque ou d'un fournisseur connu — registraire ou hébergeur du domaine du destinataire, banques, transporteurs, liste locale enrichie par l'administrateur — sur un domaine qui ne lui appartient pas. Orange, famille `marque` | §3.5.1, §3.2 ; étapes 61, 62 |
+| D21 | **Âge du domaine par RDAP** : moins de six mois → orange, famille `domaine` ; cache, requête bornée dans le temps, débit des serveurs RDAP respecté ; échec = indéterminé, **jamais rouge**. Le numéro de série SOA n'est qu'un indice, jamais une source | §3.5.2, §2.1 ; étapes 63, 64 |
+| D22 | **Domaine du destinataire dans l'objet, avec une formulation de paiement** (français, anglais, **allemand, italien**). Orange, famille `objet` | §3.5.3 ; étape 65 |
+| D23 | **Gabarit non rempli** (`{{…}}`, `%FIRSTNAME%`, `[[…]]`…) : signal fort de campagne automatisée ; bornes ; faux positifs des messages techniques traités. Orange, famille `gabarit` | §3.5.4 ; étape 66 |
+| D24 | **Absence de DMARC** sur le domaine de l'expéditeur : orange léger, **jamais seul**, famille `dmarc` | §3.5.5 ; étape 67 |
+| D25 | **D20 + D21 + D22 réunies = rouge** : trois familles distinctes, selon le cumul déjà écrit (§3.1) | §3.5.6 ; étape 68 |
+| D26 | Le cas qui a conduit à D20–D25 est reproduit par un **cas d'essai fabriqué**, verdict attendu raison par raison ; il devient un test | §3.6 ; étape 68 |
 
 Les garde-fous de la réputation partagée (§7.5) sont des **décisions proposées**,
 notées R1 à R7 : elles ne sont pas encore celles du BDFL.
@@ -97,15 +106,17 @@ demande.
 
 | # | Moment | Étape | Nature | Budget | En parallèle de |
 |---|---|---|---|---|---|
+| 0 | Au démarrage, puis une fois par jour — **hors transaction** | Registraire et hébergeur des domaines locaux : configuration, RDAP, `NS` (D20, §3.5.1) | réseau + pur | — | — |
 | 1 | Acceptation, avant la bannière | Résolution inverse (**existe**) | DNS | 3 s | 2 |
 | 2 | Idem | Listes DNS sur l'adresse du pair | DNS | 3 s | 1 |
 | 3 | `MAIL FROM:` | SPF (**existe**) | DNS | 15 s | 4 |
 | 4 | Idem | Existence du domaine (**existe**) | DNS | 5 s | 3 |
 | 5 | Pendant `DATA` | Retrait des homonymes de l'en-tête AMS | pur, en flux | 0 | — |
-| 6 | Idem | Cohérence des en-têtes | pur, en flux | 0 | — |
-| 7 | Idem | Contenu : structure, pièces jointes, liens, texte caché, paiement | pur, en flux | 0 | — |
-| 8 | Fin de `DATA` | DKIM puis DMARC (**existe**) | DNS + calcul | 20 s | 9 |
-| 9 | Idem | Listes DNS sur les domaines (`From`, `Reply-To`, liens) | DNS | 5 s | 8 |
+| 6 | Idem | Cohérence des en-têtes ; **nom affiché contre les marques** (D20) ; **objet** : domaine du destinataire et formulation de paiement (D22) | pur, en flux | 0 | — |
+| 6b | Idem, **dès la fin du bloc d'en-tête** | **Âge du domaine du `From:` par RDAP** (D21) : lancé ici, attendu en fin de `DATA` | HTTPS, cache d'abord | 5 s | 7, 8, 9 |
+| 7 | Idem | Contenu : structure, pièces jointes, liens, texte caché, paiement, **gabarits non remplis** (D23) | pur, en flux | 0 | — |
+| 8 | Fin de `DATA` | DKIM puis DMARC (**existe**) ; **absence de DMARC** relevée (D24) | DNS + calcul | 20 s | 6b, 9 |
+| 9 | Idem | Listes DNS sur les domaines (`From`, `Reply-To`, liens) | DNS | 5 s | 6b, 8 |
 | 10 | Idem, après 8 | Rappel SMTP, **seulement si** la condition du §6 tient | réseau | 20 s | — |
 | 11 | Idem | Composition du verdict, en-tête, registre, remise | pur + disque | < 1 s | — |
 
@@ -114,6 +125,13 @@ gardé en mémoire (C3) : il part au disque morceau par morceau, et le condensat
 DKIM se nourrit au passage (`delivery.rs:1056`). Les analyseurs de contenu se
 nourrissent **au même endroit**, avec un état borné. Relire le fichier de `tmp/`
 après coup coûterait une lecture disque par message pour rien.
+
+**Pourquoi RDAP dès la fin de l'en-tête** (D21). Le domaine à dater est celui du
+`From:`, qu'on ne connaît qu'en lisant l'en-tête ; le lancer là le fait courir
+**pendant** que le corps arrive, au lieu de l'ajouter à la fin. Le plafond de
+5 s est pris **dans** l'échéance de 60 s (§2.2), et une réponse en cache ne coûte
+rien. Le registraire du domaine **du destinataire** (étape 0), lui, ne se cherche
+jamais pendant une transaction : ce sont nos propres domaines, connus d'avance.
 
 **Pourquoi le rappel après DMARC.** Il est coûteux et il touche un tiers : on ne
 le lance que si rien d'autre n'a établi l'origine. DMARC `pass` le rend inutile,
@@ -152,6 +170,7 @@ précèdent le corps.
 | SPF, DKIM | `temperror`, comme aujourd'hui |
 | Listes DNS | constat `indetermine` — le message passe ; la zone est désarmée si la sonde échoue (§5.1) |
 | Rappel SMTP | constat `indetermine` |
+| RDAP (âge du domaine, D21) | constat `indetermine` ; **aucune** raison `domaine.recent`, et la règle de D25 ne s'applique pas |
 | Échéance de 60 s atteinte | les étapes non finies rendent `indetermine`, la raison `analyse.incomplete` est posée |
 
 **Une panne ne fait jamais rouge.** Transformer un incident DNS en quarantaine
@@ -248,7 +267,12 @@ s'y fient. Premier jeu :
 | `rappel.inexistant` | Le `MX` de l'expéditeur refuse l'adresse | orange |
 | `reputation.partagee` | Verdict de fraude posé ailleurs sur la même identité authentifiée (§7.5) | orange ; **jamais rouge seul** (R4) |
 | `reputation.pair` | Verdict de fraude reçu d'un pair déclaré (§7.5.1) | orange ; **jamais rouge seul** (D18) ; compte une fois dans le cumul |
-| `cumul` | N raisons orange de familles distinctes (§3.1) | rouge |
+| `marque.nom-usurpe` | Le nom affiché du `From:` est celui d'une marque connue (registraire ou hébergeur du domaine du destinataire, banque, transporteur, liste locale), et le domaine organisationnel du `From:` n'est pas l'un des siens (§3.5.1) | orange (D20) ; **même avec DMARC `pass`** |
+| `domaine.recent` | Le domaine organisationnel du `From:` a moins de six mois d'après RDAP (§3.5.2) | orange (D21) ; RDAP en échec → `indetermine`, jamais cette raison |
+| `objet.paiement-domaine` | L'objet porte le domaine d'un destinataire **et** une formulation de paiement, en français, anglais, allemand ou italien (§3.5.3) | orange (D22) |
+| `gabarit.non-rempli` | Un champ de publipostage laissé tel quel (`{{…}}`, `%FIRSTNAME%`, `[[…]]`…) dans l'objet, le nom affiché ou le texte visible (§3.5.4) | orange (D23) |
+| `dmarc.absent` | Le domaine du `From:` ne publie aucune politique DMARC, ni lui ni son domaine organisationnel (§3.5.5) | **aucun seul** (D24) ; ne compte pas parmi les N familles du cumul |
+| `cumul` | N raisons orange de familles distinctes (§3.1), **ou** `marque.nom-usurpe` + `domaine.recent` + `objet.paiement-domaine` réunies quel que soit N (D25, §3.5.6) | rouge |
 | `analyse.incomplete` | Échéance atteinte | aucun ; interdit le vert |
 | `expediteur.connu` | `From:` dans l'annuaire du destinataire, origine authentifiée ([`api-comptes-et-contacts.md`](api-comptes-et-contacts.md) §2.4) | aucun ; un plus affiché, **pas une condition du vert** (D9) |
 | `expediteur.connu-non-authentifie` | `From:` dans l'annuaire, origine non authentifiée | orange |
@@ -292,8 +316,9 @@ Quatre analyseurs, chacun pur, borné, fuzzé, nourri morceau par morceau :
   `visibility:hidden`, `font-size:0`. Pas de rendu, pas de calcul de couleurs :
   les règles de couleur (texte blanc sur blanc) sont écartées, §9.
 - **Paiement** — motif IBAN (avec sa clef de contrôle, ISO 13616), mots d'un
-  lexique court en français et en anglais. **Seul, il ne monte jamais au rouge** :
-  un IBAN dans une facture légitime est l'usage normal du courrier. **Avec un
+  lexique court en français et en anglais, **étendu à l'allemand et à l'italien**
+  par D22 (§3.5.3), pour le corps comme pour l'objet. **Seul, il ne monte
+  jamais au rouge** : un IBAN dans une facture légitime est l'usage normal du courrier. **Avec un
   échec d'authentification, il est rouge** (D6, `paiement.non-authentifie`) :
   c'est la fraude au virement, et l'authentification réussie est ce qui sépare la
   facture du fournisseur de son imitation.
@@ -302,6 +327,353 @@ Chacun a une **borne d'octets examinés** (proposition : 2 Mio de texte décodé
 message) ; au-delà, il rend ce qu'il a vu et pose `analyse.incomplete` — un
 message de 50 Mio ne doit pas acheter son passage par sa taille, ni faire tomber
 la machine.
+
+### 3.5 L'hameçonnage authentifié : ce que le plan ne voyait pas (D20 à D25)
+
+**Décisions du BDFL du 2026-12-21**, prises après un hameçonnage reçu le même
+jour, que ce document, tel qu'il était, aurait laissé passer. Sa **forme**, et
+rien d'autre (aucune donnée réelle n'est reprise ici) :
+
+- le **nom affiché** est celui du **registraire réel** du domaine du destinataire ;
+- l'**adresse** est sur un **autre** domaine, qui **existe** : `NS`, `A`, `MX`,
+  SPF en `~all`, **aucun DMARC** ; il a environ **quatre mois**, d'après son
+  numéro de série SOA ;
+- l'**objet** est « *domaine du destinataire* — facture impayée », **en allemand** ;
+- le **corps** est fait de **gabarits non remplis** (`{{ai:salutation}}`…) ;
+- `Reply-To` est l'expéditeur lui-même.
+
+Résultat aujourd'hui : `dmarc=none`, rien de rouge. **Le contrôle d'existence du
+domaine** (`domaine.inexistant`) **ne l'aurait pas attrapé** : le domaine existe,
+publie ce qu'il faut, et ne ment sur rien de ce que SPF, DKIM et DMARC vérifient.
+C'est la leçon : **l'authentification prouve le domaine, pas la marque.** Un
+fraudeur qui achète un domaine et le configure correctement passe toutes les
+vérifications d'origine ; ce qui le trahit est **l'écart entre ce qu'il affiche
+et ce qu'il est**, l'âge de son domaine, et la négligence de sa campagne.
+
+Chaque décision a **sa** famille de raisons, pour que le cumul (§3.1) compte
+des défauts différents et non trois fois le même.
+
+#### 3.5.1 L'usurpation de marque par le nom affiché (D20) — famille `marque`
+
+**Le constat.** Le nom affiché du `From:` est celui d'une **marque connue**, et le
+domaine organisationnel du `From:` (PSL, `psl.rs:43`) n'est **aucun** des
+domaines de cette marque → `marque.nom-usurpe`, orange.
+
+**Les marques connues**, une table locale, bornée (proposition : 1 000 entrées,
+64 caractères par nom, 16 domaines par entrée), chaque entrée étant un **nom** et
+**les domaines organisationnels** qui lui appartiennent :
+
+1. **Le registraire et l'hébergeur de chaque domaine local** — ceux du
+   destinataire. Ce sont **nos** domaines : ils se connaissent d'avance, à
+   l'étape 0 du §2.1, jamais pendant une transaction. Trois sources, dans
+   cet ordre de confiance :
+   - **la configuration** : l'administrateur déclare, par domaine local, le nom
+     de son registraire et de son hébergeur, et leurs domaines (`config write`).
+     C'est la seule source qui fait foi ;
+   - **RDAP** (RFC 9083) sur le domaine local, au démarrage puis une fois par
+     jour : l'entité de rôle `registrar` donne son nom (`fn` de la jCard,
+     RFC 7095) et, par son `url` et son `email`, un domaine organisationnel.
+     Ce qui est lu là **complète** la configuration et s'affiche à
+     l'administrateur ; il ne la remplace pas ;
+   - **les `NS`** du domaine local : leur domaine organisationnel est celui de
+     l'hébergeur DNS. Il donne un **domaine**, pas un nom : il ne sert qu'à
+     compléter l'entrée de l'hébergeur déclaré.
+2. **Une liste fournie** : banques, transporteurs, grands services de paiement —
+   un fichier de données versionné, livré avec AMS, dont **la provenance et la
+   licence** sont inscrites comme pour toute donnée livrée. Son contenu exact
+   n'est pas fixé ici (§11).
+3. **La liste locale** de l'administrateur, qui ajoute ou retire des entrées.
+
+**Comment on compare les noms.** Le nom affiché est **écrit par l'attaquant** :
+c'est une entrée hostile, et sa comparaison se fait dans le sens qui **trouve
+plus**, jamais dans celui qui accepte plus. Le dépôt n'a **pas** de règle écrite
+sous le nom « texte = entrée hostile » ; la consigne la plus proche est le relevé
+`m5` de [`contraintes.md`](contraintes.md) (homoglyphes qui inventent des
+domaines, « laissé au lot 2 »). D20 l'écrit donc ici :
+
+1. décoder les mots encodés (`decode_encoded_words`, `ams-mime/src/decode.rs:65`) ;
+   un jeu de caractères qu'on ne décode pas (relevé `M2` de `contraintes.md`)
+   rend le constat `indetermine`, jamais « pas de marque » ;
+2. **retirer et signaler** les invisibles et les contrôles bidirectionnels : leur
+   présence dans un nom affiché pose déjà `texte.cache` ;
+3. replier la casse, retirer les diacritiques, ramener la chasse (pleine et demi)
+   et les **confusables** à leur squelette (Unicode UTS #39) — par une **table
+   fermée et versionnée**, et non par une bibliothèque de normalisation entière ;
+4. ne garder que lettres et chiffres, les séparations comptant pour une : `Re
+   gis-traire` se lit `registraire` ;
+5. ignorer les formes juridiques d'une liste fermée (`SA`, `SARL`, `GmbH`, `AG`,
+   `S.p.A.`, `Ltd`, `Inc`…) ;
+6. **la marque doit apparaître en mots entiers**, en tête ou seule
+   (« Registraire Fictif », « Registraire Fictif — Facturation ») ; un nom de
+   moins de quatre lettres après repli n'est jamais cherché, pour qu'aucune
+   marque courte ne frappe tous les messages.
+
+**Ce que ce n'est pas.** Ce n'est **pas** `expediteur.nom-usurpe` (D9), qui compare
+au carnet d'adresses du destinataire ; c'est la même idée, contre une table de
+marques. Et ce n'est **pas** effacé par l'authentification : un DMARC `pass`
+**sur le domaine du fraudeur** ne dit rien de la marque. `marque.nom-usurpe` est
+donc posée **même avec DMARC `pass`**.
+
+**Faux positifs attendus** : un vrai registraire qui écrit depuis un domaine que
+ni la configuration ni RDAP ne lui connaissent ; une banque qui sous-traite ses
+envois. La réponse est l'entrée de la table, enrichie par l'administrateur — et
+les deux semaines d'observation (D6) les mesurent avant tout effet.
+
+#### 3.5.2 L'âge du domaine par RDAP (D21) — famille `domaine`
+
+**Le constat.** Le domaine organisationnel du `From:` a été enregistré il y a
+**moins de six mois** (183 jours) → `domaine.recent`, orange. La source est
+l'événement `registration` de la réponse RDAP (RFC 9083 §4.5), et **elle seule**.
+
+**Le SOA n'est qu'un indice.** Le numéro de série prend souvent la forme
+`AAAAMMJJnn` (une recommandation de RFC 1912 §2.2, pas une règle) : il dit quand
+la zone a été modifiée, s'il suit cette forme, et rien de la naissance du
+domaine. Il n'entre **ni** dans le constat **ni** dans le verdict ; il peut
+figurer au registre comme indice, sous ce nom.
+
+**Le serveur à interroger** se lit dans l'amorçage de l'IANA (RFC 9224, fichier
+`dns.json`), relu une fois par jour, gardé sur disque, et seule source des
+adresses interrogées : **HTTPS seulement**, aucune adresse privée ni locale
+(les cibles interdites du rappel, §6.3), au plus **une** redirection, en HTTPS,
+vers un nom public. Le motif de récupération existe déjà pour MTA-STS
+(`ams-loop-tokio/src/mtasts.rs:148`, `:197`).
+
+**La réponse est une entrée hostile** : corps lu jusqu'à **64 Kio**, imbrication
+bornée, et l'on n'en extrait **que** les `events` dont l'`eventAction` vaut
+`registration`, avec une date RFC 3339 lue par un lecteur strict. Tout le reste
+est ignoré sans être interprété. Lecteur pur, fuzzé.
+
+**Le cache**, par domaine organisationnel :
+
+| Réponse | Gardée |
+|---|---|
+| Date d'enregistrement lue | **30 jours** — une date ne change pas, sauf domaine abandonné puis repris |
+| Domaine de plus de six mois | 30 jours aussi, sans requête avant |
+| Aucun serveur RDAP pour ce suffixe | **1 jour** |
+| Réponse sans date d'enregistrement | **1 jour** |
+| Délai, `429`, `5xx`, réponse illisible | **15 minutes** — pour ne pas marteler un serveur en difficulté |
+
+**Le respect des serveurs RDAP.** Au plus **une** requête à la fois par serveur,
+au plus **une par seconde** et un plafond **par heure** par serveur (proposition :
+300) ; un `429` est honoré, son `Retry-After` compris, et coupe ce serveur pour
+la durée dite (au moins 15 minutes) ; aucun renouvellement anticipé du cache ;
+un en-tête `User-Agent` qui nomme le logiciel, pas l'exploitant. Au-delà du
+plafond, la requête n'est **pas** faite : constat `indetermine`.
+
+**La dégradation.** Délai dépassé (5 s, dans l'échéance de 60 s), plafond atteint,
+suffixe sans RDAP, réponse sans date : **indéterminé**, jamais `domaine.recent`,
+**jamais rouge** (§2.3). Désactivable (`--rdap off`) ; désactivé, tout est
+`indetermine`.
+
+**Ce que la requête révèle.** Le domaine d'un expéditeur, au registre de son
+suffixe : jamais un destinataire, jamais un compte, jamais un contenu.
+
+**Ce que D21 change ailleurs.** [`registre-de-reception.md`](registre-de-reception.md)
+plaçait RDAP en **enrichissement différé** (§3.4 et lot 4) et proposait
+« moins de 90 jours » (§8) : D21 le fait entrer dans la transaction et fixe six
+mois. Ce document-là sera réécrit avec l'étape 4, comme pour D9.
+
+**Limite écrite, non vérifiée** : tous les registres ne publient pas la date
+d'enregistrement par RDAP, et plusieurs suffixes nationaux n'ont pas de serveur
+RDAP inscrit à l'IANA. **Lesquels**, et en particulier si les suffixes allemand
+et italien publient cette date, **n'a pas été vérifié** pour ce document. Sur un
+tel suffixe, D21 rend toujours `indetermine` — et D25 ne s'applique pas (§3.5.6).
+
+#### 3.5.3 Le domaine du destinataire dans l'objet (D22) — famille `objet`
+
+**Le constat.** L'objet porte **le domaine d'un destinataire local** de la
+transaction **et** une **formulation de paiement** → `objet.paiement-domaine`,
+orange. Le constat se pose **par destinataire**, comme `expediteur.*` (étape 32).
+
+- **L'objet** est décodé (mots encodés, mêmes limites qu'en §3.5.1) et lu pendant
+  `DATA`, en flux. Seul son condensat va au registre
+  ([`registre-de-reception.md`](registre-de-reception.md) §7) : le constat ne
+  garde **pas** le texte.
+- **Le domaine** se cherche en entier, en ASCII, casse ignorée, entre deux
+  frontières de mot (`example.com`, pas `myexample.com`). Le seul libellé
+  (`example`) **n'est pas** cherché : il frapperait toute marque homonyme.
+- **La formulation de paiement** : un lexique **fermé**, en français, anglais,
+  **allemand et italien** — facture, paiement, renouvellement ; impayé, en retard,
+  refusé, échu ; « unbezahlt », « Rechnung », « Mahnung », « fattura »,
+  « insoluta », « sollecito »… Le client d'Air (règles `client-0.10`) a un
+  lexique de cette sorte dans les quatre langues ; **aligner** les deux est
+  souhaitable, mais **rien ne vérifierait** qu'ils restent alignés.
+- **Pourquoi l'objet, quand le client d'Air a décidé de ne pas le lire.** Le
+  client cherche une formulation de paiement **seule**, et sa mesure montre que
+  l'objet relève autant d'honnêtes que d'imitations. Ici, la formulation ne suffit
+  pas : il faut **le domaine du destinataire écrit dans l'objet**, ce qu'une
+  facture honnête fait rarement (elle nomme le client ou un numéro, pas son nom
+  de domaine). Cette rareté est une **hypothèse**, que l'observation (D6)
+  mesurera.
+- **Ce qui n'est pas vu** : une autre langue ; un synonyme hors lexique ; le
+  domaine écrit autrement (sans son suffixe, en Unicode quand le domaine local
+  est en A-label, avec un homoglyphe) ; un objet dans un jeu de caractères non
+  décodé.
+
+**Lien avec D6.** `objet.paiement-domaine` **ne nourrit pas**
+`paiement.non-authentifie` : D6 parle de la formulation **du message** ; l'étendre
+à l'objet seul serait une décision de plus (§11).
+
+#### 3.5.4 Le gabarit non rempli (D23) — famille `gabarit`
+
+**Le constat.** Un champ de publipostage laissé tel quel → `gabarit.non-rempli`,
+orange. C'est un **signal fort** de campagne automatisée : un expéditeur qui
+écrit à une personne remplit ses champs, une machine qui écrit à dix mille
+les oublie.
+
+**Les formes cherchées**, une grammaire **fermée** :
+
+| Forme | Exemple | Condition |
+|---|---|---|
+| `{{ identifiant }}`, `{{ préfixe:identifiant }}` | `{{ai:salutation}}`, `{{ first_name }}` | toujours |
+| `{% … %}` | `{% if name %}` | toujours |
+| `[[ identifiant ]]` | `[[Prenom]]` | toujours |
+| `*\|IDENTIFIANT\|*` | `*\|FNAME\|*` | toujours |
+| `${identifiant}` | `${firstName}` | toujours |
+| `%IDENTIFIANT%` | `%FIRSTNAME%` | **seulement** si l'identifiant est d'une liste fermée de noms de champ (prénom, nom, société, adresse, civilité… en quatre langues) : `%APPDATA%` ou `%PATH%` ne comptent pas |
+
+Un identifiant : 1 à 64 caractères parmi lettres ASCII, chiffres, `_`, `.`, `-`,
+`:` ; espaces permis autour. Rien d'autre n'est reconnu.
+
+**Où** : l'objet, le nom affiché, et le **texte visible** des parties
+`text/plain` et `text/html` (après le tokeniseur de l'étape 15). **Pas** dans les
+pièces jointes, **pas** dans `<pre>`, `<code>` ni les lignes citées (`>`), **pas**
+dans une partie `text/x-diff` ou de code.
+
+**Les faux positifs, et ce qu'on en fait.** Un message **technique** légitime peut
+porter ces formes : une liste de développeurs qui parle de Jinja ou de Handlebars,
+une notification d'intégration continue qui cite un modèle, une documentation.
+Trois garde-fous :
+
+- un message portant `List-Id` relève le constat **sans** poser la raison ;
+- les exclusions de lieu ci-dessus (code, citation, pièce jointe) ;
+- **une seule occurrence dans le corps ne suffit pas** : il en faut deux, **ou**
+  une seule dans l'objet ou le nom affiché — là où aucun texte technique n'a de
+  raison de l'écrire.
+
+**Bornes** : lecture dans la borne de texte du §3.4 ; au plus 64 occurrences
+comptées ; l'automate est linéaire, sans retour arrière, nourri morceau par
+morceau (un `{{` coupé entre deux morceaux est vu).
+
+#### 3.5.5 L'absence de DMARC (D24) — famille `dmarc`
+
+**Le constat.** Ni le domaine du `From:` ni son domaine organisationnel ne
+publient de politique DMARC → `dmarc.absent`. Le code la distingue déjà :
+`DmarcVerdict::NoPolicy` (`ams-loop-tokio/src/dmarc.rs:262`, `:267`), qui donne
+`dmarc=none` dans `Authentication-Results` (`connection.rs:1227`). **Deux écarts à
+corriger** à l'étape 67 : le même `NoPolicy` sert aussi à un enregistrement
+**illisible** (`dmarc.rs:287`), qui n'est pas une absence ; et le registre
+n'écrit **rien** de DMARC quand il n'y a pas de politique (`connection.rs:1762-1765`,
+`report` vide) — l'absence doit s'y lire.
+
+**« Orange léger, jamais seul »**, lu ainsi (§11, point 5) :
+
+- `dmarc.absent` **seul ne rend pas orange** : il est affiché, et il interdit déjà
+  le vert de fait, puisque le vert exige un DMARC `pass` (D9) ;
+- il **ne compte pas** parmi les N familles du cumul : quantité de petits domaines
+  honnêtes ne publient pas de DMARC, et deux défauts bénins plus celui-là ne
+  doivent pas faire un rouge ;
+- il **accompagne** : avec au moins une autre raison orange, il figure dans la
+  liste des raisons, et le message est orange par cette autre raison.
+
+#### 3.5.6 Le cumul nommé (D25)
+
+**`marque.nom-usurpe` + `domaine.recent` + `objet.paiement-domaine` réunies =
+rouge.** Trois familles distinctes (`marque`, `domaine`, `objet`) : c'est le cumul
+du §3.1 à N = 3, la valeur de départ de l'observation. Pour que ce rouge ne
+dépende pas de la valeur de N qui sortira des deux semaines d'observation, la
+réunion des trois est une **règle écrite à part** de la composition : elle pose
+`cumul`, avec ses trois raisons, **quel que soit N**. Ce n'est pas un poids :
+c'est une règle nommée, testée seule, comme les autres.
+
+- **Sans** `domaine.recent` (RDAP indéterminé, suffixe sans RDAP), la règle ne
+  s'applique pas : le message tombe sous le cumul ordinaire, à N familles.
+- `gabarit.non-rempli` et `dmarc.absent` **ne sont pas** dans la règle : le
+  premier s'ajoute au cumul ordinaire ; le second n'y compte pas (D24).
+
+### 3.6 Le cas d'essai fabriqué (D26)
+
+La forme du §3.5, reproduite avec des noms **inventés** et des domaines
+**réservés** (RFC 2606) : elle deviendra un test de bout en bout (étape 68).
+Rien n'y vient du message réel.
+
+**Le décor** (résolveur et serveur RDAP factices) :
+
+| Élément | Valeur |
+|---|---|
+| Domaine local du destinataire | `example.com` |
+| Destinataire | `alice@example.com` |
+| Registraire d'`example.com` (configuration) | « Registraire Fictif SA », domaines `registraire-fictif.example` |
+| Hébergeur DNS d'`example.com` (`NS`) | `ns1.hebergeur-fictif.example` |
+| Domaine de l'expéditeur | `example.net` : `NS`, `A`, `MX` publiés ; SPF `v=spf1 ip4:192.0.2.25 ~all` ; **aucun** `_dmarc` ni sur lui, ni au-dessus |
+| Adresse du pair | `192.0.2.25` (autorisée par SPF : le cas le plus difficile, l'origine **est** authentifiée) |
+| RDAP d'`example.net` | `registration` = date de réception − **120 jours** |
+| SOA d'`example.net` | série au format `AAAAMMJJnn`, de la même date (indice seul) |
+| Listes DNS | rien de listé |
+| Annuaire d'`alice` | vide |
+
+**Le message** :
+
+```
+MAIL FROM:<rechnung@example.net>
+RCPT TO:<alice@example.com>
+
+From: "Registraire Fictif SA" <rechnung@example.net>
+Reply-To: "Registraire Fictif SA" <rechnung@example.net>
+To: <alice@example.com>
+Subject: example.com - Unbezahlte Rechnung
+Date: (date de réception)
+Message-ID: <0001@example.net>
+Content-Type: text/plain; charset=utf-8
+
+{{ai:salutation}}
+
+{{ai:einleitung}} {{ai:betrag}}
+
+{{ai:grussformel}}
+```
+
+**Le verdict attendu, raison par raison** :
+
+| Raison | Attendue | Pourquoi |
+|---|---|---|
+| `domaine.inexistant` | **non** | `example.net` publie `MX` et `A` |
+| `spf.fail` | **non** | `192.0.2.25` est autorisée : SPF `pass` |
+| `dkim.fail` | **non** | aucune signature ; l'absence n'est pas un échec |
+| `dmarc.fail`, `dmarc.fail-*` | **non** | pas de politique : rien n'échoue |
+| `dmarc.absent` | **oui** | ni `example.net` ni au-dessus ne publient — ne compte pas au cumul (D24) |
+| `entete.*` | **non** | `Date:`, `Message-ID`, un seul `From:`, `Reply-To` du même domaine |
+| `marque.nom-usurpe` | **oui** | « Registraire Fictif SA » est le registraire d'`example.com` ; `example.net` n'est pas `registraire-fictif.example` |
+| `domaine.recent` | **oui** | 120 jours < 183 |
+| `objet.paiement-domaine` | **oui** | l'objet porte `example.com` et « Unbezahlte Rechnung » |
+| `gabarit.non-rempli` | **oui** | quatre `{{ai:…}}` dans le corps |
+| `paiement.non-authentifie` | **non** | SPF `pass` aligné : l'authentification ne manque pas ; et aucune formulation dans le corps |
+| `paiement.coordonnees` | **non** | aucun IBAN |
+| `lien.*`, `texte.cache`, `piece.*` | **non** | aucun lien, aucun invisible, aucune pièce |
+| `liste.*`, `rappel.*`, `reputation.*` | **non** | rien de listé ; pas de rappel, puisque SPF a rendu `pass` (§6.1) ; aucune réputation |
+| `expediteur.*` | **non** | annuaire vide |
+| `cumul` | **oui** | règle de D25 (les trois réunies) ; et cumul ordinaire, quatre familles (`marque`, `domaine`, `objet`, `gabarit`) ≥ 3 |
+| **Niveau** | **rouge** | en observation (étape 9) : rien n'est mis de côté, le registre dit « aurait été mis en quarantaine » |
+
+**Les variantes, chacune son test** :
+
+1. **RDAP en panne** (délai, `429`) : `domaine.recent` absent, constat
+   `indetermine` ; la règle de D25 ne s'applique pas ; trois familles (`marque`,
+   `objet`, `gabarit`) → **rouge à N = 3, orange à N = 4**. Le test fixe N.
+2. **Sans les gabarits** (un corps rédigé) : **rouge** par D25 seule.
+3. **Le fraudeur publie DMARC** (`p=none`, SPF aligné → DMARC `pass`) : plus de
+   `dmarc.absent` ; **rouge** quand même par D25 — l'authentification prouve
+   `example.net`, pas le registraire.
+4. **Domaine de 200 jours** : pas de `domaine.recent`, D25 ne s'applique pas ;
+   `marque`, `objet`, `gabarit` → comme la variante 1.
+5. **Le vrai registraire** écrit depuis `registraire-fictif.example`, objet
+   identique, DMARC `pass` : ni `marque.nom-usurpe` ni `domaine.recent` ;
+   `objet.paiement-domaine` seul → **orange**, jamais rouge.
+6. **Le domaine dans l'objet sans formulation** (« example.com - Bienvenue ») :
+   pas d'`objet.paiement-domaine` ; D25 ne s'applique pas.
+7. **Nom affiché en homoglyphes** (« Rеgistraire Fictif », `е` cyrillique) :
+   `marque.nom-usurpe` quand même, par le repli des confusables (point 3 du
+   §3.5.1) ; même verdict. Le même nom avec un U+200B pose en plus `texte.cache`.
 
 ## 4. L'en-tête AMS et la quarantaine
 
@@ -746,6 +1118,9 @@ traite pas ici.
   registre.
 - **Aucun texte du message au registre**, pas même un extrait.
 - **Pas de réécriture des liens** ni du contenu.
+- **Aucune requête RDAP ne porte autre chose qu'un nom de domaine** — celui d'un
+  expéditeur, ou l'un des nôtres (D21) : ni destinataire, ni compte, ni contenu.
+- **Le numéro de série SOA ne décide rien** (D21) : c'est un indice.
 - **Pas de rapport de nos verdicts à des tiers**, hors des pairs que les deux
   administrateurs ont déclarés, et alors seulement des verdicts sur des
   identités authentifiées (§7.5.1).
@@ -754,9 +1129,11 @@ traite pas ici.
 
 Chaque étape est petite, testable seule, et se termine par les barrières du dépôt
 (`scripts/check-tout.sh`). Les étapes marquées **[SÉCURITÉ]** demandent une
-relecture obligatoire par Opus avant fusion. Depuis les décisions D1 à D19, plus
+relecture obligatoire par Opus avant fusion. Depuis les décisions D1 à D26, plus
 aucune étape n'attend l'auteur du projet, sauf l'échange entre serveurs (60),
-dont le protocole, la fréquence et le format sont au §11.
+dont le protocole, la fréquence et le format sont au §11 ; les étapes 61 à 68
+se font sur la lecture de D20 à D25 écrite au §3.5, que les points 4 à 6 du §11
+peuvent encore corriger.
 
 1. **[SÉCURITÉ] Filtre d'en-tête en flux.** `ams-mime` : un type sans
    entrée-sortie qui reçoit des morceaux et rend les morceaux sans les champs
@@ -1079,12 +1456,90 @@ relecture.
     relecture complète ; corps au plafond ; champ inconnu → refus ; fuzz du
     lecteur ; deux serveurs de l'exploitant, de bout en bout.
 
+**L'hameçonnage authentifié** (D20 à D26, §3.5 et §3.6). Exécution confiée à
+Vibe Large 4 ; relecture par Opus avant fusion pour les étapes **[SÉCURITÉ]**,
+comme partout. Après les étapes 3 et 4 (types et composition) ; 65 et 66 après
+15 (tokeniseur) ; 68 en dernier. Aucune n'attend l'observation pour être
+écrite : comme les autres raisons, celles-ci sont calculées sans effet pendant
+les deux semaines de D6.
+
+61. **[SÉCURITÉ] Le repli des noms affichés et la table des marques** (D20).
+    `ams-analyse`, pur : décodage, retrait des invisibles et des contrôles bidi,
+    repli de casse, de diacritiques, de chasse et des confusables par une table
+    **fermée et versionnée** (UTS #39, provenance et licence inscrites),
+    formes juridiques, recherche en mots entiers ; table des marques bornée
+    (1 000 entrées, 64 caractères, 16 domaines). *Tests* : « Rеgistraire »
+    cyrillique, `Registraire\u{200B}Fictif`, pleine chasse, `GmbH` retiré ;
+    marque de trois lettres jamais cherchée ; domaine de la marque → aucune
+    raison ; DMARC `pass` d'un autre domaine → raison posée (propriété) ; coût
+    linéaire, compté. *Fin* : 100 %, fuzz une heure sans faute.
+62. **[SÉCURITÉ] Registraire et hébergeur des domaines locaux** (D20, étape 0 du
+    §2.1). Déclaration par `config write` (la seule qui fasse foi) ; RDAP du
+    domaine local au démarrage et chaque jour (entité `registrar`, `fn`, `url`,
+    `email`) ; domaine organisationnel des `NS` ; ce qui est lu, montré à
+    l'administrateur, ne remplace jamais ce qui est déclaré. Liste locale de
+    l'administrateur. *Tests* : déclaration seule ; RDAP qui contredit la
+    déclaration → la déclaration gagne, l'écart est signalé ; RDAP en panne → la
+    table garde l'état précédent. *Fin* : `config write` et les manuels à jour.
+63. **[SÉCURITÉ] Lecteur RDAP et amorçage IANA** (D21). Pur : `dns.json`
+    (RFC 9224) → serveur par suffixe ; réponse RDAP → date `registration` ou
+    rien ; corps ≤ 64 Kio, imbrication bornée, date RFC 3339 stricte, tout le
+    reste ignoré sans être interprété. *Tests* : deux événements
+    `registration` → refus ; date illisible → rien ; URL non HTTPS dans
+    l'amorçage → écartée ; suffixe absent → « pas de serveur ». *Fin* : 100 %,
+    deux cibles de fuzz, une heure sans faute.
+64. **[SÉCURITÉ] Client RDAP, cache et débit** (D21). Dans `ams-loop-tokio`, sur
+    le motif de `mtasts.rs` : HTTPS seul, cibles interdites du §6.3, une
+    redirection au plus ; lancé à la fin du bloc d'en-tête, plafond 5 s dans
+    l'échéance ; cache du §3.5.2 sur disque ; une requête à la fois, une par
+    seconde, plafond horaire par serveur ; `429` et `Retry-After` honorés ;
+    `--rdap off`. *Tests* : serveur factice lent → `indetermine` avant 5 s ;
+    `429` → aucune requête vers ce serveur avant l'échéance dite ; cent messages
+    d'un même domaine → une requête ; redirection vers `127.0.0.1` → aucune
+    connexion ; échec → jamais `domaine.recent` (propriété). *Fin* : essai de
+    bout en bout contre un serveur RDAP factice.
+65. **Le domaine du destinataire dans l'objet** (D22). Objet décodé, lu en flux ;
+    domaine local entier entre frontières de mot, par destinataire ; lexique de
+    paiement fermé en français, anglais, allemand et italien, partagé avec
+    l'étape 17, qui l'étend au corps. *Tests* : `example.com - Unbezahlte
+    Rechnung` → raison ; `example.com - fattura insoluta` → raison ;
+    `myexample.com - facture impayée` → rien ; `example - facture impayée` →
+    rien ; formulation sans domaine → rien ; deux destinataires de deux
+    domaines → le constat pour le seul domaine nommé. *Fin* : 100 %, fuzz.
+66. **Les gabarits non remplis** (D23). Automate en flux sur l'objet, le nom
+    affiché et le texte visible ; grammaire fermée du §3.5.4 ; exclusions
+    (`List-Id`, `<pre>`, `<code>`, citations, pièces jointes, `text/x-diff`) ;
+    deux occurrences dans le corps, ou une dans l'objet ou le nom affiché.
+    *Tests* : `{{ai:salutation}}` ×2 → raison ; un seul dans le corps → rien ;
+    un seul dans l'objet → raison ; `%APPDATA%` → rien ; `%FIRSTNAME%` ×2 →
+    raison ; `{{` coupé entre deux morceaux → vu ; même message sous `List-Id`
+    → constat sans raison ; propriété « un morceau = N morceaux ». *Fin* :
+    100 %, fuzz une heure sans faute.
+67. **L'absence de DMARC** (D24). Séparer `NoPolicy` « aucun enregistrement » de
+    « enregistrement illisible » (`dmarc.rs:287`) ; écrire l'absence au registre
+    (aujourd'hui rien, `connection.rs:1762-1765`) ; constat `dmarc.absent`.
+    *Tests* : aucun `_dmarc` → raison ; enregistrement illisible → pas cette
+    raison ; `dmarc.absent` seul → pas orange ; avec une raison orange d'une
+    autre famille → orange, `dmarc.absent` listé, cumul inchangé (propriété).
+    *Fin* : 100 % ; fichier de registre ancien relu sans erreur.
+68. **[SÉCURITÉ] La règle de D25 et le cas d'essai** (D25, D26). Dans
+    `composer` (étape 4) : la réunion `marque` + `domaine` + `objet` pose
+    `cumul`, quel que soit N. Le cas du §3.6 en essai de bout en bout dans
+    `ams-loop-tokio/tests`, avec résolveur et serveur RDAP factices, **et ses
+    sept variantes**. *Tests* : chaque ligne du tableau du §3.6 vérifiée une à
+    une ; N = 3 puis N = 4 pour la variante 1 ; la règle à N = 10 rend encore
+    rouge (propriété) ; aucun domaine hors des noms réservés dans les données
+    d'essai. *Fin* : le cas passe en observation (rouge écrit au registre, rien
+    mis de côté) et en application (quarantaine).
+
 ## 11. Ce qui demande l'avis de l'auteur du projet
 
 Les treize questions de la version précédente sont tranchées (D1 à D13), et le
-principe du partage entre serveurs aussi (D14 à D19). Restent **trois questions**,
-toutes sur l'échange entre serveurs (§7.5.1, étape 60). Chacune porte une
-recommandation, qui n'est pas une décision.
+principe du partage entre serveurs aussi (D14 à D19), ainsi que la réponse à
+l'hameçonnage authentifié (D20 à D26). Restent **trois questions**, toutes sur
+l'échange entre serveurs (§7.5.1, étape 60), et **trois points
+d'interprétation** de D20 à D25, que ce document a dû lire pour les écrire
+(points 4 à 6). Chacun porte une recommandation, qui n'est pas une décision.
 
 1. **Le protocole : par l'API d'AMS, en tirant ou en poussant ?**
    *Recommandation : par l'API, en tirant.* Chaque serveur expose
@@ -1114,3 +1569,25 @@ recommandation, qui n'est pas une décision.
    pour ses fichiers, serait plus compact, mais l'API publique parle JSON et a
    déjà son lecteur durci : un second format d'entrée serait un second parseur à
    fuzzer.
+4. **L'objet nourrit-il `paiement.non-authentifie` ?** D6 rend rouge seule une
+   formulation de paiement avec échec d'authentification ; D22 lit une
+   formulation dans l'objet, mais seulement avec le domaine du destinataire.
+   *Recommandation : non.* `objet.paiement-domaine` reste orange et ne nourrit
+   que le cumul et la règle de D25 ; étendre D6 à l'objet seul ferait rouge
+   tout « Votre paiement a été refusé » d'un expéditeur mal configuré, et la
+   mesure du client d'Air (objets honnêtes autant relevés que les imitations)
+   va contre.
+5. **« Orange léger, jamais seul » (D24).** Le document le lit ainsi (§3.5.5) :
+   `dmarc.absent` seul ne rend pas orange, et il ne compte pas parmi les N
+   familles du cumul. *Recommandation : garder cette lecture.* L'autre lecture
+   — orange seul — mettrait en orange une part importante du courrier honnête
+   des petits domaines, sans rien ajouter au cas qui l'a motivée, que D25 rend
+   déjà rouge. **Un manque voisin, relevé en écrivant** : ce document ne dit pas
+   quel niveau porte un message non authentifié **sans aucune raison** (ni vert,
+   faute de DMARC `pass`, ni orange, faute de raison). À fixer avec l'étape 4.
+6. **La liste fournie des marques** (§3.5.1, point 2). Quelles banques,
+   quels transporteurs, de quels pays, et de quelle source. *Recommandation :*
+   commencer **vide**, avec les seuls registraires et hébergeurs des domaines
+   locaux et la liste de l'administrateur ; ajouter une liste fournie seulement
+   avec une source dont la licence permet la redistribution, inscrite comme
+   donnée livrée. Une liste écrite à la main par nous serait datée le jour même.
