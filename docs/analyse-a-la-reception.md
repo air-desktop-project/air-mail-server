@@ -25,9 +25,10 @@ BDFL**, numérotées **D1 à D13** dans l'ordre des anciennes questions, et
 reportées dans le texte à l'endroit qu'elles gouvernent. Le BDFL a aussi
 tranché le même jour le principe du partage de réputation entre serveurs : ce
 sont **D14 à D19** (§7.5.1). Le même jour encore, un hameçonnage reçu que ce
-plan n'aurait pas vu a conduit à **D20 à D26** (§3.5, §3.6). **Restent ouvertes
-trois questions sur la forme de cet échange** — protocole, fréquence, format —
-et **trois points d'interprétation** de D20 à D25 (§11).
+plan n'aurait pas vu a conduit à **D20 à D26** (§3.5, §3.6), puis à une base de
+réputation persistante, **D27 à D30** (§7.6). Enfin, les questions et points
+d'interprétation qui restaient ont reçu réponse le même jour : **D31 à D38**. Ce
+qui reste ouvert est au §11.
 
 | # | Décision du BDFL (2026-12-21) | Reportée en |
 |---|---|---|
@@ -49,9 +50,21 @@ et **trois points d'interprétation** de D20 à D25 (§11).
 | D21 | **Âge du domaine par RDAP** : moins de six mois → orange, famille `domaine` ; cache, requête bornée dans le temps, débit des serveurs RDAP respecté ; échec = indéterminé, **jamais rouge**. Le numéro de série SOA n'est qu'un indice, jamais une source | §3.5.2, §2.1 ; étapes 63, 64 |
 | D22 | **Domaine du destinataire dans l'objet, avec une formulation de paiement** (français, anglais, **allemand, italien**). Orange, famille `objet` | §3.5.3 ; étape 65 |
 | D23 | **Gabarit non rempli** (`{{…}}`, `%FIRSTNAME%`, `[[…]]`…) : signal fort de campagne automatisée ; bornes ; faux positifs des messages techniques traités. Orange, famille `gabarit` | §3.5.4 ; étape 66 |
-| D24 | **Absence de DMARC** sur le domaine de l'expéditeur : orange léger, **jamais seul**, famille `dmarc` | §3.5.5 ; étape 67 |
+| D24 | **Absence de DMARC** sur le domaine de l'expéditeur : orange léger, **jamais seul**, famille `dmarc` — **interprétation changée par D28** | §3.5.5 ; étape 67 |
 | D25 | **D20 + D21 + D22 réunies = rouge** : trois familles distinctes, selon le cumul déjà écrit (§3.1) | §3.5.6 ; étape 68 |
 | D26 | Le cas qui a conduit à D20–D25 est reproduit par un **cas d'essai fabriqué**, verdict attendu raison par raison ; il devient un test | §3.6 ; étape 68 |
+| D27 | **Base de réputation persistante** dans AMS, par entité (domaine, adresse d'expédition, IP ou préfixe) : faits relevés et datés, historique des verdicts, signalements, réputation reçue des pairs ; **note expliquée**, chaque facteur avec son poids et sa date ; les faits expirent puis sont revérifiés | §7.6 ; étapes 69 à 72 |
+| D28 | **L'absence de DMARC abaisse la note** du domaine. Une note basse est une raison, famille `reputation`. L'absence de DMARC **seule** ne rend toujours pas orange ; elle fait baisser la note, qui est visible | §3.2, §3.5.5, §7.6.2 ; étapes 67, 70, 72 |
+| D29 | **API** : un appel « réputation » par message (entités en jeu, note, facteurs) ; un appel par entité pour l'administrateur, avec **correction manuelle journalisée** ; portée du jeton v2 ; droits d'un agent IA | §7.6.3 ; étapes 73, 74 |
+| D30 | Le bouton « Réputation » d'Air Courrier n'apparaît que pour un compte servi par AMS, via l'API | §7.6.3 |
+| D31 | **L'objet, signal plus faible que le corps** : une formulation de paiement dans l'objet ne compte **qu'avec** un échec d'authentification ou un nom usurpé ; orange, jamais rouge seule. La règle du corps est inchangée. Vaut aussi pour le cœur d'Air Courrier (règles `client-0.11`, dépôt `air`) | §3.2, §3.4, §3.5.3 ; étape 65 |
+| D32 | **Table des marques pré-remplie** avec les fournisseurs des domaines hébergés — registraire, hébergeur DNS, fournisseur `MX` —, puis complétée par l'administrateur | §3.5.1 ; étape 62 |
+| D33 | Message **non authentifié sans aucune raison** : **gris « Non vérifié »**, jamais vert | §3.1 ; étape 4 |
+| D34 | Échange entre serveurs : **par l'API, en tirage**, toutes les **15 minutes**, recul en cas d'échec ; **JSON strict, schéma versionné** | §7.5.1 ; étape 60 |
+| D35 | Le refus **SBL/XBL** attend lui aussi les deux semaines d'observation | §5.1 ; étape 12 |
+| D36 | Les mises en quarantaine **DMARC existantes restent rouges** | §3.1 |
+| D37 | **N = 3** familles distinctes pendant l'observation, en plus de la règle de D25 | §3.1 ; étapes 4, 9 |
+| D38 | Le nom du champ `AMS-Verdict` se **fige à l'étape 5** | §4.1 ; étape 5 |
 
 Les garde-fous de la réputation partagée (§7.5) sont des **décisions proposées**,
 notées R1 à R7 : elles ne sont pas encore celles du BDFL.
@@ -118,7 +131,7 @@ demande.
 | 8 | Fin de `DATA` | DKIM puis DMARC (**existe**) ; **absence de DMARC** relevée (D24) | DNS + calcul | 20 s | 6b, 9 |
 | 9 | Idem | Listes DNS sur les domaines (`From`, `Reply-To`, liens) | DNS | 5 s | 6b, 8 |
 | 10 | Idem, après 8 | Rappel SMTP, **seulement si** la condition du §6 tient | réseau | 20 s | — |
-| 11 | Idem | Composition du verdict, en-tête, registre, remise | pur + disque | < 1 s | — |
+| 11 | Idem | Composition du verdict (note de réputation lue en mémoire, D27), en-tête, registre, base de réputation, remise | pur + disque | < 1 s | — |
 
 **Pourquoi le contenu pendant `DATA` et non après.** Le message n'est jamais
 gardé en mémoire (C3) : il part au disque morceau par morceau, et le condensat
@@ -196,7 +209,9 @@ ajouter :
   **suffit** (D9). Être dans les contacts du destinataire n'est pas requis ; c'est
   un plus, qu'Air Courrier peut montrer (`expediteur.connu`), pas une condition ;
 - **gris** — non évalué : soumission authentifiée, message antérieur, analyse
-  désactivée.
+  désactivée ; **et** « **Non vérifié** » : message non authentifié qui ne porte
+  **aucune** raison — ni vert, faute de DMARC `pass`, ni orange (D33). Le
+  libellé distingue les deux cas ; aucun n'est jamais vert.
 
 **Ce qui écarte la définition de [`registre-de-reception.md`](registre-de-reception.md) §8**,
 qui disait « authentifié **et connu** » : D9 la remplace. Ce document-là sera à
@@ -214,15 +229,17 @@ qui conclut au rouge le dit.
   poids ; à partir d'un seuil **N** de raisons orange de **familles distinctes**
   (`entete`, `lien`, `piece`…), le verdict est rouge et la raison `cumul` est
   posée, avec la liste de ce qui a été compté. Compter des familles et non des
-  raisons empêche trois variantes d'un même défaut de faire un rouge. **N n'est
-  pas fixé ici** : il sort des deux semaines d'observation (étape 9). Valeur de
-  départ proposée pour l'observation : 3.
+  raisons empêche trois variantes d'un même défaut de faire un rouge. **N = 3**
+  pendant l'observation, en plus de la règle de D25 (D37) ; la valeur durable
+  sort des deux semaines d'observation (étape 9).
 - **Les listes DNS et la réputation partagée** suivent leurs propres règles :
-  D1 pour les listes (§5.1), R4 pour la réputation (§7.5).
+  D1 pour les listes (§5.1), R4 pour la réputation (§7.5), D28 pour la note
+  d'une entité (§7.6). Les raisons `reputation.*` forment **une seule famille** :
+  quelles qu'elles soient, elles comptent **une** fois dans le cumul.
 - **Ce que le mécanisme DMARC existant met déjà de côté** (`p=quarantine`,
   `From:` illisible, `connection.rs:1745-1761`) continue de l'être, sans attendre
   l'observation : ce n'est pas un verdict nouveau, c'est la politique publiée par
-  le domaine. Le verdict de ces messages est rouge, avec la raison qui les a
+  le domaine. Le verdict de ces messages **reste rouge** (D36), avec la raison qui les a
   écartés, pour que la quarantaine et la pastille ne se contredisent jamais.
 
 **D'abord deux semaines d'observation** (D6) : le verdict est calculé, écrit
@@ -270,8 +287,10 @@ s'y fient. Premier jeu :
 | `marque.nom-usurpe` | Le nom affiché du `From:` est celui d'une marque connue (registraire ou hébergeur du domaine du destinataire, banque, transporteur, liste locale), et le domaine organisationnel du `From:` n'est pas l'un des siens (§3.5.1) | orange (D20) ; **même avec DMARC `pass`** |
 | `domaine.recent` | Le domaine organisationnel du `From:` a moins de six mois d'après RDAP (§3.5.2) | orange (D21) ; RDAP en échec → `indetermine`, jamais cette raison |
 | `objet.paiement-domaine` | L'objet porte le domaine d'un destinataire **et** une formulation de paiement, en français, anglais, allemand ou italien (§3.5.3) | orange (D22) |
+| `objet.paiement-non-authentifie` | Formulation de paiement dans l'objet, **et** authentification en échec (comme `paiement.non-authentifie`) **ou** nom usurpé (`marque.nom-usurpe`, `expediteur.nom-usurpe`) (§3.5.3) | orange (D31) ; **jamais rouge seul** ; famille `objet`, comptée une fois avec la précédente |
 | `gabarit.non-rempli` | Un champ de publipostage laissé tel quel (`{{…}}`, `%FIRSTNAME%`, `[[…]]`…) dans l'objet, le nom affiché ou le texte visible (§3.5.4) | orange (D23) |
-| `dmarc.absent` | Le domaine du `From:` ne publie aucune politique DMARC, ni lui ni son domaine organisationnel (§3.5.5) | **aucun seul** (D24) ; ne compte pas parmi les N familles du cumul |
+| `dmarc.absent` | Le domaine du `From:` ne publie aucune politique DMARC, ni lui ni son domaine organisationnel (§3.5.5) | **aucun seul** (D24) ; ne compte pas parmi les N familles du cumul ; **abaisse la note** du domaine (D28, §7.6.2) |
+| `reputation.basse` | Une entité authentifiée du message, ou le domaine du `From:` par ses seuls faits publics, a une note sous le seuil (§7.6.2) | orange (D28) ; **jamais rouge seul** ; famille `reputation` |
 | `cumul` | N raisons orange de familles distinctes (§3.1), **ou** `marque.nom-usurpe` + `domaine.recent` + `objet.paiement-domaine` réunies quel que soit N (D25, §3.5.6) | rouge |
 | `analyse.incomplete` | Échéance atteinte | aucun ; interdit le vert |
 | `expediteur.connu` | `From:` dans l'annuaire du destinataire, origine authentifiée ([`api-comptes-et-contacts.md`](api-comptes-et-contacts.md) §2.4) | aucun ; un plus affiché, **pas une condition du vert** (D9) |
@@ -317,7 +336,8 @@ Quatre analyseurs, chacun pur, borné, fuzzé, nourri morceau par morceau :
   les règles de couleur (texte blanc sur blanc) sont écartées, §9.
 - **Paiement** — motif IBAN (avec sa clef de contrôle, ISO 13616), mots d'un
   lexique court en français et en anglais, **étendu à l'allemand et à l'italien**
-  par D22 (§3.5.3), pour le corps comme pour l'objet. **Seul, il ne monte
+  par D22 (§3.5.3), pour le corps comme pour l'objet — l'objet étant un signal
+  **plus faible** que le corps (D31, §3.5.3). **Seul, il ne monte
   jamais au rouge** : un IBAN dans une facture légitime est l'usage normal du courrier. **Avec un
   échec d'authentification, il est rouge** (D6, `paiement.non-authentifie`) :
   c'est la fraude au virement, et l'authentification réussie est ce qui sépare la
@@ -363,8 +383,8 @@ domaines de cette marque → `marque.nom-usurpe`, orange.
 64 caractères par nom, 16 domaines par entrée), chaque entrée étant un **nom** et
 **les domaines organisationnels** qui lui appartiennent :
 
-1. **Le registraire et l'hébergeur de chaque domaine local** — ceux du
-   destinataire. Ce sont **nos** domaines : ils se connaissent d'avance, à
+1. **Le registraire, l'hébergeur DNS et le fournisseur `MX` de chaque domaine
+   local** (D32) — ceux du destinataire. Ce sont **nos** domaines : ils se connaissent d'avance, à
    l'étape 0 du §2.1, jamais pendant une transaction. Trois sources, dans
    cet ordre de confiance :
    - **la configuration** : l'administrateur déclare, par domaine local, le nom
@@ -375,14 +395,15 @@ domaines de cette marque → `marque.nom-usurpe`, orange.
      RFC 7095) et, par son `url` et son `email`, un domaine organisationnel.
      Ce qui est lu là **complète** la configuration et s'affiche à
      l'administrateur ; il ne la remplace pas ;
-   - **les `NS`** du domaine local : leur domaine organisationnel est celui de
-     l'hébergeur DNS. Il donne un **domaine**, pas un nom : il ne sert qu'à
-     compléter l'entrée de l'hébergeur déclaré.
-2. **Une liste fournie** : banques, transporteurs, grands services de paiement —
-   un fichier de données versionné, livré avec AMS, dont **la provenance et la
-   licence** sont inscrites comme pour toute donnée livrée. Son contenu exact
-   n'est pas fixé ici (§11).
-3. **La liste locale** de l'administrateur, qui ajoute ou retire des entrées.
+   - **les `NS` et les `MX`** du domaine local : leur domaine organisationnel est
+     celui de l'hébergeur DNS, ou du fournisseur de courrier. Ils donnent un
+     **domaine**, pas un nom : ils ne servent qu'à compléter l'entrée déclarée.
+2. **La liste locale** de l'administrateur, qui ajoute ou retire des entrées
+   (D32).
+
+**Aucune liste fournie** de banques ou de transporteurs (D32) : une telle liste
+n'entrerait qu'avec une source dont la licence permet la redistribution,
+inscrite comme donnée livrée.
 
 **Comment on compare les noms.** Le nom affiché est **écrit par l'attaquant** :
 c'est une entrée hostile, et sa comparaison se fait dans le sens qui **trouve
@@ -498,8 +519,9 @@ orange. Le constat se pose **par destinataire**, comme `expediteur.*` (étape 32
   « insoluta », « sollecito »… Le client d'Air (règles `client-0.10`) a un
   lexique de cette sorte dans les quatre langues ; **aligner** les deux est
   souhaitable, mais **rien ne vérifierait** qu'ils restent alignés.
-- **Pourquoi l'objet, quand le client d'Air a décidé de ne pas le lire.** Le
-  client cherche une formulation de paiement **seule**, et sa mesure montre que
+- **Pourquoi l'objet, quand le client d'Air avait décidé de ne pas le lire**
+  (règles `client-0.10` ; D31 l'y fait entrer, en signal faible, en `client-0.11`).
+  Le client cherchait une formulation de paiement **seule**, et sa mesure montre que
   l'objet relève autant d'honnêtes que d'imitations. Ici, la formulation ne suffit
   pas : il faut **le domaine du destinataire écrit dans l'objet**, ce qu'une
   facture honnête fait rarement (elle nomme le client ou un numéro, pas son nom
@@ -510,9 +532,13 @@ orange. Le constat se pose **par destinataire**, comme `expediteur.*` (étape 32
   est en A-label, avec un homoglyphe) ; un objet dans un jeu de caractères non
   décodé.
 
-**Lien avec D6.** `objet.paiement-domaine` **ne nourrit pas**
-`paiement.non-authentifie` : D6 parle de la formulation **du message** ; l'étendre
-à l'objet seul serait une décision de plus (§11).
+**L'objet, signal plus faible que le corps (D31).** Une formulation de paiement
+dans l'objet, **même sans** le domaine du destinataire, pose
+`objet.paiement-non-authentifie` **seulement** avec un échec d'authentification
+(la condition de `paiement.non-authentifie`) **ou** un nom usurpé
+(`marque.nom-usurpe`, `expediteur.nom-usurpe`). Orange, **jamais rouge seule** :
+le corps, lui, rend rouge par D6, inchangé. Elle est de la famille `objet`, comme
+`objet.paiement-domaine` : un même objet ne compte qu'**une** fois au cumul.
 
 #### 3.5.4 Le gabarit non rempli (D23) — famille `gabarit`
 
@@ -566,7 +592,8 @@ corriger** à l'étape 67 : le même `NoPolicy` sert aussi à un enregistrement
 n'écrit **rien** de DMARC quand il n'y a pas de politique (`connection.rs:1762-1765`,
 `report` vide) — l'absence doit s'y lire.
 
-**« Orange léger, jamais seul »**, lu ainsi (§11, point 5) :
+**« Orange léger, jamais seul »**, lu ainsi (lecture confirmée le 2026-12-21),
+**et complété par D28** :
 
 - `dmarc.absent` **seul ne rend pas orange** : il est affiché, et il interdit déjà
   le vert de fait, puisque le vert exige un DMARC `pass` (D9) ;
@@ -574,7 +601,11 @@ n'écrit **rien** de DMARC quand il n'y a pas de politique (`connection.rs:1762-
   honnêtes ne publient pas de DMARC, et deux défauts bénins plus celui-là ne
   doivent pas faire un rouge ;
 - il **accompagne** : avec au moins une autre raison orange, il figure dans la
-  liste des raisons, et le message est orange par cette autre raison.
+  liste des raisons, et le message est orange par cette autre raison ;
+- **il abaisse la note du domaine** (D28) : c'est un facteur daté de la base de
+  réputation (§7.6.2), visible dans l'appel « réputation ». Son poids est borné
+  de sorte qu'il ne fasse **jamais seul** passer la note sous le seuil : le
+  garde-fou de D24 tient, et la baisse se voit.
 
 #### 3.5.6 Le cumul nommé (D25)
 
@@ -646,11 +677,13 @@ Content-Type: text/plain; charset=utf-8
 | `marque.nom-usurpe` | **oui** | « Registraire Fictif SA » est le registraire d'`example.com` ; `example.net` n'est pas `registraire-fictif.example` |
 | `domaine.recent` | **oui** | 120 jours < 183 |
 | `objet.paiement-domaine` | **oui** | l'objet porte `example.com` et « Unbezahlte Rechnung » |
+| `objet.paiement-non-authentifie` | **oui** | formulation dans l'objet et nom usurpé (D31) ; même famille `objet` : le cumul n'en compte qu'une |
 | `gabarit.non-rempli` | **oui** | quatre `{{ai:…}}` dans le corps |
 | `paiement.non-authentifie` | **non** | SPF `pass` aligné : l'authentification ne manque pas ; et aucune formulation dans le corps |
 | `paiement.coordonnees` | **non** | aucun IBAN |
 | `lien.*`, `texte.cache`, `piece.*` | **non** | aucun lien, aucun invisible, aucune pièce |
-| `liste.*`, `rappel.*`, `reputation.*` | **non** | rien de listé ; pas de rappel, puisque SPF a rendu `pass` (§6.1) ; aucune réputation |
+| `liste.*`, `rappel.*` | **non** | rien de listé ; pas de rappel, puisque SPF a rendu `pass` (§6.1) |
+| `reputation.*` | **non** | note d'`example.net` abaissée (DMARC absent, SPF `~all`, âge), mais l'âge compte déjà comme `domaine.recent` et les faits DNS seuls ne franchissent pas le seuil (§7.6.2) ; aucun historique. **Au second message** de la même campagne, l'historique des rouges pose `reputation.basse` |
 | `expediteur.*` | **non** | annuaire vide |
 | `cumul` | **oui** | règle de D25 (les trois réunies) ; et cumul ordinaire, quatre familles (`marque`, `domaine`, `objet`, `gabarit`) ≥ 3 |
 | **Niveau** | **rouge** | en observation (étape 9) : rien n'est mis de côté, le registre dit « aurait été mis en quarantaine » |
@@ -685,7 +718,7 @@ AMS-Verdict: v=1; niveau=rouge; regles=1; raisons=dmarc.fail-reject;
 ```
 
 - **Le nom ne porte pas `X-`** (RFC 6648). `AMS-Verdict` est le nom de travail ;
-  D3 ne l'a pas fixé, il se fige à l'étape 5 et ne change plus une fois publié.
+  il se fige à l'étape 5 (D38) et ne change plus une fois publié.
 - **Il est scellé** (D3) : `sceau` est un HMAC-SHA-256 tronqué, par une clef du
   serveur rangée hors du magasin comme `scram.key`, sur les autres paramètres et
   sur un condensat des en-têtes qui identifient le message (`From`, `Date`,
@@ -775,7 +808,7 @@ va en quarantaine — le niveau par défaut d'une zone armée est donc **rouge**
 sauf si l'exploitant en donne un autre (SpamCop, qui déconseille lui-même le
 refus, est armée en orange, §5.2). Le refus SBL/XBL suit lui aussi les deux
 semaines d'observation (D6) : pendant ce temps, la zone journalise « aurait
-refusé » et ne refuse pas. C'est la lecture retenue de D1 et D6 ensemble.
+refusé » et ne refuse pas (D35).
 
 ### 5.2 Les listes retenues, et leurs conditions vérifiées
 
@@ -1088,8 +1121,145 @@ Ce que cela implique, proposé :
 - **Observation d'abord** : deux semaines où ce qui est reçu est journalisé et
   calculé sans effet (D6, R6).
 
-Les trois questions qui restent — protocole, fréquence, format — sont au §11,
-avec une recommandation pour chacune.
+**L'échange lui-même (D34, 2026-12-21).**
+
+- **Protocole : par l'API, en tirage.** Chaque serveur expose
+  `GET /v1/peer/reputation?since=<curseur>` à ses seuls pairs déclarés, sous la
+  portée `pair` (étape 56), sur le motif de `…/changes?since=` (curseur, `more`,
+  `410` si trop ancien). Tirer n'ouvre **aucune surface d'écriture** à un pair :
+  pousser ferait d'une route d'AMS une entrée où un pair dépose ses données.
+  HTTP/2 ou HTTP/3 sous TLS, comme le reste de l'API (D16).
+- **Fréquence : toutes les 15 minutes**, avec un délai aléatoire de quelques
+  minutes, et un **recul exponentiel** en cas d'échec, jusqu'à une heure. Côté
+  servi, un plafond de réponses par pair et par heure.
+- **Format : JSON strict, schéma fixe et versionné**, lu par le lecteur existant
+  (`crates/ams-api/src/reader.rs` : clefs répétées refusées, imbrication
+  bornée), tout champ inconnu refusé :
+  `{"v":1, "cursor":"…", "more":false, "entries":[{"kind":"domain|dkim|ip",
+  "id":"…", "verdict":"fraud|legit", "strength":1|2|3, "since":"AAAA-MM-JJ",
+  "expires":"AAAA-MM-JJ"}]}` ; au plus 500 entrées par page, corps sous la borne
+  de 64 Kio de l'API. Ni nombre de comptes, ni heure, ni texte libre (D17).
+
+### 7.6 La base de réputation (D27 à D30)
+
+**Décisions du BDFL du 2026-12-21.** Le §7.5 compte des **voix** ; D27 veut une
+**mémoire** : ce qu'on sait d'une entité, daté, et une note qui se justifie.
+Ce qui suit, hors les décisions, est **proposé**.
+
+#### 7.6.1 Les entités et ce qu'on retient d'elles (D27)
+
+**Trois genres d'entités** : le domaine (organisationnel, ou `d=` DKIM) ;
+l'adresse d'expédition ; l'adresse IP (exacte en IPv4) ou le préfixe (`/64` en
+IPv6).
+
+**Deux sortes de données, qui ne s'empoisonnent pas de la même façon :**
+
+- **Les faits publics**, que **nous** relevons : âge du domaine (RDAP, §3.5.2),
+  présence et politique DMARC, rigueur SPF (`-all`, `~all`, `?all`, absent),
+  DKIM valide vu, `MX` présent, inscriptions aux listes DNS (zone et code), première
+  et dernière vue. Un expéditeur ne peut pas les forger sur le domaine d'autrui :
+  ils se relèvent pour **tout** domaine rencontré.
+- **Les jugements** : historique des verdicts (par niveau et par jour, sur
+  90 jours), signalements des utilisateurs (§7.5, R3), réputation reçue des pairs
+  (§7.5.1). Ils ne s'attachent **qu'à une identité authentifiée** (R1) : domaine
+  aligné d'un DMARC `pass`, `d=` DKIM valide, IP de connexion. **L'adresse
+  d'expédition** n'est une entité de jugement que sous un DMARC `pass` aligné ;
+  sinon un fraudeur ferait condamner l'adresse d'un vrai correspondant.
+
+**Chaque fait porte sa date et sa durée de vie** ; périmé, il **ne compte plus**
+et s'affiche « périmé, relevé le … », jusqu'à sa revérification :
+
+| Fait | Durée de vie |
+|---|---|
+| DMARC, SPF, `MX` | 1 jour |
+| Listes DNS | 1 heure |
+| Âge RDAP | celle du cache du §3.5.2 |
+| DKIM valide vu | 30 jours |
+
+**Revérification : sans tâche de fond.** Les faits DNS sont déjà relevés **par
+chaque transaction** (étapes 2 à 9 du §2.1) : la base enregistre ce que la
+transaction a vu, à coût nul. Une entité qui n'écrit plus n'est **jamais**
+interrogée — aucun balayage. Seule exception : l'administrateur peut demander une
+revérification (§7.6.3), bornée à une par entité et par quart d'heure, soixante
+par heure, et RDAP sous les limites du §3.5.2. **Un domaine dont la date
+d'enregistrement RDAP change** (abandonné puis repris) perd ses jugements.
+
+#### 7.6.2 La note expliquée (D27, D28)
+
+**Une note de 0 à 100**, 50 pour une entité inconnue, calculée par une fonction
+pure depuis une **table de poids versionnée** avec les règles (`regles`). Chaque
+facteur est rendu avec **son poids et sa date** : la note est la somme affichée,
+rien d'autre. Poids de départ, proposés, ajustés par l'observation (D6) :
+
+| Facteur | Poids |
+|---|---|
+| DMARC absent (D28) / `p=none` / `p=quarantine` ou `reject` | −10 / −5 / +5 |
+| SPF absent / `~all` ou `?all` / `-all` | −10 / −5 / +5 |
+| Pas de `MX` | −10 |
+| DKIM valide vu | +5 |
+| **Plafond des faits DNS ci-dessus, réunis** | **−20** |
+| Domaine de moins de six mois / de plus de deux ans | −15 / +5 |
+| Inscrit à une liste DNS (par zone, au plus deux) | −20 |
+| Rouge sur 30 jours : au moins un / au moins trois | −10 / −25 |
+| Dix messages ou plus sur 30 jours, sans aucun rouge | +10 |
+| Signalée « fraude » sur ce serveur (R3) / « légitime » | −25 / +15 |
+| Reçue d'un pair (confiance faible, moyenne, forte) | −5 / −10 / −15 |
+| **Plafond des facteurs positifs** | **+20** |
+
+**L'effet (D28)** : une note **sous 25** pose `reputation.basse`, **orange**,
+jamais rouge seule, famille `reputation` — qui compte **une** fois au cumul avec
+`reputation.partagee` et `reputation.pair` (§3.1). Trois garde-fous :
+
+- **les faits DNS seuls ne franchissent jamais le seuil** (plafond −20) :
+  l'absence de DMARC abaisse la note, visiblement, mais ne rend pas orange (D24
+  tenu) ;
+- **pas de double compte** : pour le cumul, la note se recalcule **sans** les
+  facteurs déjà posés comme raisons du même message (`domaine.recent`,
+  `liste.*`, `reputation.partagee`, `reputation.pair`) ;
+- **une bonne note n'efface rien** : elle ne baisse jamais un verdict, et ses
+  facteurs positifs sont plafonnés — se « chauffer » une réputation n'achète
+  pas un passage.
+
+**Correction manuelle** (§7.6.3) : l'administrateur fixe la note d'une entité,
+avec un motif et une échéance (90 jours au plus) ; elle s'affiche comme un
+facteur nommé, et s'inscrit au journal d'administration et au registre.
+
+#### 7.6.3 L'API (D29, D30)
+
+| Route | Verbe | Portée (jeton v2) | Rôle |
+|---|---|---|---|
+| `/v1/mailboxes/{boite}/messages/{uid}/reputation` | `GET` | `mail` lecture | Les entités en jeu — domaine du `From:`, domaine d'enveloppe, IP de connexion, adresse — avec note, facteurs, dates, et « authentifiée ou non » |
+| `/v1/reputation/{genre}/{entite}` | `GET` | admin lecture | Une entité, tous ses facteurs |
+| `/v1/reputation/{genre}/{entite}/correction` | `PUT`, `DELETE` | admin écriture | Correction manuelle, motif et échéance obligatoires ; **journalisée** (étape 27) |
+| `/v1/reputation/{genre}/{entite}/reverify` | `POST` | admin écriture | Revérification bornée (§7.6.1) |
+
+- **Ce que voit l'utilisateur** obéit à R2 : faits publics en clair ; jugements
+  **par tranche** (« plusieurs rouges ce mois-ci », « signalé sur ce serveur »,
+  « signalé par un pair »), jamais un compte, un nombre exact, un pair nommé.
+  L'administrateur voit les nombres et le pair, jamais qui a signalé.
+- **Agent IA** (D4) : l'appel par message est du **diagnostic**, ouvert par
+  défaut ; les routes `/v1/reputation/…` **jamais** (pas d'`Admin`, §7.4).
+- **Client (D30)** : le bouton « Réputation » d'Air Courrier n'apparaît que pour
+  un compte servi par AMS, qui sert cet appel.
+
+#### 7.6.4 Stockage, confidentialité, bornes (D27)
+
+- **Format** : un fichier Cap'n Proto, comme le registre, d'entrées **de taille
+  bornée** (clef ≤ 255 octets, 16 faits, 90 jours d'historique par jour et par
+  niveau). En mémoire, sur le chemin SMTP, **seulement** la clef condensée, la
+  note et l'état : ~48 octets par entité, lus **sans disque** (R7). Le détail des
+  facteurs se lit sur disque, pour l'API.
+- **Bornes et croissance** : 100 000 entités par genre (proposé) ; au plafond,
+  on évince l'entité vue le moins récemment, **jamais** une entité sous
+  correction manuelle ; une entité non vue depuis 180 jours est purgée.
+- **Reconstruction** : les jugements se reconstruisent depuis le registre et le
+  journal des pairs (D19), les corrections depuis le journal d'administration ;
+  les faits se revérifient. Perdre la base ne perd donc rien qui ne se retrouve.
+- **Confidentialité** (§7.5) : **jamais** de contenu, d'objet, de destinataire,
+  ni de compte — les voix de R3 restent dans leur table. Une adresse et une IP
+  sont des données personnelles : fichier `0600` sous `0700`, chiffré au repos
+  par une clef du serveur (proposé, §11), et **l'adresse ne sort jamais vers un
+  pair** (D17).
 
 ## 8. Le comportement pour les soumissions
 
@@ -1103,8 +1273,9 @@ traite pas ici.
 
 - **Pas de score par message**, pas de filtre bayésien, pas d'apprentissage. Les
   seuls compteurs sont nommés et bornés : le `cumul` (une voix par famille,
-  §3.1) et la réputation (une voix par compte, §7.5) ; aucun ne pèse un message
-  en points.
+  §3.1), la réputation (une voix par compte, §7.5), et la **note d'une entité**
+  (D27, §7.6.2), expliquée facteur par facteur, qui n'agit sur un message que par
+  une raison nommée, `reputation.basse`. Aucun ne pèse un message en points.
 - **Pas de refus pour un rouge** : quarantaine. Les seuls refus sont antérieurs au
   corps : SBL/XBL (D1), et ceux qui existent déjà (§2.1).
 - **Aucun lien n'est suivi**, aucune page n'est chargée, aucune image distante.
@@ -1129,11 +1300,10 @@ traite pas ici.
 
 Chaque étape est petite, testable seule, et se termine par les barrières du dépôt
 (`scripts/check-tout.sh`). Les étapes marquées **[SÉCURITÉ]** demandent une
-relecture obligatoire par Opus avant fusion. Depuis les décisions D1 à D26, plus
-aucune étape n'attend l'auteur du projet, sauf l'échange entre serveurs (60),
-dont le protocole, la fréquence et le format sont au §11 ; les étapes 61 à 68
-se font sur la lecture de D20 à D25 écrite au §3.5, que les points 4 à 6 du §11
-peuvent encore corriger.
+relecture obligatoire par Opus avant fusion. Depuis les décisions D1 à D38,
+aucune étape n'attend l'auteur du projet ; les questions du §11 n'en bloquent
+aucune (elles portent sur des valeurs proposées, que l'étape concernée prend
+par défaut).
 
 1. **[SÉCURITÉ] Filtre d'en-tête en flux.** `ams-mime` : un type sans
    entrée-sortie qui reçoit des morceaux et rend les morceaux sans les champs
@@ -1161,8 +1331,9 @@ peuvent encore corriger.
    écarts DMARC existants) rendent rouge seules (propriété sur toutes les
    raisons) ; N − 1 familles → orange, N → rouge ; trois raisons d'une même
    famille → orange ; `indetermine` n'élève jamais au vert ; ordre des constats
-   indifférent (propriété). *Fin* : 100 % ; `registre-de-reception.md` §8 réécrit
-   (D9).
+   indifférent (propriété) ; non authentifié sans raison → gris « Non vérifié »,
+   jamais vert (D33) ; N = 3 en observation (D37). *Fin* : 100 % ;
+   `registre-de-reception.md` §8 réécrit (D9).
 5. **[SÉCURITÉ] Écriture de l'en-tête.** `ams-mime` : `write_verdict` et `VERDICT_RESERVE`,
    sur le modèle d'`authres.rs`, avec le **sceau** (D3) : clef du serveur rangée
    hors du magasin, HMAC sur les paramètres et le condensat des en-têtes
@@ -1451,8 +1622,8 @@ relecture.
 59. **[SÉCURITÉ] Le journal des échanges** (D19). Ajouté, chaîné, consultable par
     l'administrateur : ce qui est reçu et envoyé, de quel pair, quand. *Tests* :
     chaque échange y figure ; aucun secret.
-60. **[SÉCURITÉ] L'échange lui-même.** Selon les réponses aux questions 1 à 3 du
-    §11 (protocole, fréquence, format). *Tests* : curseur perdu → `410` et
+60. **[SÉCURITÉ] L'échange lui-même** (D34, §7.5.1). Tirage par l'API toutes
+    les 15 minutes, recul exponentiel ; JSON strict, schéma versionné. *Tests* : curseur perdu → `410` et
     relecture complète ; corps au plafond ; champ inconnu → refus ; fuzz du
     lecteur ; deux serveurs de l'exploitant, de bout en bout.
 
@@ -1473,10 +1644,10 @@ les deux semaines de D6.
     marque de trois lettres jamais cherchée ; domaine de la marque → aucune
     raison ; DMARC `pass` d'un autre domaine → raison posée (propriété) ; coût
     linéaire, compté. *Fin* : 100 %, fuzz une heure sans faute.
-62. **[SÉCURITÉ] Registraire et hébergeur des domaines locaux** (D20, étape 0 du
+62. **[SÉCURITÉ] Registraire, hébergeur et `MX` des domaines locaux** (D20, D32, étape 0 du
     §2.1). Déclaration par `config write` (la seule qui fasse foi) ; RDAP du
     domaine local au démarrage et chaque jour (entité `registrar`, `fn`, `url`,
-    `email`) ; domaine organisationnel des `NS` ; ce qui est lu, montré à
+    `email`) ; domaine organisationnel des `NS` et des `MX` ; ce qui est lu, montré à
     l'administrateur, ne remplace jamais ce qui est déclaré. Liste locale de
     l'administrateur. *Tests* : déclaration seule ; RDAP qui contredit la
     déclaration → la déclaration gagne, l'écart est signalé ; RDAP en panne → la
@@ -1501,7 +1672,11 @@ les deux semaines de D6.
 65. **Le domaine du destinataire dans l'objet** (D22). Objet décodé, lu en flux ;
     domaine local entier entre frontières de mot, par destinataire ; lexique de
     paiement fermé en français, anglais, allemand et italien, partagé avec
-    l'étape 17, qui l'étend au corps. *Tests* : `example.com - Unbezahlte
+    l'étape 17, qui l'étend au corps ; `objet.paiement-non-authentifie` (D31) :
+    formulation dans l'objet avec échec d'authentification ou nom usurpé.
+    *Tests* : formulation seule, authentification réussie → rien ;
+    même objet, DMARC `fail` → orange, jamais rouge (propriété) ; avec
+    `objet.paiement-domaine` → une seule famille au cumul ; `example.com - Unbezahlte
     Rechnung` → raison ; `example.com - fattura insoluta` → raison ;
     `myexample.com - facture impayée` → rien ; `example - facture impayée` →
     rien ; formulation sans domaine → rien ; deux destinataires de deux
@@ -1520,8 +1695,9 @@ les deux semaines de D6.
     (aujourd'hui rien, `connection.rs:1762-1765`) ; constat `dmarc.absent`.
     *Tests* : aucun `_dmarc` → raison ; enregistrement illisible → pas cette
     raison ; `dmarc.absent` seul → pas orange ; avec une raison orange d'une
-    autre famille → orange, `dmarc.absent` listé, cumul inchangé (propriété).
-    *Fin* : 100 % ; fichier de registre ancien relu sans erreur.
+    autre famille → orange, `dmarc.absent` listé, cumul inchangé (propriété) ;
+    le fait « DMARC absent » transmis à la base (étape 72). *Fin* : 100 % ;
+    fichier de registre ancien relu sans erreur.
 68. **[SÉCURITÉ] La règle de D25 et le cas d'essai** (D25, D26). Dans
     `composer` (étape 4) : la réunion `marque` + `domaine` + `objet` pose
     `cumul`, quel que soit N. Le cas du §3.6 en essai de bout en bout dans
@@ -1532,62 +1708,59 @@ les deux semaines de D6.
     d'essai. *Fin* : le cas passe en observation (rouge écrit au registre, rien
     mis de côté) et en application (quarantaine).
 
+**La base de réputation** (D27 à D30, §7.6). Exécution confiée à Vibe Large 4 ;
+relecture par Opus avant fusion pour les étapes **[SÉCURITÉ]**. Après 49 à 54
+(voix) et 67 ; 74 après 25, 27 et 34.
+
+69. **[SÉCURITÉ] Entités et faits datés.** `ams-analyse`, pur : genres
+    d'entités, faits avec date et durée de vie (§7.6.1) ; jugements construits
+    **seulement** sur une identité authentifiée (R1). *Tests* : adresse sans
+    DMARC `pass` aligné → aucun jugement (propriété) ; fait périmé → ne compte
+    plus ; changement de date RDAP → jugements effacés. *Fin* : 100 %, fuzz.
+70. **[SÉCURITÉ] La note expliquée.** Fonction pure, table de poids versionnée
+    (§7.6.2). *Tests* : somme des facteurs affichés = note (propriété) ; faits
+    DNS seuls, DMARC absent compris → jamais sous le seuil (propriété) ;
+    positifs plafonnés ; note recalculée sans les raisons déjà posées ; une
+    bonne note ne baisse jamais un verdict (propriété). *Fin* : 100 %.
+71. **[SÉCURITÉ] Stockage persistant.** Fichier Cap'n Proto borné, chiffré au
+    repos, `0600` ; résumé en mémoire ; éviction, purge à 180 jours,
+    reconstruction depuis registre et journaux (§7.6.4). *Tests* : aller-retour ;
+    reconstruction identique ; éviction au plafond sans toucher une correction ;
+    aucun champ de contenu, d'objet ni de destinataire dans le schéma. *Fin* :
+    100 %, fuzz du lecteur.
+72. **[SÉCURITÉ] Alimentation et constat, en observation.** La transaction
+    verse ses faits à la base ; `reputation.basse` calculé sans effet pendant
+    deux semaines (D6), puis orange. *Tests* : jamais rouge seul (propriété) ;
+    famille `reputation` comptée une fois ; aucune lecture disque sur le chemin
+    SMTP ; le cas du §3.6 → pas de `reputation.basse`, son second message → oui.
+73. **[SÉCURITÉ] L'appel par message** (D29). `GET …/{uid}/reputation`, portée
+    `mail` ; agent IA autorisé. *Tests* : aucune réponse ne contient un compte,
+    un nombre exact ni un pair nommé (propriété) ; entité non authentifiée →
+    faits publics seuls. *Fin* : manuel de l'API à jour.
+74. **[SÉCURITÉ] L'administration de la base** (D29). Routes `/v1/reputation/…`
+    sous la portée admin du jeton v2 ; correction avec motif et échéance,
+    journalisée ; revérification bornée. *Tests* : appareil marqué agent →
+    refusé ; correction sans motif ou sans échéance → refus ; chaque correction
+    au journal ; 61e revérification de l'heure → `429`. *Fin* :
+    `air-mail-admin registre reputation` étendu à la base.
+
 ## 11. Ce qui demande l'avis de l'auteur du projet
 
-Les treize questions de la version précédente sont tranchées (D1 à D13), et le
-principe du partage entre serveurs aussi (D14 à D19), ainsi que la réponse à
-l'hameçonnage authentifié (D20 à D26). Restent **trois questions**, toutes sur
-l'échange entre serveurs (§7.5.1, étape 60), et **trois points
-d'interprétation** de D20 à D25, que ce document a dû lire pour les écrire
-(points 4 à 6). Chacun porte une recommandation, qui n'est pas une décision.
+Toutes les questions des versions précédentes sont tranchées (D1 à D38). Restent
+**trois questions**, nées de D27 à D31 ; aucune ne bloque une étape. Chacune porte
+une recommandation, qui n'est pas une décision.
 
-1. **Le protocole : par l'API d'AMS, en tirant ou en poussant ?**
-   *Recommandation : par l'API, en tirant.* Chaque serveur expose
-   `GET /v1/peer/reputation?since=<curseur>` à ses seuls pairs déclarés, sous la
-   portée `pair` (étape 56) ; chacun vient chercher chez l'autre. C'est le motif
-   de `…/changes?since=` (curseur, `more`, `410` si trop ancien), qui existe et
-   se teste déjà. Tirer laisse au receveur la maîtrise de son rythme et de sa
-   charge, et **n'ouvre aucune surface d'écriture** venue de l'extérieur :
-   pousser ferait d'une route d'AMS une entrée où un pair dépose des données, ce
-   qui est précisément ce qu'un pair qui empoisonne voudrait. Pas de protocole
-   nouveau : HTTP/2 ou HTTP/3 sous TLS, comme le reste de l'API (D16).
-2. **La fréquence.** *Recommandation : toutes les 15 minutes, avec un délai
-   aléatoire de quelques minutes, et un recul exponentiel en cas d'échec*
-   (jusqu'à une heure). Une campagne de fraude dure des heures ; un quart d'heure
-   suffit à en faire profiter le pair, sans trafic notable entre deux petits
-   serveurs. Un plafond de réponses par pair et par heure, côté servi, borne un
-   pair trop pressé.
-3. **Le format.** *Recommandation : JSON lu par le lecteur strict existant*
-   (`crates/ams-api/src/reader.rs` : clefs répétées refusées, imbrication
-   bornée), **schéma fixe et versionné**, tout champ inconnu refusé :
-   `{"v":1, "cursor":"…", "more":false, "entries":[{"kind":"domain|dkim|ip",
-   "id":"…", "verdict":"fraud|legit", "strength":1|2|3, "since":"AAAA-MM-JJ",
-   "expires":"AAAA-MM-JJ"}]}` ; au plus 500 entrées par page, et un corps sous
-   la borne de 64 Kio des corps JSON de l'API. Pas de nombre de comptes, pas
-   d'heure (le jour suffit), pas de texte libre : rien qui renseigne sur les
-   utilisateurs du serveur qui envoie (D17). Cap'n Proto, que le dépôt emploie
-   pour ses fichiers, serait plus compact, mais l'API publique parle JSON et a
-   déjà son lecteur durci : un second format d'entrée serait un second parseur à
-   fuzzer.
-4. **L'objet nourrit-il `paiement.non-authentifie` ?** D6 rend rouge seule une
-   formulation de paiement avec échec d'authentification ; D22 lit une
-   formulation dans l'objet, mais seulement avec le domaine du destinataire.
-   *Recommandation : non.* `objet.paiement-domaine` reste orange et ne nourrit
-   que le cumul et la règle de D25 ; étendre D6 à l'objet seul ferait rouge
-   tout « Votre paiement a été refusé » d'un expéditeur mal configuré, et la
-   mesure du client d'Air (objets honnêtes autant relevés que les imitations)
-   va contre.
-5. **« Orange léger, jamais seul » (D24).** Le document le lit ainsi (§3.5.5) :
-   `dmarc.absent` seul ne rend pas orange, et il ne compte pas parmi les N
-   familles du cumul. *Recommandation : garder cette lecture.* L'autre lecture
-   — orange seul — mettrait en orange une part importante du courrier honnête
-   des petits domaines, sans rien ajouter au cas qui l'a motivée, que D25 rend
-   déjà rouge. **Un manque voisin, relevé en écrivant** : ce document ne dit pas
-   quel niveau porte un message non authentifié **sans aucune raison** (ni vert,
-   faute de DMARC `pass`, ni orange, faute de raison). À fixer avec l'étape 4.
-6. **La liste fournie des marques** (§3.5.1, point 2). Quelles banques,
-   quels transporteurs, de quels pays, et de quelle source. *Recommandation :*
-   commencer **vide**, avec les seuls registraires et hébergeurs des domaines
-   locaux et la liste de l'administrateur ; ajouter une liste fournie seulement
-   avec une source dont la licence permet la redistribution, inscrite comme
-   donnée livrée. Une liste écrite à la main par nous serait datée le jour même.
+1. **« La règle du corps garde l'exigence d'un lien » (D31) vaut-elle pour AMS ?**
+   Dans ce document, `paiement.non-authentifie` (D6) n'exige **pas** de lien :
+   une formulation ou un IBAN, avec un échec d'authentification, suffit.
+   *Recommandation : la clause vise le cœur d'Air Courrier (`client-0.11`) ;
+   AMS garde D6 tel quel* — la fraude au virement n'a besoin d'aucun lien.
+2. **Chiffrer la base de réputation au repos** (§7.6.4), par une clef unique du
+   serveur (et non par compte, comme l'annuaire, D12 : la base est commune).
+   *Recommandation : oui* ; ce qu'elle contient — adresses et IP — est personnel,
+   et le coût est celui d'un fichier.
+3. **Les poids, le seuil et l'anti-double-compte de la note** (§7.6.2).
+   *Recommandation : prendre la table proposée comme `regles = 1` et l'ajuster
+   après les deux semaines d'observation, comme N (D37)* ; garder la règle qui
+   recalcule la note sans les raisons déjà posées, faute de quoi un même fait —
+   l'âge du domaine — compterait dans deux familles.
