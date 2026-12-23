@@ -840,14 +840,18 @@ const SASL_DECODED_MAX: usize = 1024;
 
 /// Où en est l'échange SCRAM d'une session IMAP.
 ///
-/// # POURQUOI QUATRE ÉTATS ICI, ET TROIS EN SMTP
+/// # QUATRE ÉTATS, COMME EN SMTP
 ///
-/// RFC 4954 §4 laisse le `server-final` voyager dans la réponse de succès :
-/// SMTP conclut donc en deux allers-retours. **RFC 4959 n'offre rien de tel** —
-/// son §3 n'ajoute que la réponse initiale du client —, et le profil SASL
-/// d'IMAP veut que le serveur envoie son dernier message comme une demande de
-/// continuation, à laquelle le client répond une ligne VIDE avant la réponse
-/// taguée. D'où [`EtapeScram::Conclu`], qui n'a pas d'équivalent en SMTP.
+/// **RFC 4959 n'offre aucun moyen de joindre le `server-final` à la réponse
+/// taguée** — son §3 n'ajoute que la réponse initiale du client —, et le
+/// profil SASL d'IMAP veut que le serveur envoie son dernier message comme une
+/// demande de continuation, à laquelle le client répond une ligne VIDE avant la
+/// réponse taguée. D'où [`EtapeScram::Conclu`].
+///
+/// SMTP fait de même : RFC 4954 §4 dit « the SMTP protocol doesn't support the
+/// SASL feature of returning additional data with a successful outcome ». Ce
+/// commentaire affirmait l'inverse jusqu'à la 0.2.82, et la session SMTP
+/// joignait à tort le `v=` au `235`.
 ///
 /// Ce n'est pas une politesse : le `v=` est ce qui authentifie le SERVEUR
 /// auprès du client (§3 de RFC 5802). Conclure par un `OK` sans l'envoyer
@@ -2178,6 +2182,11 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             .policy
             .canonical_login(crate::scram::nom_du_bare(etat.bare()), &mut canonique);
         self.retenir_l_utilisateur(canonique.get(..taille).unwrap_or_default());
+        // **LA POLITIQUE EST AVISÉE ICI, AU MOMENT OÙ LA SESSION S'OUVRE** — en
+        // IMAP, c'est la preuve juste qui l'ouvre (voir juste dessous). Le
+        // témoignage vivait auparavant dans `scram_final` ; il en est sorti
+        // pour que SMTP puisse le différer jusqu'à l'acquittement.
+        self.policy.scram_conclu(etat.bare(), true);
 
         // **LA SESSION EST OUVERTE DÈS QUE LA PREUVE EST JUSTE.** La ligne vide
         // qui suit est une formalité du profil SASL, et `handle` refuse toute
@@ -2195,7 +2204,7 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
     ///
     /// Les deux messages du serveur passent par là : le `server-first` et le
     /// `server-final`. RFC 4959 n'offre AUCUN moyen de joindre le second à la
-    /// réponse taguée — contrairement à RFC 4954 §4 pour SMTP —, et le profil
+    /// réponse taguée — pas plus que RFC 4954 §4 pour SMTP —, et le profil
     /// SASL d'IMAP veut donc une continuation, à laquelle le client répond une
     /// ligne vide.
     fn defi_scram<'b>(&mut self, message: &[u8], out: &'b mut [u8]) -> Result<Turn<'b>, Error> {

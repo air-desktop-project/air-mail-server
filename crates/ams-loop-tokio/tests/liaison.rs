@@ -191,7 +191,14 @@ async fn echange(nom: &str, mentir: bool) -> Option<String> {
         .write_all(format!("{}\r\n", en_base64(final_client.as_bytes())).as_bytes())
         .await
         .expect("client-final");
-    let verdict = lire_tout(&mut chiffre).await;
+    let mut verdict = lire_tout(&mut chiffre).await;
+    // **UNE PREUVE ACCEPTÉE REND LE `v=` DANS UN `334`** (RFC 4954 §4 : pas de
+    // données jointes au succès) ; le client conforme l'acquitte d'une ligne
+    // vide, et le `235` suit.
+    if verdict.starts_with("334 ") {
+        chiffre.write_all(b"\r\n").await.expect("acquittement");
+        verdict = lire_tout(&mut chiffre).await;
+    }
 
     let _ = chiffre.write_all(b"QUIT\r\n").await;
     let _ = serveur.await;

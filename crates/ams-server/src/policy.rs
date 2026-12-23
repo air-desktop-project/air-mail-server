@@ -566,9 +566,34 @@ impl Authenticator for BoitesConnues {
                 self.temoigner_du_refus(login);
             }
             Some(_) if !self.entre_d_ici(&comptes, " SCRAM", login) => return None,
-            Some(_) => self.temoigner_de_l_ouverture(login, None),
+            // **PAS DE TÉMOIGNAGE D'OUVERTURE ICI** : une preuve juste n'ouvre
+            // pas encore la session en SMTP, où le `server-final` attend son
+            // acquittement (RFC 4954 §4). C'est `scram_conclu` qui le dit,
+            // quand la session s'ouvre réellement.
+            Some(_) => {}
         }
         issue
+    }
+
+    /// Le témoignage d'un échange SCRAM dont la preuve était juste : ouverture,
+    /// ou refus de l'acquittement.
+    ///
+    /// **LE MÊME NOM QUE `scram_final`** — le `client-first-bare` désechappé —,
+    /// donc le même compte au journal et à l'audit.
+    fn scram_conclu(&self, bare: &[u8], accepte: bool) {
+        let mut nom = [0_u8; 128];
+        let Ok(taille) = ams_sasl::desechapper(nom_du_bare(bare), &mut nom) else {
+            return;
+        };
+        let Some(login) = nom.get(..taille) else {
+            return;
+        };
+        if accepte {
+            self.temoigner_de_l_ouverture(login, None);
+        } else {
+            self.dire_le_refus(" SCRAM", login);
+            self.temoigner_du_refus(login);
+        }
     }
 
     /// Le nom du compte que cette identité désigne.

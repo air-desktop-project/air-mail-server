@@ -134,6 +134,31 @@ pub trait Authenticator {
         let _ = (bare, first, client_final, sortie);
         None
     }
+
+    /// L'issue d'un échange SCRAM **dont la preuve était juste**, dite au moment
+    /// où elle est acquise.
+    ///
+    /// # POURQUOI CETTE MÉTHODE EST DISTINCTE DE [`Authenticator::scram_final`]
+    ///
+    /// En SMTP, une preuve juste n'ouvre pas encore la session : RFC 4954 §4
+    /// interdit de joindre le `server-final` au `235` (« the SMTP protocol
+    /// doesn't support the SASL feature of returning additional data with a
+    /// successful outcome »). Il part donc dans un `334`, et c'est la ligne VIDE
+    /// du client qui conclut. Entre les deux, le client peut encore annuler ou
+    /// répondre n'importe quoi. Témoigner d'une ouverture dès `scram_final`
+    /// consignerait une session qui ne s'est peut-être jamais ouverte.
+    ///
+    /// La session appelle donc ceci **une fois par échange, et une seule** :
+    /// `accepte` à `true` quand la session s'ouvre réellement, à `false` quand
+    /// l'acquittement est refusé. Une annulation par `*` ne l'appelle pas — elle
+    /// suit la règle de toutes les annulations, qui ne sont pas des refus.
+    ///
+    /// `bare` est le `client-first-bare` retenu : le nom du compte s'y lit.
+    ///
+    /// Le défaut ne fait rien : une politique sans journal n'a rien à dire.
+    fn scram_conclu(&self, bare: &[u8], accepte: bool) {
+        let _ = (bare, accepte);
+    }
 }
 
 /// Ce que [`Authenticator::scram_first`] rend.
@@ -187,6 +212,10 @@ impl<T: Authenticator + ?Sized> Authenticator for &T {
         sortie: &mut [u8],
     ) -> Option<usize> {
         (**self).scram_final(bare, first, client_final, sortie)
+    }
+
+    fn scram_conclu(&self, bare: &[u8], accepte: bool) {
+        (**self).scram_conclu(bare, accepte);
     }
 }
 
@@ -369,6 +398,38 @@ mod tests {
         // Et par valeur, puisque c'est le même défaut des deux côtés.
         let (premier, dernier) = tenter_scram(Toujours(RecipientVerdict::Accept));
         assert!(premier.is_none() && dernier.is_none());
+    }
+
+    #[test]
+    fn la_conclusion_scram_par_defaut_ne_fait_rien_et_la_reference_la_relaie() {
+        // Le défaut se tait ; le relais de `&T` doit atteindre la cible, sans
+        // quoi une politique passée par référence perdrait son journal.
+        fn conclure<P: Authenticator>(politique: P, accepte: bool) {
+            politique.scram_conclu(b"n=jean,r=abc", accepte);
+        }
+        let politique = Toujours(RecipientVerdict::Accept);
+        conclure(&politique, false);
+        conclure(Toujours(RecipientVerdict::Accept), true);
+
+        struct Compte(core::cell::Cell<u8>);
+        impl Authenticator for Compte {
+            fn scram_conclu(&self, bare: &[u8], accepte: bool) {
+                assert_eq!(bare, b"n=jean,r=abc");
+                self.0.set(
+                    self.0
+                        .get()
+                        .saturating_add(u8::from(accepte).saturating_add(1)),
+                );
+            }
+        }
+        let compte = Compte(core::cell::Cell::new(0));
+        conclure(&compte, true);
+        conclure(&compte, false);
+        assert_eq!(
+            compte.0.get(),
+            3,
+            "le relais de `&T` n'a pas atteint la cible"
+        );
     }
 
     #[test]

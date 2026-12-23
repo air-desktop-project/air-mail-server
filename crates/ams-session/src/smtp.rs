@@ -72,17 +72,24 @@ const SENDER_MAX: usize = 64 + 1 + DOMAIN_MAX;
 
 /// Où en est un échange SCRAM.
 ///
-/// # POURQUOI TROIS TEMPS ET NON DEUX
+/// # POURQUOI QUATRE TEMPS ET NON DEUX
 ///
 /// Un `Option<EtatScram>` ne suffisait pas, et le banc l'a montré : entre
 /// `AUTH SCRAM-SHA-256` SANS réponse initiale et l'arrivée du `client-first`,
 /// il n'y a pas encore d'état à retenir — mais il y a déjà un mécanisme choisi.
 /// Avec deux temps, cette réponse-là était lue comme un `PLAIN`, et le client
 /// recevait « identifiants invalides » pour un message parfaitement formé.
+///
+/// Le quatrième temps, [`EtapeScram::Acquittement`], vient de RFC 4954 §4 :
+/// « Should the client successfully complete the exchange, the SMTP server
+/// issues a 235 reply. (Note that the SMTP protocol doesn't support the SASL
+/// feature of returning additional data with a successful outcome.) » Le
+/// `server-final` part donc dans un `334`, et le `235` n'arrive qu'après la
+/// ligne vide du client.
 #[derive(Debug, Clone, Copy)]
 // **L'ÉCART DE TAILLE EST VOULU, ET LE REMÈDE HABITUEL EST INTERDIT ICI.**
-// `EnCours` porte les deux messages retenus — un demi-kibioctet — quand les
-// deux autres variantes sont vides. Clippy propose de mettre le gros dans une
+// `EnCours` et `Acquittement` portent les deux messages retenus — un
+// demi-kibioctet — quand les deux autres variantes sont vides. Clippy propose de mettre le gros dans une
 // `Box` : c'est une ALLOCATION, et C3 l'interdit dans une machine à états. La
 // taille de la session ne change d'ailleurs pas — un `enum` occupe toujours sa
 // plus grande variante, `Box` ou non ; ce que le remède déplacerait, c'est le
@@ -101,6 +108,15 @@ enum EtapeScram {
     Attendu { plus: bool },
     /// Le premier tour est passé ; voici de quoi conclure.
     EnCours(crate::scram::EtatScram),
+    /// La preuve est juste et le `server-final` est parti dans un `334` : on
+    /// attend la ligne VIDE qui l'acquitte (RFC 4954 §4).
+    ///
+    /// **RIEN N'EST ENCORE OUVERT** : ni la session, ni le mécanisme, ni le
+    /// compte. Le client peut encore annuler (`*`) ou répondre autre chose, et
+    /// une session ouverte avant cela le serait pour un échange inachevé.
+    /// L'état est gardé parce que l'ouverture a besoin du `client-first-bare`,
+    /// d'où sort le nom du compte, et de la liaison, d'où sort le mécanisme.
+    Acquittement(crate::scram::EtatScram),
 }
 
 /// Où en est la session.
@@ -950,6 +966,11 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         // ferait écrire au nom du compte précédent après un `STARTTLS`, qui
         // remet tout à zéro (§4.2 de RFC 3207).
         self.compte.vider();
+        // **ET UN ÉCHANGE SCRAM ENTAMÉ EN CLAIR TOMBE AUSSI.** Laissé derrière,
+        // un `AUTH PLAIN` sans réponse initiale ouvrirait la même phase, et sa
+        // réponse irait à l'étape SCRAM restée en place — un `Acquittement` y
+        // ouvrirait la session sur une ligne vide.
+        self.scram = EtapeScram::Aucune;
         self.quitter_la_transaction();
         self.phase = Phase::Greeted;
     }
@@ -2501,12 +2522,14 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
             self.scram = EtapeScram::Aucune;
             return self.simple(Code::ARGUMENT_ERROR, b"Authentication aborted", out);
         }
-        // Les trois temps décident : un mécanisme choisi sans état attend son
-        // `client-first`, un état en cours attend son `client-final`, et le
-        // reste est la réponse de `PLAIN`.
+        // Les quatre temps décident : un mécanisme choisi sans état attend son
+        // `client-first`, un état en cours attend son `client-final`, un
+        // `server-final` parti attend son acquittement, et le reste est la
+        // réponse de `PLAIN`.
         match self.scram {
             EtapeScram::Attendu { plus } => self.premier_tour_scram(plus, response, out),
             EtapeScram::EnCours(etat) => self.conclure_scram(etat, response, out),
+            EtapeScram::Acquittement(etat) => self.acquitter_scram(etat, response, out),
             EtapeScram::Aucune => self.regler_authentification(response, out),
         }
     }
@@ -2592,7 +2615,8 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         self.finish(Code::AUTH_CHALLENGE, defi, Action::ReadAuthResponse, out)
     }
 
-    /// Second tour : le `client-final` arrive, le verdict repart.
+    /// Second tour : le `client-final` arrive, le `server-final` repart dans
+    /// un `334` — **et la session ne s'ouvre pas encore**.
     ///
     /// **L'ÉTAT ARRIVE EN ARGUMENT**, et non lu du champ : `feed_auth` vient de
     /// le voir pour choisir ce chemin, et le relire ici ouvrirait une branche
@@ -2624,6 +2648,56 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
             return self.refuser_scram(out);
         };
 
+        // **LE `server-final` PART DANS UN `334`, PAS DANS LE `235`.** RFC 4954
+        // §4 : « Should the client successfully complete the exchange, the SMTP
+        // server issues a 235 reply. (Note that the SMTP protocol doesn't
+        // support the SASL feature of returning additional data with a
+        // successful outcome.) » Les données de succès voyagent donc comme un
+        // défi (RFC 4422 §5), auquel le client répond une ligne vide — et c'est
+        // ALORS seulement que le `235` part. Ce commentaire disait l'inverse
+        // jusqu'à la 0.2.82, et un client conforme échouait faute de `v=`.
+        let mut encode = [0_u8; SCRAM_ENCODE_MAX];
+        // Même dimensionnement, même raison qu'au premier tour.
+        let dit = ams_mime::encode_base64_line(
+            final_serveur.get(..longueur).unwrap_or_default(),
+            &mut encode,
+        )
+        .expect("le tampon d'encodage est dimensionné sur la sortie");
+        // **NI AUTHENTIFIÉE, NI MÉCANISME, NI COMPTE** : tout attend
+        // l'acquittement. La phase reste `Auth` — `handle` refuse donc toute
+        // commande d'ici là, et la boucle donne la ligne suivante à
+        // `feed_auth`.
+        self.scram = EtapeScram::Acquittement(etat);
+        self.phase = Phase::Auth;
+        self.finish(Code::AUTH_CHALLENGE, dit, Action::ReadAuthResponse, out)
+    }
+
+    /// Troisième tour : l'acquittement du `server-final`.
+    ///
+    /// **UNE LIGNE VIDE, ET RIEN D'AUTRE.** C'est ce que RFC 5802 met dans la
+    /// dernière réponse du client — rien —, et ce qu'un client conforme envoie.
+    /// Toute autre ligne non vide est refusée, du même refus que les autres
+    /// échecs SCRAM : un pair qui verrait cet échec-ci autrement saurait que sa
+    /// preuve était juste. L'annulation par `*` est traitée plus haut, dans
+    /// `feed_auth`, comme toutes les annulations.
+    ///
+    /// **C'EST ICI, ET SEULEMENT ICI, QUE LA SESSION S'OUVRE**, et que la
+    /// politique en est avisée — une fois, par [`crate::Authenticator::scram_conclu`].
+    fn acquitter_scram<'b>(
+        &mut self,
+        etat: crate::scram::EtatScram,
+        response: &[u8],
+        out: &'b mut [u8],
+    ) -> Result<Turn<'b>, Error> {
+        self.scram = EtapeScram::Aucune;
+        self.phase = Phase::Identified;
+        if !response.is_empty() {
+            // Compté comme un échec : `refuser_scram` sanctionne une faute du
+            // pair, exactement comme une preuve fausse.
+            self.policy.scram_conclu(etat.bare(), false);
+            return self.refuser_scram(out);
+        }
+
         // **LE NOM DU COMPTE VIENT DU `client-first-bare`**, et non de ce que
         // le pair a écrit : `n=jean@narro.ch` ouvre la boîte `jean`. Même règle
         // que pour `PLAIN`, et pour la même raison — l'identité authentifiée
@@ -2633,21 +2707,14 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         let taille = self.policy.canonical_login(nom, &mut canonique);
         self.compte
             .poser(&[canonique.get(..taille).unwrap_or_default()]);
-
-        // RFC 4954 §4 : le `server-final` voyage dans la réponse de succès.
-        let mut encode = [0_u8; SCRAM_ENCODE_MAX];
-        // Même dimensionnement, même raison qu'au premier tour.
-        let dit = ams_mime::encode_base64_line(
-            final_serveur.get(..longueur).unwrap_or_default(),
-            &mut encode,
-        )
-        .expect("le tampon d'encodage est dimensionné sur la sortie");
         self.authenticated = true;
         // `entete_recevable` a déjà vérifié que la liaison retenue s'accorde
         // au mécanisme annoncé : `-PLUS` exige `Gs2::Liee`, et `Gs2::Liee`
         // exige `-PLUS`. Le drapeau de l'état DIT donc lequel des deux a servi.
         self.mecanisme = Some(Mecanisme::scram(etat.liee()));
-        self.finish(Code::AUTH_SUCCEEDED, dit, Action::Continue, out)
+        self.policy.scram_conclu(etat.bare(), true);
+        // Le même `235` que `PLAIN` : le succès n'a qu'un texte.
+        self.simple(Code::AUTH_SUCCEEDED, b"Authentication successful", out)
     }
 
     /// Le refus de SCRAM — **le même quoi qu'il soit arrivé**.
@@ -2934,6 +3001,25 @@ mod tests {
         ) -> Option<usize> {
             banc::server_final(self.1, bare, first, client_final, sortie)
         }
+
+        fn scram_conclu(&self, bare: &[u8], accepte: bool) {
+            CONCLUSIONS.with(|liste| liste.borrow_mut().push((bare.to_vec(), accepte)));
+        }
+    }
+
+    std::thread_local! {
+        /// Ce que la session a dit à la politique de chaque échange SCRAM
+        /// conclu, dans l'ordre — le `client-first-bare` et l'issue.
+        ///
+        /// **PAR FIL**, parce que chaque essai tourne sur le sien : un registre
+        /// partagé mêlerait les conclusions d'essais parallèles.
+        static CONCLUSIONS: core::cell::RefCell<std::vec::Vec<(std::vec::Vec<u8>, bool)>> =
+            const { core::cell::RefCell::new(std::vec::Vec::new()) };
+    }
+
+    /// Les conclusions SCRAM dites à la politique sur ce fil, jusqu'ici.
+    fn conclusions() -> std::vec::Vec<(std::vec::Vec<u8>, bool)> {
+        CONCLUSIONS.with(|liste| liste.borrow().clone())
     }
 
     fn config() -> Config<'static> {
@@ -6181,6 +6267,69 @@ mod tests {
         ams_sasl::decode_base64(defi.as_bytes(), place).expect("base64")
     }
 
+    /// Envoie le `client-final`, et rend le `server-final` décodé que le `334`
+    /// porte — **la session n'étant PAS encore ouverte**.
+    ///
+    /// RFC 4954 §4 : « the SMTP protocol doesn't support the SASL feature of
+    /// returning additional data with a successful outcome ». Le `v=` arrive
+    /// donc dans une continuation, et tout ce que l'ouverture pose — compte,
+    /// mécanisme, témoignage — doit attendre l'acquittement.
+    fn server_final_du_334(
+        session: &mut SmtpSession<'_, Verdict>,
+        final_client: &[u8],
+    ) -> std::vec::Vec<u8> {
+        let avant = conclusions().len();
+        let mut out = [0_u8; 2048];
+        let tour = session
+            .feed_auth(banc::en_base64(final_client).as_bytes(), &mut out)
+            .expect("client-final");
+        assert_eq!(tour.action(), Action::ReadAuthResponse);
+        assert!(!tour.peer_fault(), "une preuve juste n'est pas une faute");
+        let dit = std::string::String::from_utf8_lossy(tour.reply()).into_owned();
+        assert!(
+            dit.starts_with("334 "),
+            "le `v=` doit partir dans un 334 : {dit}"
+        );
+        let mut place = [0_u8; 256];
+        let ecrits = server_first_du_defi(&dit, &mut place);
+        assert!(!session.is_authenticated(), "ouverte avant l'acquittement");
+        assert_eq!(
+            session.mechanism(),
+            None,
+            "mécanisme posé avant l'acquittement"
+        );
+        assert_eq!(
+            session.submitter(),
+            None,
+            "compte posé avant l'acquittement"
+        );
+        assert_eq!(
+            conclusions().len(),
+            avant,
+            "témoignage avant l'acquittement"
+        );
+        let final_serveur = place.get(..ecrits).unwrap_or_default().to_vec();
+        assert!(final_serveur.starts_with(b"v="), "pas de `v=` : {dit}");
+        final_serveur
+    }
+
+    /// Envoie une ligne en réponse au `server-final`, et rend la réponse.
+    fn acquitter(session: &mut SmtpSession<'_, Verdict>, ligne: &[u8]) -> std::string::String {
+        let mut out = [0_u8; 2048];
+        let tour = session.feed_auth(ligne, &mut out).expect("acquittement");
+        assert_eq!(tour.action(), Action::Continue);
+        std::string::String::from_utf8_lossy(tour.reply()).into_owned()
+    }
+
+    /// Le `client-final`, puis la ligne vide d'un client conforme.
+    fn conclure_et_acquitter(
+        session: &mut SmtpSession<'_, Verdict>,
+        final_client: &[u8],
+    ) -> std::string::String {
+        let _ = server_final_du_334(session, final_client);
+        acquitter(session, b"")
+    }
+
     #[test]
     fn scram_ne_s_annonce_que_si_la_politique_le_sert() {
         let (_, avec) = session_chiffree(AvecScram::Complet);
@@ -6228,15 +6377,8 @@ mod tests {
             b"n=jean,r=nonceduclient",
             place.get(..ecrits).unwrap_or_default(),
         );
-        let mut out2 = [0_u8; 2048];
         assert!(
-            std::string::String::from_utf8_lossy(
-                session
-                    .feed_auth(banc::en_base64(&final_client).as_bytes(), &mut out2)
-                    .expect("client-final")
-                    .reply()
-            )
-            .starts_with("235 "),
+            conclure_et_acquitter(&mut session, &final_client).starts_with("235 "),
             "le banc doit être authentifié pour éprouver ce qui suit"
         );
 
@@ -6314,12 +6456,10 @@ mod tests {
         assert!(!server_first.is_empty(), "le premier tour a été refusé");
 
         let final_client = banc::client_final_lie(b"n=jean,r=nonceduclient", &server_first);
-        let mut out = [0_u8; 2048];
-        let tour = session
-            .feed_auth(banc::en_base64(&final_client).as_bytes(), &mut out)
-            .expect("client-final");
-        let dit = std::string::String::from_utf8_lossy(tour.reply()).into_owned();
-        assert!(dit.starts_with("235 "), "succès attendu, reçu : {dit}");
+        // **`-PLUS` SUIT LA MÊME RÈGLE** : `v=` dans un `334`, puis `235`.
+        let dit = conclure_et_acquitter(&mut session, &final_client);
+        assert_eq!(dit, "235 2.7.0 Authentication successful\r\n");
+        assert_eq!(session.mechanism(), Some(crate::Mecanisme::ScramSha256Plus));
     }
 
     #[test]
@@ -6346,12 +6486,8 @@ mod tests {
         let server_first = echange_plus(&mut session, b"n,,", "SCRAM-SHA-256");
         assert!(!server_first.is_empty(), "le premier tour a été refusé");
         let final_client = banc::client_final(b"n=jean,r=nonceduclient", &server_first);
-        let mut out = [0_u8; 2048];
-        let tour = session
-            .feed_auth(banc::en_base64(&final_client).as_bytes(), &mut out)
-            .expect("client-final");
         assert!(
-            std::string::String::from_utf8_lossy(tour.reply()).starts_with("235 "),
+            conclure_et_acquitter(&mut session, &final_client).starts_with("235 "),
             "succès attendu"
         );
         assert_eq!(session.mechanism(), Some(Mecanisme::ScramSha256));
@@ -6361,11 +6497,8 @@ mod tests {
         let (mut session, _) = session_liee(AvecScram::Complet);
         let server_first = echange_plus(&mut session, b"p=tls-exporter,,", "SCRAM-SHA-256-PLUS");
         let final_client = banc::client_final_lie(b"n=jean,r=nonceduclient", &server_first);
-        let tour = session
-            .feed_auth(banc::en_base64(&final_client).as_bytes(), &mut out)
-            .expect("client-final");
         assert!(
-            std::string::String::from_utf8_lossy(tour.reply()).starts_with("235 "),
+            conclure_et_acquitter(&mut session, &final_client).starts_with("235 "),
             "succès attendu"
         );
         assert_eq!(session.mechanism(), Some(Mecanisme::ScramSha256Plus));
@@ -6417,12 +6550,8 @@ mod tests {
         assert!(!server_first.is_empty(), "un `y,,` honnête a été refusé");
         let final_client =
             banc::client_final_avec(b"y,,", &[], b"n=jean,r=nonceduclient", &server_first);
-        let mut out = [0_u8; 2048];
-        let tour = session
-            .feed_auth(banc::en_base64(&final_client).as_bytes(), &mut out)
-            .expect("client-final");
         assert!(
-            std::string::String::from_utf8_lossy(tour.reply()).starts_with("235 "),
+            conclure_et_acquitter(&mut session, &final_client).starts_with("235 "),
             "un `y,,` honnête n'a pas abouti"
         );
     }
@@ -6479,16 +6608,31 @@ mod tests {
             "le server-first ne reprend pas le nonce du client"
         );
 
-        // ── Second tour ─────────────────────────────────────────────────────
+        // ── Second tour : le `v=` part dans un `334` ────────────────────────
+        // RFC 4954 §4 : « Should the client successfully complete the
+        // exchange, the SMTP server issues a 235 reply. (Note that the SMTP
+        // protocol doesn't support the SASL feature of returning additional
+        // data with a successful outcome.) » Cet essai exigeait l'inverse
+        // jusqu'à la 0.2.82 — un `235` portant le `v=` —, et défendait donc le
+        // défaut qui faisait échouer les clients conformes.
         let final_client = banc::client_final(b"n=jean,r=nonceduclient", server_first);
-        let mut out2 = [0_u8; 2048];
-        let tour = session
-            .feed_auth(banc::en_base64(&final_client).as_bytes(), &mut out2)
-            .expect("client-final");
-        let dit = std::string::String::from_utf8_lossy(tour.reply()).into_owned();
-        assert!(dit.starts_with("235 "), "succès attendu, reçu : {dit}");
-        // RFC 4954 §4 : le `server-final` voyage dans la réponse de succès.
-        assert!(dit.trim_end().len() > 4, "le `v=` n'est pas joint : {dit}");
+        let final_serveur = server_final_du_334(&mut session, &final_client);
+        assert!(final_serveur.starts_with(b"v="));
+
+        // ── Troisième tour : la ligne vide, et alors seulement le `235` ─────
+        let dit = acquitter(&mut session, b"");
+        assert_eq!(
+            dit, "235 2.7.0 Authentication successful\r\n",
+            "le `235` ne porte rien d'autre que son texte"
+        );
+        assert!(session.is_authenticated());
+        assert_eq!(session.submitter(), Some(&b"jean"[..]));
+        assert_eq!(session.mechanism(), Some(crate::Mecanisme::ScramSha256));
+        // **UN TÉMOIGNAGE, ET UN SEUL**, à l'acquittement.
+        assert_eq!(
+            conclusions(),
+            std::vec![(b"n=jean,r=nonceduclient".to_vec(), true)]
+        );
     }
 
     #[test]
@@ -6516,14 +6660,13 @@ mod tests {
         let ecrits = server_first_du_defi(&dit, &mut place);
         let server_first = place.get(..ecrits).expect("longueur");
         let final_client = banc::client_final(b"n=jean,r=abc", server_first);
-        let mut out3 = [0_u8; 2048];
-        let tour = session
-            .feed_auth(banc::en_base64(&final_client).as_bytes(), &mut out3)
-            .expect("client-final");
-        assert!(
-            std::string::String::from_utf8_lossy(tour.reply()).starts_with("235 "),
+        // **LA MÊME RÈGLE PAR CE CHEMIN-LÀ** : `v=` dans un `334`, puis `235`.
+        assert_eq!(
+            conclure_et_acquitter(&mut session, &final_client),
+            "235 2.7.0 Authentication successful\r\n",
             "l'échange sans réponse initiale n'a pas abouti"
         );
+        assert!(session.is_authenticated());
     }
 
     #[test]
@@ -6747,5 +6890,194 @@ mod tests {
         let mut out3 = [0_u8; 2048];
         let tour = session.handle(b"NOOP\r\n", &mut out3).expect("NOOP");
         assert!(std::string::String::from_utf8_lossy(tour.reply()).starts_with("250"));
+    }
+
+    // ── L'acquittement du `server-final` (RFC 4954 §4) ──────────────────────
+
+    /// Conduit un échange SCRAM nu jusqu'au `334` qui porte le `v=`.
+    fn jusqu_a_l_acquittement() -> SmtpSession<'static, Verdict> {
+        let (mut session, _) = session_chiffree(AvecScram::Complet);
+        let server_first = echange_plus(&mut session, b"n,,", "SCRAM-SHA-256");
+        let final_client = banc::client_final(b"n=jean,r=nonceduclient", &server_first);
+        let _ = server_final_du_334(&mut session, &final_client);
+        session
+    }
+
+    /// La session est-elle revenue à un état sain, sans être ouverte ?
+    fn saine_et_fermee(session: &mut SmtpSession<'_, Verdict>) {
+        assert!(!session.is_authenticated());
+        assert_eq!(session.mechanism(), None);
+        assert_eq!(session.submitter(), None);
+        let mut out = [0_u8; 256];
+        let tour = session.handle(b"NOOP\r\n", &mut out).expect("NOOP");
+        assert!(
+            std::string::String::from_utf8_lossy(tour.reply()).starts_with("250"),
+            "la session n'est pas revenue à un état sain"
+        );
+    }
+
+    #[test]
+    fn un_acquittement_vide_ouvre_la_session_et_temoigne_une_fois() {
+        let mut session = jusqu_a_l_acquittement();
+        // **AUCUNE COMMANDE PENDANT L'ATTENTE** : la phase est celle d'un
+        // échange SASL, et `handle` le refuse.
+        let mut out = [0_u8; 256];
+        // `.err()` et non `.map(…)` : une fermeture jamais appelée serait une
+        // région que C2 compterait à jamais découverte.
+        assert_eq!(
+            session.handle(b"NOOP\r\n", &mut out).err(),
+            Some(Error::NotInCommandPhase)
+        );
+        assert_eq!(
+            acquitter(&mut session, b""),
+            "235 2.7.0 Authentication successful\r\n"
+        );
+        assert!(session.is_authenticated());
+        assert_eq!(session.mechanism(), Some(crate::Mecanisme::ScramSha256));
+        assert_eq!(session.submitter(), Some(&b"jean"[..]));
+        assert_eq!(
+            conclusions(),
+            std::vec![(b"n=jean,r=nonceduclient".to_vec(), true)],
+            "le témoignage est perdu ou double"
+        );
+        // L'échange est clos : une seconde réponse SASL n'a plus de destinataire.
+        // `.err()` et non `.map(…)` : une fermeture jamais appelée serait une
+        // région que C2 compterait à jamais découverte.
+        assert_eq!(
+            session.feed_auth(b"", &mut out).err(),
+            Some(Error::NotInAuthExchange)
+        );
+        assert_eq!(conclusions().len(), 1, "un second témoignage");
+    }
+
+    #[test]
+    fn une_annulation_a_l_acquittement_n_ouvre_rien() {
+        // `*` annule, comme à tout autre tour (RFC 4954 §4) : `501`, sans faute
+        // du pair, et sans témoignage — une annulation n'est pas un refus.
+        let mut session = jusqu_a_l_acquittement();
+        let mut out = [0_u8; 256];
+        let tour = session.feed_auth(b"*", &mut out).expect("abandon");
+        assert_eq!(tour.reply(), b"501 5.7.0 Authentication aborted\r\n");
+        assert!(!tour.peer_fault());
+        assert!(conclusions().is_empty(), "une annulation a été témoignée");
+        saine_et_fermee(&mut session);
+    }
+
+    #[test]
+    fn un_acquittement_non_vide_est_un_echec_sans_oracle() {
+        // **LE MÊME REFUS QU'UNE PREUVE FAUSSE**, et compté comme une faute :
+        // un pair qui verrait cet échec-ci autrement saurait que sa preuve
+        // était juste.
+        let mut session = jusqu_a_l_acquittement();
+        let mut out = [0_u8; 256];
+        let tour = session.feed_auth(b"dj1yaWVu", &mut out).expect("réponse");
+        assert_eq!(
+            tour.reply(),
+            b"535 5.7.1 Authentication credentials invalid\r\n"
+        );
+        assert!(tour.peer_fault(), "l'échec doit compter au garde");
+        assert_eq!(
+            conclusions(),
+            std::vec![(b"n=jean,r=nonceduclient".to_vec(), false)],
+            "le refus doit être témoigné, une fois"
+        );
+        saine_et_fermee(&mut session);
+    }
+
+    #[test]
+    fn une_commande_a_la_place_de_l_acquittement_est_refusee() {
+        // Un client qui croit l'échange fini et enchaîne : la boucle donne sa
+        // ligne à `feed_auth`, qui la refuse — et rien ne s'ouvre.
+        let mut session = jusqu_a_l_acquittement();
+        let mut out = [0_u8; 256];
+        let tour = session
+            .feed_auth(b"MAIL FROM:<jean@example.com>", &mut out)
+            .expect("réponse");
+        assert_eq!(
+            tour.reply(),
+            b"535 5.7.1 Authentication credentials invalid\r\n"
+        );
+        assert!(tour.peer_fault());
+        saine_et_fermee(&mut session);
+    }
+
+    #[test]
+    fn la_poignee_de_main_tls_efface_un_acquittement_en_attente() {
+        // RFC 3207 §4.2 : rien ne survit à la poignée de main. **SURTOUT PAS
+        // UN `server-final` EN ATTENTE** : la réponse d'un `AUTH PLAIN` sans
+        // réponse initiale irait sinon à l'étape SCRAM restée en place, et une
+        // ligne vide ouvrirait la session.
+        let mut session = jusqu_a_l_acquittement();
+        session.on_tls_established(None);
+        let mut out = [0_u8; 2048];
+        session
+            .handle(b"EHLO client.example\r\n", &mut out)
+            .expect("EHLO");
+        let tour = session.handle(b"AUTH PLAIN\r\n", &mut out).expect("AUTH");
+        assert_eq!(tour.reply(), b"334 \r\n");
+        let tour = session.feed_auth(b"", &mut out).expect("réponse");
+        assert!(
+            std::string::String::from_utf8_lossy(tour.reply()).starts_with("535 "),
+            "une étape SCRAM a survécu à la poignée de main"
+        );
+        assert!(!session.is_authenticated());
+        assert!(conclusions().is_empty());
+    }
+
+    #[test]
+    fn un_client_conforme_verifie_le_serveur_puis_acquitte() {
+        // **L'ÉCHANGE QU'ATTEND UN CLIENT CONFORME**, rejoué de son côté : il
+        // calcule sa preuve, reçoit le `v=` dans un `334`, VÉRIFIE la signature
+        // du serveur (RFC 5802 §3 — c'est la moitié mutuelle de SCRAM), et
+        // seulement alors répond la ligne vide. Le calcul passe par `ams-sasl`,
+        // indépendamment du banc qui joue le serveur.
+        let (mut session, _) = session_chiffree(AvecScram::Complet);
+        let bare: &[u8] = b"n=jean,r=clientconforme";
+        let mut premier = std::vec::Vec::from(&b"n,,"[..]);
+        premier.extend_from_slice(bare);
+        let mut out = [0_u8; 2048];
+        let commande = std::format!("AUTH SCRAM-SHA-256 {}\r\n", banc::en_base64(&premier));
+        let tour = session.handle(commande.as_bytes(), &mut out).expect("AUTH");
+        let dit = std::string::String::from_utf8_lossy(tour.reply()).into_owned();
+        let mut place = [0_u8; 256];
+        let ecrits = server_first_du_defi(&dit, &mut place);
+        let server_first = place.get(..ecrits).expect("longueur").to_vec();
+
+        // Le client lit le sel et les tours que le serveur lui donne.
+        let champ = |nom: &[u8]| -> std::vec::Vec<u8> {
+            server_first
+                .split(|octet| *octet == b',')
+                .find_map(|morceau| morceau.strip_prefix(nom))
+                .expect("champ")
+                .to_vec()
+        };
+        let mut sel = [0_u8; 64];
+        let longueur_sel = ams_sasl::decode_base64(&champ(b"s="), &mut sel).expect("sel");
+        let tours: u32 = std::str::from_utf8(&champ(b"i="))
+            .expect("ASCII")
+            .parse()
+            .expect("tours");
+        let sale =
+            ams_sasl::derive_salted_password(SECRET, sel.get(..longueur_sel).expect("sel"), tours);
+        let mut sans_preuve = std::vec::Vec::from(&b"c=biws,r="[..]);
+        sans_preuve.extend_from_slice(&champ(b"r="));
+        let message = banc::auth_message(bare, &server_first, &sans_preuve);
+        let clef = ams_sasl::client_key(&sale);
+        let preuve = ams_sasl::client_proof(&clef, &ams_sasl::stored_key(&clef), &message);
+        let mut final_client = sans_preuve.clone();
+        final_client.extend_from_slice(b",p=");
+        final_client.extend_from_slice(banc::en_base64(&preuve).as_bytes());
+
+        let final_serveur = server_final_du_334(&mut session, &final_client);
+        let attendue = ams_sasl::server_signature(&ams_sasl::server_key(&sale), &message);
+        let mut v = std::vec::Vec::from(&b"v="[..]);
+        v.extend_from_slice(banc::en_base64(&attendue).as_bytes());
+        assert_eq!(final_serveur, v, "le client conforme rejette ce serveur");
+
+        assert_eq!(
+            acquitter(&mut session, b""),
+            "235 2.7.0 Authentication successful\r\n"
+        );
+        assert!(session.is_authenticated());
     }
 }
