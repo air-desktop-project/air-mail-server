@@ -268,7 +268,7 @@ impl BoitesConnues {
             Issue::Adresse => self.dire_le_refus(mecanisme, identite),
             Issue::Illisible => {
                 self.dire_le_refus(mecanisme, identite);
-                self.temoigner_du_refus(identite);
+                self.temoigner_du_refus(identite, pair);
             }
         }
         false
@@ -287,6 +287,11 @@ impl BoitesConnues {
     }
 }
 
+/// Le pair d'une connexion de courrier, tel que la boucle le pose — voir
+/// `ams_loop_tokio::current_peer`. `None` hors d'une connexion : rien ne
+/// s'écrit alors à l'audit.
+type Pair = Option<(ams_guard::Source, ams_loop_tokio::Porte)>;
+
 impl BoitesConnues {
     /// Note au journal d'audit qu'une session de courrier s'est ouverte pour ce
     /// compte (0.2.38) — au plus une fois par heure pour ce compte, ce
@@ -295,10 +300,8 @@ impl BoitesConnues {
     /// L'adresse et le protocole viennent de la boucle (voir
     /// `ams_loop_tokio::current_peer`) : la politique est partagée, et ne sait
     /// pas qui appelle. Hors d'une connexion, rien ne s'écrit.
-    fn temoigner_de_l_ouverture(&self, identite: &[u8], applicatif: Option<&str>) {
-        let (Some(audit), Some((source, porte))) =
-            (self.audit.as_ref(), ams_loop_tokio::current_peer())
-        else {
+    fn temoigner_de_l_ouverture(&self, identite: &[u8], applicatif: Option<&str>, pair: Pair) {
+        let (Some(audit), Some((source, porte))) = (self.audit.as_ref(), pair) else {
             return;
         };
         let Some(login) = self.compte_designe(identite) else {
@@ -322,10 +325,8 @@ impl BoitesConnues {
     /// **UN IDENTIFIANT QUI NE DÉSIGNE AUCUN COMPTE NE S'ÉCRIT PAS** : ce
     /// serait écrire ce qu'un inconnu a tapé — parfois son mot de passe, tapé
     /// dans le mauvais champ.
-    fn temoigner_du_refus(&self, identite: &[u8]) {
-        let (Some(audit), Some((source, porte))) =
-            (self.audit.as_ref(), ams_loop_tokio::current_peer())
-        else {
+    fn temoigner_du_refus(&self, identite: &[u8], pair: Pair) {
+        let (Some(audit), Some((source, porte))) = (self.audit.as_ref(), pair) else {
             return;
         };
         let Some(login) = self.compte_designe(identite) else {
@@ -334,6 +335,30 @@ impl BoitesConnues {
         audit.noter_au_plus(
             &login,
             crate::audit::Evenement::Refus {
+                porte: porte.name(),
+            },
+            Some(&crate::api::texte_de_source(source)),
+            crate::maintenant(),
+            60,
+        );
+    }
+
+    /// Note au journal d'audit l'abandon d'un échange SCRAM après une preuve
+    /// juste — au plus une fois par minute pour ce compte, ce protocole et
+    /// cette adresse, comme un refus.
+    ///
+    /// Même règle que [`Self::temoigner_du_refus`] : une identité qui ne
+    /// désigne aucun compte ne s'écrit pas.
+    fn temoigner_de_l_abandon(&self, identite: &[u8], pair: Pair) {
+        let (Some(audit), Some((source, porte))) = (self.audit.as_ref(), pair) else {
+            return;
+        };
+        let Some(login) = self.compte_designe(identite) else {
+            return;
+        };
+        audit.noter_au_plus(
+            &login,
+            crate::audit::Evenement::Abandon {
                 porte: porte.name(),
             },
             Some(&crate::api::texte_de_source(source)),
@@ -368,6 +393,16 @@ impl BoitesConnues {
     /// secret, et il est écrit sous sa forme connue ; tout autre se dit
     /// « identifiant inconnu ». Le mot de passe, jamais.
     fn dire_le_refus(&self, mecanisme: &str, identite: &[u8]) {
+        eprintln!("{}", self.texte_de_l_issue(mecanisme, identite, "refusée"));
+    }
+
+    /// La ligne que le journal du service écrit sur l'issue d'une
+    /// authentification — `quoi` est un texte FIXE du serveur (« refusée »,
+    /// « abandonnée après une preuve juste »), jamais une donnée du pair.
+    ///
+    /// Même règle que [`Self::dire_le_refus`] : l'identifiant ne s'écrit que
+    /// s'il désigne un compte.
+    fn texte_de_l_issue(&self, mecanisme: &str, identite: &[u8], quoi: &str) -> String {
         let vue = self.comptes.vue();
         let connu = vue
             .iter()
@@ -383,14 +418,46 @@ impl BoitesConnues {
             });
         match connu {
             Some((ecrit, login)) if ecrit == login => {
-                eprintln!("air-mail-server : AUTH{mecanisme} refusée pour `{login}`");
+                format!("air-mail-server : AUTH{mecanisme} {quoi} pour `{login}`")
             }
             Some((ecrit, login)) => {
-                eprintln!(
-                    "air-mail-server : AUTH{mecanisme} refusée pour `{ecrit}` (compte `{login}`)"
-                );
+                format!(
+                    "air-mail-server : AUTH{mecanisme} {quoi} pour `{ecrit}` (compte `{login}`)"
+                )
             }
-            None => eprintln!("air-mail-server : AUTH{mecanisme} refusée — identifiant inconnu"),
+            None => format!("air-mail-server : AUTH{mecanisme} {quoi} — identifiant inconnu"),
+        }
+    }
+
+    /// Le témoignage d'un échange SCRAM dont la preuve était juste, pour ce
+    /// pair — voir [`Authenticator::scram_conclu`], qui l'appelle avec le pair
+    /// de la connexion en cours. Rend la ligne du journal du service, s'il y en
+    /// a une : une ouverture n'y écrit rien, elle n'est qu'à l'audit.
+    ///
+    /// **LE PAIR EST UN ARGUMENT** pour que l'audit s'éprouve sans connexion :
+    /// la variable de tâche que la boucle pose n'est pas accessible d'ici.
+    fn conclure_scram(
+        &self,
+        bare: &[u8],
+        issue: ams_session::IssueScram,
+        pair: Pair,
+    ) -> Option<String> {
+        let mut nom = [0_u8; 128];
+        let taille = ams_sasl::desechapper(nom_du_bare(bare), &mut nom).ok()?;
+        let login = nom.get(..taille)?;
+        match issue {
+            ams_session::IssueScram::Ouverte => {
+                self.temoigner_de_l_ouverture(login, None, pair);
+                None
+            }
+            ams_session::IssueScram::Refusee => {
+                self.temoigner_du_refus(login, pair);
+                Some(self.texte_de_l_issue(" SCRAM", login, "refusée"))
+            }
+            ams_session::IssueScram::Abandonnee => {
+                self.temoigner_de_l_abandon(login, pair);
+                Some(self.texte_de_l_issue(" SCRAM", login, "abandonnée après une preuve juste"))
+            }
         }
     }
 }
@@ -440,19 +507,19 @@ impl Authenticator for BoitesConnues {
         match ouverture {
             ams_auth::Ouverture::Refusee => {
                 self.dire_le_refus("", identite);
-                self.temoigner_du_refus(identite);
+                self.temoigner_du_refus(identite, ams_loop_tokio::current_peer());
                 false
             }
             _ if !self.entre_d_ici(&comptes, "", identite) => false,
             ams_auth::Ouverture::Principal => {
-                self.temoigner_de_l_ouverture(identite, None);
+                self.temoigner_de_l_ouverture(identite, None, ams_loop_tokio::current_peer());
                 true
             }
             ams_auth::Ouverture::Applicatif(id) => {
                 if let Some(applicatifs) = self.applicatifs.as_ref() {
                     applicatifs.noter_l_usage(&id, crate::maintenant());
                 }
-                self.temoigner_de_l_ouverture(identite, Some(&id));
+                self.temoigner_de_l_ouverture(identite, Some(&id), ams_loop_tokio::current_peer());
                 true
             }
         }
@@ -563,12 +630,37 @@ impl Authenticator for BoitesConnues {
         match issue {
             None => {
                 self.dire_le_refus(" SCRAM", login);
-                self.temoigner_du_refus(login);
+                self.temoigner_du_refus(login, ams_loop_tokio::current_peer());
             }
             Some(_) if !self.entre_d_ici(&comptes, " SCRAM", login) => return None,
-            Some(_) => self.temoigner_de_l_ouverture(login, None),
+            // **PAS DE TÉMOIGNAGE ICI** : une preuve juste n'ouvre pas encore
+            // la session en SMTP, où le `server-final` attend son acquittement
+            // (RFC 4954 §4). C'est `scram_conclu` qui le dit, une fois, quelle
+            // que soit la suite : ouverture, refus ou abandon.
+            Some(_) => {}
         }
         issue
+    }
+
+    /// Le témoignage d'un échange SCRAM dont la preuve était juste : ouverture,
+    /// refus de l'acquittement, ou abandon avant lui.
+    ///
+    /// **LE MÊME NOM QUE `scram_final`** — le `client-first-bare` désechappé —,
+    /// donc le même compte au journal et à l'audit.
+    ///
+    /// **L'ABANDON A SA PROPRE ENTRÉE** (`auth.abandoned`), et non celle d'un
+    /// refus : le secret présenté était juste, et le titulaire doit pouvoir
+    /// distinguer « quelqu'un s'est trompé » de « quelqu'un a vérifié mon mot
+    /// de passe, et s'est retiré ». Regroupée à la minute comme un refus : une
+    /// rafale se voit sans écrire chaque essai.
+    fn scram_conclu(&self, bare: &[u8], issue: ams_session::IssueScram) {
+        if let Some(ligne) = self.conclure_scram(bare, issue, ams_loop_tokio::current_peer()) {
+            // `writeln!` et non `eprintln!` : appelée aussi depuis le `Drop` de la session,
+            // une écriture impossible sur stderr (EPIPE) ne doit pas paniquer — une seconde
+            // panique pendant un déroulement ferait avorter tout le serveur.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{ligne}");
+        }
     }
 
     /// Le nom du compte que cette identité désigne.
@@ -960,6 +1052,151 @@ mod tests {
         assert_eq!(
             politique.accepts_recipient(&Path::Null, true),
             RecipientVerdict::RejectPermanent
+        );
+    }
+
+    // ── Le témoignage d'une preuve SCRAM juste : trois issues ───────────────
+
+    /// Une politique qui connaît `jean` (et son adresse), avec un journal
+    /// d'audit dans un répertoire à elle.
+    fn politique_auditee(nom: &str) -> (BoitesConnues, Arc<crate::audit::Audit>) {
+        let racine =
+            std::env::temp_dir().join(format!("ams-policy-scram-{}-{nom}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&racine);
+        let audit = crate::audit::Audit::ouvrir(racine).expect("le journal s'ouvre");
+        let politique = politique(&["jean@example.com"]).avec_audit(Arc::clone(&audit));
+        (politique, audit)
+    }
+
+    /// Le pair d'une connexion SMTP, adresse de documentation (RFC 5737).
+    fn pair_smtp() -> super::Pair {
+        Some((
+            ams_guard::Source::V4([192, 0, 2, 7]),
+            ams_loop_tokio::Porte::Smtp,
+        ))
+    }
+
+    /// Attend que le fil d'écriture ait écrit `combien` entrées pour `jean`, et
+    /// les rend en texte.
+    fn entrees(audit: &crate::audit::Audit, combien: usize) -> Vec<String> {
+        for _ in 0..500 {
+            let lues = audit.lire("jean", 100);
+            if lues.len() >= combien {
+                return lues
+                    .iter()
+                    .map(|ligne| String::from_utf8(ligne.clone()).expect("UTF-8"))
+                    .collect();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("le fil d'écriture n'a pas écrit {combien} entrée(s)");
+    }
+
+    #[test]
+    fn l_ouverture_scram_s_audite_sans_ligne_au_journal() {
+        let (politique, audit) = politique_auditee("ouverte");
+        let dit = politique.conclure_scram(
+            b"n=jean,r=nonce-du-client",
+            ams_session::IssueScram::Ouverte,
+            pair_smtp(),
+        );
+        assert_eq!(
+            dit, None,
+            "une ouverture n'écrit rien au journal du service"
+        );
+        let lues = entrees(&audit, 1);
+        assert_eq!(lues.len(), 1, "{lues:?}");
+        let ligne = lues.first().expect("une entrée");
+        assert!(ligne.contains(r#""event":"session.opened""#), "{ligne}");
+        assert!(ligne.contains(r#""detail":"smtp""#), "{ligne}");
+        assert!(ligne.contains(r#""source":"192.0.2.7""#), "{ligne}");
+        // Rien de l'échange : ni nonce, ni `client-first-bare`.
+        assert!(!ligne.contains("nonce"), "{ligne}");
+    }
+
+    #[test]
+    fn le_refus_de_l_acquittement_s_audite_comme_un_refus() {
+        let (politique, audit) = politique_auditee("refusee");
+        let dit = politique.conclure_scram(
+            b"n=jean,r=nonce-du-client",
+            ams_session::IssueScram::Refusee,
+            pair_smtp(),
+        );
+        assert_eq!(
+            dit.as_deref(),
+            Some("air-mail-server : AUTH SCRAM refusée pour `jean`")
+        );
+        let lues = entrees(&audit, 1);
+        assert_eq!(lues.len(), 1, "{lues:?}");
+        let ligne = lues.first().expect("une entrée");
+        assert!(ligne.contains(r#""event":"auth.refused""#), "{ligne}");
+        assert!(ligne.contains(r#""detail":"smtp""#), "{ligne}");
+        assert!(!ligne.contains("nonce"), "{ligne}");
+    }
+
+    #[test]
+    fn l_abandon_apres_une_preuve_juste_a_sa_propre_entree() {
+        // **LE CAS QUI MANQUAIT** : `334 v=` puis `*`, ou la connexion qui
+        // tombe. Une entrée DISTINCTE d'un refus — le secret était juste.
+        let (politique, audit) = politique_auditee("abandonnee");
+        let dit = politique.conclure_scram(
+            b"n=jean@example.com,r=nonce-du-client",
+            ams_session::IssueScram::Abandonnee,
+            pair_smtp(),
+        );
+        assert_eq!(
+            dit.as_deref(),
+            Some(
+                "air-mail-server : AUTH SCRAM abandonnée après une preuve juste pour \
+                 `jean@example.com` (compte `jean`)"
+            )
+        );
+        let lues = entrees(&audit, 1);
+        assert_eq!(lues.len(), 1, "{lues:?}");
+        let ligne = lues.first().expect("une entrée");
+        assert!(ligne.contains(r#""event":"auth.abandoned""#), "{ligne}");
+        assert!(ligne.contains(r#""detail":"smtp""#), "{ligne}");
+        assert!(ligne.contains(r#""source":"192.0.2.7""#), "{ligne}");
+        assert!(!ligne.contains("nonce"), "{ligne}");
+    }
+
+    #[test]
+    fn un_nom_inconnu_ne_s_ecrit_nulle_part() {
+        // Une issue n'est dite qu'après une preuve juste, donc pour un compte ;
+        // mais si le nom ne désigne rien, rien de ce que le pair a tapé ne
+        // s'écrit — ni au journal, ni à l'audit.
+        let (politique, audit) = politique_auditee("inconnu");
+        let dit = politique.conclure_scram(
+            b"n=mot-de-passe-tape-ici,r=x",
+            ams_session::IssueScram::Abandonnee,
+            pair_smtp(),
+        );
+        assert_eq!(
+            dit.as_deref(),
+            Some(
+                "air-mail-server : AUTH SCRAM abandonnée après une preuve juste — \
+                 identifiant inconnu"
+            )
+        );
+        // Un nom mal échappé (`=` seul) ne s'écrit pas non plus.
+        assert_eq!(
+            politique.conclure_scram(
+                b"n=a=zz,r=x",
+                ams_session::IssueScram::Abandonnee,
+                pair_smtp()
+            ),
+            None
+        );
+        // Sans pair, rien à l'audit ; et l'audit de `jean` reste vide.
+        let _ = politique.conclure_scram(b"n=jean,r=x", ams_session::IssueScram::Abandonnee, None);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(audit.lire("jean", 10).is_empty());
+        assert!(audit.lire("mot-de-passe-tape-ici", 10).is_empty());
+        // Le chemin réel, hors connexion : le pair est `None`, rien ne casse.
+        ams_session::Authenticator::scram_conclu(
+            &politique,
+            b"n=jean,r=x",
+            ams_session::IssueScram::Abandonnee,
         );
     }
 }

@@ -83,6 +83,14 @@ pub enum Evenement<'a> {
         /// courrier.
         porte: &'static str,
     },
+    /// Une preuve SCRAM JUSTE n'a pas été conclue : le pair a annulé, raccroché
+    /// ou laissé passer le délai avant d'acquitter le `server-final` (SMTP,
+    /// RFC 4954 §4). Aucune session ne s'est ouverte, mais le secret a été
+    /// présenté — c'est un accès, distinct d'un refus.
+    Abandon {
+        /// `smtp`, `imap` ou `pop3`.
+        porte: &'static str,
+    },
     /// Une preuve JUSTE est venue d'une adresse que la règle du compte ne
     /// permet pas : refusée, et distincte d'un mauvais mot de passe.
     AdresseRefusee {
@@ -171,6 +179,7 @@ impl Evenement<'_> {
         match self {
             Self::SessionOuverte { .. } | Self::ConnexionCourrier { .. } => "session.opened",
             Self::Refus { .. } => "auth.refused",
+            Self::Abandon { .. } => "auth.abandoned",
             Self::AdresseRefusee { .. } => "address.refused",
             Self::AdresseObservee { .. } => "address.observed",
             Self::AppareilEnrole { .. } => "device.enrolled",
@@ -201,9 +210,9 @@ pub fn ligne(evenement: Evenement<'_>, source: Option<&str>, quand: u64) -> Vec<
                 None => "password",
             }),
         ),
-        Evenement::Refus { porte } | Evenement::ConnexionCourrier { porte, .. } => {
-            (None, Some(porte))
-        }
+        Evenement::Refus { porte }
+        | Evenement::Abandon { porte }
+        | Evenement::ConnexionCourrier { porte, .. } => (None, Some(porte)),
         Evenement::AdresseRefusee { preuve } | Evenement::AdresseObservee { preuve } => {
             (None, Some(preuve))
         }
@@ -383,7 +392,9 @@ impl Audit {
             return;
         }
         let detail = match evenement {
-            Evenement::Refus { porte } | Evenement::ConnexionCourrier { porte, .. } => porte,
+            Evenement::Refus { porte }
+            | Evenement::Abandon { porte }
+            | Evenement::ConnexionCourrier { porte, .. } => porte,
             Evenement::AdresseRefusee { preuve } | Evenement::AdresseObservee { preuve } => preuve,
             _ => "",
         };
