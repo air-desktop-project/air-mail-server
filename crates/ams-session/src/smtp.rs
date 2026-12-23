@@ -2982,6 +2982,12 @@ impl<P: Policy> Drop for SmtpSession<'_, P> {
     }
 }
 
+// Le témoin des conclusions SCRAM vit dans un fichier d'essais : un `thread_local!`
+// n'a pas sa place dans le fichier de la machine sans entrée-sortie (C1).
+#[cfg(test)]
+#[path = "smtp/tests.rs"]
+mod temoins_scram;
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3059,20 +3065,7 @@ mod tests {
         }
     }
 
-    std::thread_local! {
-        /// Ce que la session a dit à la politique de chaque échange SCRAM
-        /// conclu, dans l'ordre — le `client-first-bare` et l'issue.
-        ///
-        /// **PAR FIL**, parce que chaque essai tourne sur le sien : un registre
-        /// partagé mêlerait les conclusions d'essais parallèles.
-        static CONCLUSIONS: core::cell::RefCell<std::vec::Vec<(std::vec::Vec<u8>, crate::IssueScram)>> =
-            const { core::cell::RefCell::new(std::vec::Vec::new()) };
-    }
-
-    /// Les conclusions SCRAM dites à la politique sur ce fil, jusqu'ici.
-    fn conclusions() -> std::vec::Vec<(std::vec::Vec<u8>, crate::IssueScram)> {
-        CONCLUSIONS.with(|liste| liste.borrow().clone())
-    }
+    use super::temoins_scram::{CONCLUSIONS, conclusions};
 
     fn config() -> Config<'static> {
         Config::new(b"mail.example.com", 2, 10_485_760, Limits::DEFAULT)
