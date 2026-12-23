@@ -655,7 +655,11 @@ impl Authenticator for BoitesConnues {
     /// rafale se voit sans écrire chaque essai.
     fn scram_conclu(&self, bare: &[u8], issue: ams_session::IssueScram) {
         if let Some(ligne) = self.conclure_scram(bare, issue, ams_loop_tokio::current_peer()) {
-            eprintln!("{ligne}");
+            // `writeln!` et non `eprintln!` : appelée aussi depuis le `Drop` de la session,
+            // une écriture impossible sur stderr (EPIPE) ne doit pas paniquer — une seconde
+            // panique pendant un déroulement ferait avorter tout le serveur.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{ligne}");
         }
     }
 
