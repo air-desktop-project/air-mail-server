@@ -144,21 +144,57 @@ pub trait Authenticator {
     /// interdit de joindre le `server-final` au `235` (« the SMTP protocol
     /// doesn't support the SASL feature of returning additional data with a
     /// successful outcome »). Il part donc dans un `334`, et c'est la ligne VIDE
-    /// du client qui conclut. Entre les deux, le client peut encore annuler ou
-    /// répondre n'importe quoi. Témoigner d'une ouverture dès `scram_final`
-    /// consignerait une session qui ne s'est peut-être jamais ouverte.
+    /// du client qui conclut. Entre les deux, le client peut encore annuler,
+    /// répondre n'importe quoi, raccrocher ou se taire. Témoigner d'une
+    /// ouverture dès `scram_final` consignerait une session qui ne s'est
+    /// peut-être jamais ouverte.
     ///
-    /// La session appelle donc ceci **une fois par échange, et une seule** :
-    /// `accepte` à `true` quand la session s'ouvre réellement, à `false` quand
-    /// l'acquittement est refusé. Une annulation par `*` ne l'appelle pas — elle
-    /// suit la règle de toutes les annulations, qui ne sont pas des refus.
+    /// # UNE FOIS PAR PREUVE JUSTE, ET UNE SEULE — QUELLE QUE SOIT LA SUITE
+    ///
+    /// Une preuve juste est un ACCÈS : elle établit que le pair détient le
+    /// secret du compte, que la session s'ouvre ou non. Elle doit donc laisser
+    /// une trace, sans quoi un secret volé se vérifierait en silence (`334 v=`,
+    /// puis `*` ou une déconnexion). La session appelle ceci **exactement une
+    /// fois** pour chaque `scram_final` qui a rendu `Some`, avec l'issue :
+    ///
+    /// - [`IssueScram::Ouverte`] : la session s'ouvre réellement ;
+    /// - [`IssueScram::Refusee`] : l'acquittement est refusé (une ligne non
+    ///   vide) — une faute du pair, comptée comme telle ;
+    /// - [`IssueScram::Abandonnee`] : l'échange s'arrête sans conclusion —
+    ///   annulation `*`, connexion fermée, délai écoulé, session détruite. Ce
+    ///   n'est PAS une faute du pair : un client qui renonce fait ce que la RFC
+    ///   prévoit.
+    ///
+    /// Aucun appel quand la preuve était fausse : `scram_final` en a déjà
+    /// témoigné.
     ///
     /// `bare` est le `client-first-bare` retenu : le nom du compte s'y lit.
     ///
     /// Le défaut ne fait rien : une politique sans journal n'a rien à dire.
-    fn scram_conclu(&self, bare: &[u8], accepte: bool) {
-        let _ = (bare, accepte);
+    fn scram_conclu(&self, bare: &[u8], issue: IssueScram) {
+        let _ = (bare, issue);
     }
+}
+
+/// Ce qu'il advient d'un échange SCRAM **dont la preuve était juste** — voir
+/// [`Authenticator::scram_conclu`].
+///
+/// # POURQUOI TROIS ISSUES ET NON UN BOOLÉEN
+///
+/// Un booléen ne disait que « ouverte » ou « refusée », et l'abandon après une
+/// preuve juste n'avait pas de valeur : il ne s'appelait donc pas, et ne
+/// laissait aucune trace. Une troisième valeur, distincte du refus, le rend
+/// témoignable sans le confondre avec une faute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueScram {
+    /// La session s'est ouverte.
+    Ouverte,
+    /// L'acquittement a été refusé : le pair a répondu autre chose que la
+    /// ligne vide attendue.
+    Refusee,
+    /// L'échange s'est arrêté avant l'acquittement : annulation, fermeture,
+    /// délai, destruction de la session.
+    Abandonnee,
 }
 
 /// Ce que [`Authenticator::scram_first`] rend.
@@ -214,8 +250,8 @@ impl<T: Authenticator + ?Sized> Authenticator for &T {
         (**self).scram_final(bare, first, client_final, sortie)
     }
 
-    fn scram_conclu(&self, bare: &[u8], accepte: bool) {
-        (**self).scram_conclu(bare, accepte);
+    fn scram_conclu(&self, bare: &[u8], issue: IssueScram) {
+        (**self).scram_conclu(bare, issue);
     }
 }
 
@@ -404,31 +440,35 @@ mod tests {
     fn la_conclusion_scram_par_defaut_ne_fait_rien_et_la_reference_la_relaie() {
         // Le défaut se tait ; le relais de `&T` doit atteindre la cible, sans
         // quoi une politique passée par référence perdrait son journal.
-        fn conclure<P: Authenticator>(politique: P, accepte: bool) {
-            politique.scram_conclu(b"n=jean,r=abc", accepte);
+        fn conclure<P: Authenticator>(politique: P, issue: super::IssueScram) {
+            politique.scram_conclu(b"n=jean,r=abc", issue);
         }
         let politique = Toujours(RecipientVerdict::Accept);
-        conclure(&politique, false);
-        conclure(Toujours(RecipientVerdict::Accept), true);
+        conclure(&politique, super::IssueScram::Refusee);
+        conclure(
+            Toujours(RecipientVerdict::Accept),
+            super::IssueScram::Ouverte,
+        );
 
-        struct Compte(core::cell::Cell<u8>);
-        impl Authenticator for Compte {
-            fn scram_conclu(&self, bare: &[u8], accepte: bool) {
+        struct Issues(core::cell::RefCell<std::vec::Vec<super::IssueScram>>);
+        impl Authenticator for Issues {
+            fn scram_conclu(&self, bare: &[u8], issue: super::IssueScram) {
                 assert_eq!(bare, b"n=jean,r=abc");
-                self.0.set(
-                    self.0
-                        .get()
-                        .saturating_add(u8::from(accepte).saturating_add(1)),
-                );
+                self.0.borrow_mut().push(issue);
             }
         }
-        let compte = Compte(core::cell::Cell::new(0));
-        conclure(&compte, true);
-        conclure(&compte, false);
+        let issues = Issues(core::cell::RefCell::new(std::vec::Vec::new()));
+        conclure(&issues, super::IssueScram::Ouverte);
+        conclure(&issues, super::IssueScram::Refusee);
+        conclure(&issues, super::IssueScram::Abandonnee);
         assert_eq!(
-            compte.0.get(),
-            3,
-            "le relais de `&T` n'a pas atteint la cible"
+            issues.0.into_inner(),
+            std::vec![
+                super::IssueScram::Ouverte,
+                super::IssueScram::Refusee,
+                super::IssueScram::Abandonnee,
+            ],
+            "le relais de `&T` n'a pas atteint la cible, ou a changé l'issue"
         );
     }
 

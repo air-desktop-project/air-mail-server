@@ -153,7 +153,7 @@ pub use client::{
 pub use config::{Capabilities, Config, SenderPolicy};
 pub use error::Error;
 pub use mecanisme::Mecanisme;
-pub use policy::{Authenticator, Policy, RecipientVerdict, ScramFirst};
+pub use policy::{Authenticator, IssueScram, Policy, RecipientVerdict, ScramFirst};
 pub use recipients::{ARENA_OCTETS, RECIPIENTS_MAX, Recipients};
 pub use scram::{BARE_MAX, EtatScram, FIRST_MAX};
 pub use smtp::{

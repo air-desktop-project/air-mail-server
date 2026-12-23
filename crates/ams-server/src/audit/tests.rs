@@ -34,7 +34,7 @@ fn attendre(audit: &Audit, compte: &str, combien: usize) -> Vec<Vec<u8>> {
 #[test]
 fn chaque_evenement_s_ecrit_sur_une_ligne() {
     let source = Some("2001:db8::1");
-    let cas: [(Evenement<'_>, &str); 13] = [
+    let cas: [(Evenement<'_>, &str); 14] = [
         (
             Evenement::SessionOuverte { appareil: None },
             r#"{"at":7,"event":"session.opened","source":"2001:db8::1","device":null,"detail":"password"}"#,
@@ -48,6 +48,10 @@ fn chaque_evenement_s_ecrit_sur_une_ligne() {
         (
             Evenement::Refus { porte: "password" },
             r#"{"at":7,"event":"auth.refused","source":"2001:db8::1","device":null,"detail":"password"}"#,
+        ),
+        (
+            Evenement::Abandon { porte: "smtp" },
+            r#"{"at":7,"event":"auth.abandoned","source":"2001:db8::1","device":null,"detail":"smtp"}"#,
         ),
         (
             Evenement::AppareilEnrole {

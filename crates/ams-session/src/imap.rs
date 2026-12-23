@@ -1847,6 +1847,16 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
         if reponse.trim_ascii() == b"*" {
             // **L'ÉTAT PART AVEC L'ABANDON**, sans quoi le `client-final` d'un
             // échange abandonné serait encore recevable.
+            //
+            // **APRÈS LE `server-final` (`EtapeScram::Conclu`), CE `*` NE DÉFAIT
+            // RIEN** : `conclure_scram` a déjà ouvert la session (état
+            // `Authenticated`, mécanisme posé) et l'a témoignée comme
+            // `IssueScram::Ouverte`. Le `BAD` part, mais la session reste
+            // authentifiée — l'accès est donc consigné, et il n'y a pas
+            // d'abandon à témoigner. C'est en revanche un ÉCART DE CONFORMITÉ
+            // connu : un client qui annule là croit l'authentification
+            // échouée alors qu'elle tient. À traiter à part — ne pas le
+            // corriger ici sans revoir où IMAP ouvre la session.
             self.scram = EtapeScram::Aucune;
             return self.termine(
                 Status::Bad,
@@ -2186,7 +2196,12 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
         // IMAP, c'est la preuve juste qui l'ouvre (voir juste dessous). Le
         // témoignage vivait auparavant dans `scram_final` ; il en est sorti
         // pour que SMTP puisse le différer jusqu'à l'acquittement.
-        self.policy.scram_conclu(etat.bare(), true);
+        //
+        // **IMAP N'A DONC JAMAIS D'ABANDON À TÉMOIGNER** : la preuve juste ouvre
+        // et témoigne d'un même geste, et ce qui suit — la ligne vide, ou un
+        // `*` (voir `on_auth_response`), ou une déconnexion — ne la défait pas.
+        self.policy
+            .scram_conclu(etat.bare(), crate::IssueScram::Ouverte);
 
         // **LA SESSION EST OUVERTE DÈS QUE LA PREUVE EST JUSTE.** La ligne vide
         // qui suit est une formalité du profil SASL, et `handle` refuse toute

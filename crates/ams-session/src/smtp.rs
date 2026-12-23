@@ -116,6 +116,12 @@ enum EtapeScram {
     /// une session ouverte avant cela le serait pour un échange inachevé.
     /// L'état est gardé parce que l'ouverture a besoin du `client-first-bare`,
     /// d'où sort le nom du compte, et de la liaison, d'où sort le mécanisme.
+    ///
+    /// **ON N'EN SORT QUE PAR UN TÉMOIGNAGE.** La preuve est juste : c'est déjà
+    /// un accès. Toute sortie de cette étape passe donc par
+    /// [`crate::Authenticator::scram_conclu`] — l'ouverture et le refus dans
+    /// `acquitter_scram`, tout le reste (annulation, poignée de main TLS,
+    /// fermeture, délai, destruction) dans `abandonner_scram`.
     Acquittement(crate::scram::EtatScram),
 }
 
@@ -969,8 +975,9 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         // **ET UN ÉCHANGE SCRAM ENTAMÉ EN CLAIR TOMBE AUSSI.** Laissé derrière,
         // un `AUTH PLAIN` sans réponse initiale ouvrirait la même phase, et sa
         // réponse irait à l'étape SCRAM restée en place — un `Acquittement` y
-        // ouvrirait la session sur une ligne vide.
-        self.scram = EtapeScram::Aucune;
+        // ouvrirait la session sur une ligne vide. Une preuve juste qui attendait
+        // son acquittement est témoignée comme abandonnée.
+        self.abandonner_scram();
         self.quitter_la_transaction();
         self.phase = Phase::Greeted;
     }
@@ -2517,9 +2524,13 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         // un client qui renonce parce que l'utilisateur a ferme sa fenetre fait
         // exactement ce que la RFC prevoit. Le compter au garde punirait la
         // conformite.
+        //
+        // **APRÈS UNE PREUVE JUSTE, L'ANNULATION EST TÉMOIGNÉE** (par
+        // `abandonner_scram`), sans faute : sans cela, `334 v=` puis `*`
+        // vérifierait un secret volé sans laisser de trace.
         if response == b"*" {
             self.phase = Phase::Identified;
-            self.scram = EtapeScram::Aucune;
+            self.abandonner_scram();
             return self.simple(Code::ARGUMENT_ERROR, b"Authentication aborted", out);
         }
         // Les quatre temps décident : un mécanisme choisi sans état attend son
@@ -2676,13 +2687,18 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
     ///
     /// **UNE LIGNE VIDE, ET RIEN D'AUTRE.** C'est ce que RFC 5802 met dans la
     /// dernière réponse du client — rien —, et ce qu'un client conforme envoie.
-    /// Toute autre ligne non vide est refusée, du même refus que les autres
-    /// échecs SCRAM : un pair qui verrait cet échec-ci autrement saurait que sa
-    /// preuve était juste. L'annulation par `*` est traitée plus haut, dans
+    /// Toute autre ligne non vide est refusée, du même `535` que les autres
+    /// échecs SCRAM. Ce n'est pas pour cacher au pair que sa preuve était
+    /// juste — le `334` qui portait le `v=` le lui a déjà dit, et un `v=` ne
+    /// part que sur une preuve juste —, c'est parce qu'il n'y a qu'un texte
+    /// d'échec SMTP pour l'authentification, et qu'un échange non conclu n'en
+    /// mérite pas un autre. L'annulation par `*` est traitée plus haut, dans
     /// `feed_auth`, comme toutes les annulations.
     ///
-    /// **C'EST ICI, ET SEULEMENT ICI, QUE LA SESSION S'OUVRE**, et que la
-    /// politique en est avisée — une fois, par [`crate::Authenticator::scram_conclu`].
+    /// **C'EST ICI, ET SEULEMENT ICI, QUE LA SESSION S'OUVRE.** La politique
+    /// en est avisée par [`crate::Authenticator::scram_conclu`] — ouverture ou
+    /// refus ; l'abandon passe par `abandonner_scram`. L'étape est vidée
+    /// AVANT l'appel : rien ne peut plus la témoigner une seconde fois.
     fn acquitter_scram<'b>(
         &mut self,
         etat: crate::scram::EtatScram,
@@ -2694,7 +2710,8 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         if !response.is_empty() {
             // Compté comme un échec : `refuser_scram` sanctionne une faute du
             // pair, exactement comme une preuve fausse.
-            self.policy.scram_conclu(etat.bare(), false);
+            self.policy
+                .scram_conclu(etat.bare(), crate::IssueScram::Refusee);
             return self.refuser_scram(out);
         }
 
@@ -2712,9 +2729,33 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         // au mécanisme annoncé : `-PLUS` exige `Gs2::Liee`, et `Gs2::Liee`
         // exige `-PLUS`. Le drapeau de l'état DIT donc lequel des deux a servi.
         self.mecanisme = Some(Mecanisme::scram(etat.liee()));
-        self.policy.scram_conclu(etat.bare(), true);
+        self.policy
+            .scram_conclu(etat.bare(), crate::IssueScram::Ouverte);
         // Le même `235` que `PLAIN` : le succès n'a qu'un texte.
         self.simple(Code::AUTH_SUCCEEDED, b"Authentication successful", out)
+    }
+
+    /// Vide l'étape SCRAM et, si une preuve juste y attendait son
+    /// acquittement, en témoigne comme [`crate::IssueScram::Abandonnee`].
+    ///
+    /// # LE SEUL CHEMIN DE L'ABANDON
+    ///
+    /// Annulation `*`, poignée de main TLS, et destruction de la session —
+    /// c'est-à-dire la connexion fermée par le pair, le délai écoulé, une
+    /// erreur de la boucle ou l'arrêt du serveur : la boucle ne fait alors que
+    /// lâcher la session, et c'est `Drop` qui appelle ceci. **Aucune faute
+    /// n'est comptée** : on ne rend pas de réponse, et un client qui renonce
+    /// fait ce que la RFC prévoit.
+    ///
+    /// **L'ÉTAPE EST VIDÉE AVANT LE TÉMOIGNAGE**, par `mem::replace` : un
+    /// second appel — `*` puis la destruction — n'y trouve plus rien.
+    fn abandonner_scram(&mut self) {
+        if let EtapeScram::Acquittement(etat) =
+            core::mem::replace(&mut self.scram, EtapeScram::Aucune)
+        {
+            self.policy
+                .scram_conclu(etat.bare(), crate::IssueScram::Abandonnee);
+        }
     }
 
     /// Le refus de SCRAM — **le même quoi qu'il soit arrivé**.
@@ -2930,6 +2971,17 @@ fn est_xabout(ligne: &[u8]) -> bool {
         && matches!(ligne.get(6), None | Some(b' ' | b'\r' | b'\n'))
 }
 
+/// **UNE PREUVE JUSTE NE DISPARAÎT PAS SANS TRACE.** La boucle lâche la
+/// session quand le pair raccroche, quand le délai expire, sur une erreur ou à
+/// l'arrêt : si un `server-final` attendait alors son acquittement, l'échange
+/// est témoigné comme abandonné (voir `abandonner_scram`). Hors de ce cas,
+/// rien.
+impl<P: Policy> Drop for SmtpSession<'_, P> {
+    fn drop(&mut self) {
+        self.abandonner_scram();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3002,8 +3054,8 @@ mod tests {
             banc::server_final(self.1, bare, first, client_final, sortie)
         }
 
-        fn scram_conclu(&self, bare: &[u8], accepte: bool) {
-            CONCLUSIONS.with(|liste| liste.borrow_mut().push((bare.to_vec(), accepte)));
+        fn scram_conclu(&self, bare: &[u8], issue: crate::IssueScram) {
+            CONCLUSIONS.with(|liste| liste.borrow_mut().push((bare.to_vec(), issue)));
         }
     }
 
@@ -3013,12 +3065,12 @@ mod tests {
         ///
         /// **PAR FIL**, parce que chaque essai tourne sur le sien : un registre
         /// partagé mêlerait les conclusions d'essais parallèles.
-        static CONCLUSIONS: core::cell::RefCell<std::vec::Vec<(std::vec::Vec<u8>, bool)>> =
+        static CONCLUSIONS: core::cell::RefCell<std::vec::Vec<(std::vec::Vec<u8>, crate::IssueScram)>> =
             const { core::cell::RefCell::new(std::vec::Vec::new()) };
     }
 
     /// Les conclusions SCRAM dites à la politique sur ce fil, jusqu'ici.
-    fn conclusions() -> std::vec::Vec<(std::vec::Vec<u8>, bool)> {
+    fn conclusions() -> std::vec::Vec<(std::vec::Vec<u8>, crate::IssueScram)> {
         CONCLUSIONS.with(|liste| liste.borrow().clone())
     }
 
@@ -6631,7 +6683,10 @@ mod tests {
         // **UN TÉMOIGNAGE, ET UN SEUL**, à l'acquittement.
         assert_eq!(
             conclusions(),
-            std::vec![(b"n=jean,r=nonceduclient".to_vec(), true)]
+            std::vec![(
+                b"n=jean,r=nonceduclient".to_vec(),
+                crate::IssueScram::Ouverte
+            )]
         );
     }
 
@@ -6937,7 +6992,10 @@ mod tests {
         assert_eq!(session.submitter(), Some(&b"jean"[..]));
         assert_eq!(
             conclusions(),
-            std::vec![(b"n=jean,r=nonceduclient".to_vec(), true)],
+            std::vec![(
+                b"n=jean,r=nonceduclient".to_vec(),
+                crate::IssueScram::Ouverte
+            )],
             "le témoignage est perdu ou double"
         );
         // L'échange est clos : une seconde réponse SASL n'a plus de destinataire.
@@ -6950,24 +7008,91 @@ mod tests {
         assert_eq!(conclusions().len(), 1, "un second témoignage");
     }
 
+    /// Le seul témoignage attendu d'un échange conduit par
+    /// [`jusqu_a_l_acquittement`] : celui-ci, avec cette issue.
+    fn temoigne(issue: crate::IssueScram) -> std::vec::Vec<(std::vec::Vec<u8>, crate::IssueScram)> {
+        std::vec![(b"n=jean,r=nonceduclient".to_vec(), issue)]
+    }
+
     #[test]
-    fn une_annulation_a_l_acquittement_n_ouvre_rien() {
+    fn une_annulation_a_l_acquittement_n_ouvre_rien_mais_temoigne() {
         // `*` annule, comme à tout autre tour (RFC 4954 §4) : `501`, sans faute
-        // du pair, et sans témoignage — une annulation n'est pas un refus.
+        // du pair. **MAIS LA PREUVE ÉTAIT JUSTE** : c'était un accès, et il
+        // laisse sa trace — sans quoi `334 v=` puis `*` vérifierait un secret
+        // volé en silence.
         let mut session = jusqu_a_l_acquittement();
         let mut out = [0_u8; 256];
         let tour = session.feed_auth(b"*", &mut out).expect("abandon");
         assert_eq!(tour.reply(), b"501 5.7.0 Authentication aborted\r\n");
-        assert!(!tour.peer_fault());
-        assert!(conclusions().is_empty(), "une annulation a été témoignée");
+        assert!(!tour.peer_fault(), "une annulation n'est pas une faute");
+        assert_eq!(
+            conclusions(),
+            temoigne(crate::IssueScram::Abandonnee),
+            "l'annulation après une preuve juste doit être témoignée, une fois"
+        );
         saine_et_fermee(&mut session);
+        // La destruction qui suit n'y ajoute rien : l'étape est déjà vidée.
+        drop(session);
+        assert_eq!(conclusions(), temoigne(crate::IssueScram::Abandonnee));
     }
 
     #[test]
-    fn un_acquittement_non_vide_est_un_echec_sans_oracle() {
-        // **LE MÊME REFUS QU'UNE PREUVE FAUSSE**, et compté comme une faute :
-        // un pair qui verrait cet échec-ci autrement saurait que sa preuve
-        // était juste.
+    fn une_session_lachee_pendant_l_acquittement_temoigne_l_abandon() {
+        // Le pair raccroche, le délai expire, la boucle échoue ou le serveur
+        // s'arrête : dans tous ces cas, la boucle LÂCHE la session sans rien
+        // lui dire. C'est donc la destruction qui témoigne — une fois, comme
+        // un abandon, et sans réponse, donc sans faute.
+        let session = jusqu_a_l_acquittement();
+        assert!(conclusions().is_empty(), "témoignage avant la fin");
+        drop(session);
+        assert_eq!(
+            conclusions(),
+            temoigne(crate::IssueScram::Abandonnee),
+            "une preuve juste a disparu sans trace"
+        );
+    }
+
+    #[test]
+    fn une_session_lachee_apres_l_issue_ne_temoigne_pas_deux_fois() {
+        // Ouverte, puis lâchée : un témoignage, celui de l'ouverture.
+        let mut session = jusqu_a_l_acquittement();
+        let _ = acquitter(&mut session, b"");
+        drop(session);
+        assert_eq!(conclusions(), temoigne(crate::IssueScram::Ouverte));
+        CONCLUSIONS.with(|liste| liste.borrow_mut().clear());
+
+        // Refusée, puis lâchée : un témoignage, celui du refus.
+        let mut session = jusqu_a_l_acquittement();
+        let mut out = [0_u8; 256];
+        let _ = session.feed_auth(b"dj1yaWVu", &mut out).expect("réponse");
+        drop(session);
+        assert_eq!(conclusions(), temoigne(crate::IssueScram::Refusee));
+    }
+
+    #[test]
+    fn sans_preuve_juste_rien_n_est_temoigne_a_l_abandon() {
+        // Avant le `server-final`, il n'y a pas de preuve juste : ni `*`, ni la
+        // destruction n'ont de quoi témoigner — `scram_final` a dit le reste.
+        let (mut session, _) = session_chiffree(AvecScram::Complet);
+        let _ = echange_plus(&mut session, b"n,,", "SCRAM-SHA-256");
+        let mut out = [0_u8; 256];
+        let tour = session.feed_auth(b"*", &mut out).expect("abandon");
+        assert!(!tour.peer_fault());
+        drop(session);
+
+        let (mut session, _) = session_chiffree(AvecScram::Complet);
+        let _ = echange_plus(&mut session, b"n,,", "SCRAM-SHA-256");
+        drop(session);
+        assert!(conclusions().is_empty(), "un abandon sans preuve témoigné");
+    }
+
+    #[test]
+    fn un_acquittement_non_vide_est_un_echec_compte() {
+        // **LE MÊME `535` QU'UNE PREUVE FAUSSE**, et compté comme une faute :
+        // le pair a répondu autre chose que ce que le protocole demande. Ce
+        // n'est pas pour lui cacher que sa preuve était juste — le `334` qui
+        // portait le `v=` le lui a déjà appris —, c'est qu'il n'y a qu'un texte
+        // d'échec, et qu'un échange non conclu n'en mérite pas un autre.
         let mut session = jusqu_a_l_acquittement();
         let mut out = [0_u8; 256];
         let tour = session.feed_auth(b"dj1yaWVu", &mut out).expect("réponse");
@@ -6978,7 +7103,10 @@ mod tests {
         assert!(tour.peer_fault(), "l'échec doit compter au garde");
         assert_eq!(
             conclusions(),
-            std::vec![(b"n=jean,r=nonceduclient".to_vec(), false)],
+            std::vec![(
+                b"n=jean,r=nonceduclient".to_vec(),
+                crate::IssueScram::Refusee
+            )],
             "le refus doit être témoigné, une fois"
         );
         saine_et_fermee(&mut session);
@@ -7021,7 +7149,8 @@ mod tests {
             "une étape SCRAM a survécu à la poignée de main"
         );
         assert!(!session.is_authenticated());
-        assert!(conclusions().is_empty());
+        // **LA PREUVE JUSTE EFFACÉE EST TÉMOIGNÉE**, comme abandonnée, une fois.
+        assert_eq!(conclusions(), temoigne(crate::IssueScram::Abandonnee));
     }
 
     #[test]
