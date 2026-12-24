@@ -153,7 +153,7 @@
 </table>
 </div>
 
-<p><strong>Chaque réponse à corps annonce son type</strong> dans <code>Content-Type</code> : <code>application/json</code> pour un succès — la réponse au défi (<code>POST /v1/sessions/challenge</code>) comprise —, <code>application/problem+json</code> pour une faute. <strong>Une réponse sans corps</strong> (<code>204</code>, <code>304</code>) <strong>n'en annonce aucun</strong> ; une réponse à <code>HEAD</code> annonce celui qu'aurait le <code>GET</code>. Jusqu'en 0.2.83, la réponse au défi partait sans type, un refus d'identifiants portait <code>application/json</code>, et les <code>204</code> annonçaient un type sur une réponse vide.</p>
+<p><strong>Chaque réponse à corps annonce son type</strong> dans <code>Content-Type</code> : <code>application/json</code> pour un document de l'API — la réponse au défi (<code>POST /v1/sessions/challenge</code>) comprise — ; une partie de message ou <code>…/raw</code> porte son propre type ; <code>application/problem+json</code> pour une faute. <strong>Une réponse sans corps</strong> (<code>204</code>, <code>304</code>) <strong>n'en annonce aucun</strong> ; une réponse à <code>HEAD</code> annonce celui qu'aurait le <code>GET</code>. Jusqu'en 0.2.83, la réponse au défi partait sans type, un refus d'identifiants portait <code>application/json</code>, et les <code>204</code> annonçaient un type sur une réponse vide.</p>
 
 <p>Le type du corps est vérifié par le serveur. Il l'est <em>après</em> l'authentification pour toute ressource protégée — un <code>400</code> sur le type dirait que le chemin a été reconnu, et cette information est précisément ce que <a href="#erreurs">§4</a> protège.</p>
 
