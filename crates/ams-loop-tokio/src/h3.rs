@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use ams_api::{JSON_MEDIA_TYPE, Scope};
+use ams_api::Scope;
 use ams_guard::{Event as GuardEvent, Source};
 use ams_h3::{Http3, Reponse, Transport};
 use ams_proto_http::{Method, RequestHead, StatusCode};
@@ -233,7 +233,7 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
                         self.source,
                     );
                 }
-                (suite.status(), JSON_MEDIA_TYPE, suite.body())
+                (suite.status(), suite.media(), suite.body())
             }
             // **LA MÊME RÈGLE QU'EN HTTP/2, ET POUR LA MÊME RAISON** : deux
             // conducteurs qui n'ouvriraient pas les sessions par clef de la
@@ -274,7 +274,7 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
                         self.source,
                     );
                 }
-                (suite.status(), JSON_MEDIA_TYPE, suite.body())
+                (suite.status(), suite.media(), suite.body())
             }
             // **LA MÊME RÈGLE QU'EN HTTP/2, ET ELLE DOIT LE RESTER.** Deux
             // conducteurs qui n'appliqueraient pas la même révocation
@@ -442,6 +442,10 @@ fn composer<'o>(
     alt_svc: &[u8],
     sortie: &'o mut [u8],
 ) -> Reponse<'o> {
+    // **LE TYPE SE DÉCIDE À UN SEUL ENDROIT**, le même qu'en HTTP/2 : sans corps
+    // aucun, sinon le type déclaré, sinon celui d'un document de cette API.
+    // Voir [`ams_session::http::type_annonce`].
+    let media = ams_session::http::type_annonce(status, media, corps);
     // §8.6 de RFC 9110 : `content-length` décrit ce que le corps AURAIT, même
     // pour une réponse à `HEAD` qui n'en porte pas.
     let annonce = corps.len();
@@ -529,9 +533,8 @@ fn composer<'o>(
         false => b"application/octet-stream",
     };
     let mut reponse = Reponse::new(status, corps_rendu).avec_champ(b"content-length", longueur);
-    // **UNE RÉPONSE SANS CORPS N'ANNONCE PAS DE TYPE.** Ce champ était écrit
-    // sans condition, et un `204` d'`OPTIONS` partait donc avec un
-    // `content-type` qui ne décrivait rien.
+    // **UNE RÉPONSE SANS CORPS N'ANNONCE PAS DE TYPE** : `type_annonce` l'a
+    // déjà vidé.
     if !media.is_empty() {
         reponse = reponse.avec_champ(b"content-type", type_dit);
     }
@@ -848,6 +851,38 @@ mod tests {
             Some("default-src 'none'; sandbox")
         );
         assert_eq!(reponse.body(), b"<p>x</p>");
+    }
+
+    /// **LE TYPE SUIT LE CORPS EN HTTP/3 AUSSI** (décision du 2026-12-24).
+    ///
+    /// Ce composeur testait le type DÉCLARÉ : chaque `204` de l'application,
+    /// déclaré `application/problem+json` faute de mieux, partait avec un type
+    /// sur une réponse vide ; et un corps sans type déclaré — celui du défi —
+    /// partait sans. La règle vit dans `ams_session::http::type_annonce`, la
+    /// même pour les deux transports.
+    #[test]
+    fn le_type_suit_le_corps() {
+        let type_de = |status, media, corps| {
+            champs(status, media, b"", corps)
+                .into_iter()
+                .find(|(nom, _)| nom == "content-type")
+                .map(|(_, valeur)| valeur)
+        };
+        assert_eq!(
+            type_de(StatusCode::NO_CONTENT, "application/problem+json", b""),
+            None,
+            "un 204 n'annonce pas de type, quoi qu'on ait déclaré"
+        );
+        assert_eq!(
+            type_de(StatusCode::CREATED, "", b"{}").as_deref(),
+            Some("application/json"),
+            "un document sans type déclaré est un JSON de cette API"
+        );
+        assert_eq!(
+            type_de(StatusCode::BAD_REQUEST, "", b"{}").as_deref(),
+            Some("application/problem+json"),
+            "une faute sans type déclaré est un document de faute"
+        );
     }
 
     /// **SANS LA PLACE DE DIRE SES PROTECTIONS, UNE PARTIE NE PART PAS** ; une

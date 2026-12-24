@@ -153,6 +153,8 @@
 </table>
 </div>
 
+<p><strong>Every response with a body states its type</strong> in <code>Content-Type</code>: <code>application/json</code> for an API document — the challenge response (<code>POST /v1/sessions/challenge</code>) included —; a message part or <code>…/raw</code> carries its own type; <code>application/problem+json</code> for an error. <strong>A response without a body</strong> (<code>204</code>, <code>304</code>) <strong>states none</strong>; a response to <code>HEAD</code> states the type the <code>GET</code> would have. Up to 0.2.83, the challenge response carried no type, a refused credential exchange carried <code>application/json</code>, and <code>204</code> responses announced a type on an empty response.</p>
+
 <p>The server checks the body's type. For any protected resource it does so <em>after</em> authentication — a <code>400</code> about the content type would reveal that the path was recognised, and that is precisely the information <a href="#errors">§4</a> protects.</p>
 
 <h3 id="representations"><span class="numero">2.4</span>Representations</h3>

@@ -759,7 +759,7 @@ where
                         source,
                     );
                 }
-                (suite.status(), JSON_MEDIA_TYPE, suite.body())
+                (suite.status(), suite.media(), suite.body())
             }
             // **UNE SESSION PAR CLEF EST UNE SESSION**, et elle passe donc par
             // le même chemin de frappe et le même registre que le mot de passe.
@@ -798,7 +798,7 @@ where
                         source,
                     );
                 }
-                (suite.status(), JSON_MEDIA_TYPE, suite.body())
+                (suite.status(), suite.media(), suite.body())
             }
             // ── UN JETON D'ADMINISTRATION N'EST PAS UNE SESSION ────────────
             //
@@ -1178,9 +1178,13 @@ where
 {
     let vide = corps.is_empty() || sans_corps;
     let mut champs: std::vec::Vec<(&[u8], &[u8])> = std::vec::Vec::with_capacity(CHAMPS_MAX);
-    // **UNE RÉPONSE SANS CORPS N'ANNONCE PAS DE TYPE.** Ce champ était poussé
-    // sans condition, et un `204` d'`OPTIONS` partait donc avec un
-    // `content-type` qui ne décrivait rien.
+    // **LE TYPE SE DÉCIDE À UN SEUL ENDROIT**, pour les deux transports : sans
+    // corps aucun, sinon le type déclaré, sinon celui d'un document de cette
+    // API. Ce composeur testait le type déclaré et non le corps : chaque `204`
+    // de l'application annonçait un type sur une réponse vide, et la réponse au
+    // défi, qui n'en déclarait pas, partait sans. Voir
+    // [`ams_session::http::type_annonce`].
+    let media = ams_session::http::type_annonce(status, media, corps);
     if !media.is_empty() {
         champs.push((b"content-type", media.as_bytes()));
     }

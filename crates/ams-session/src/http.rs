@@ -187,6 +187,81 @@ pub fn champs_d_une_piece(disposition: &[u8]) -> [(&'static [u8], &[u8]); PIECE_
     ]
 }
 
+/// Le `Content-Type` qu'une réponse de cette API porte **sur le fil**, vide
+/// s'il n'en porte aucun.
+///
+/// # UN SEUL ENDROIT LE DÉCIDE, POUR LES DEUX TRANSPORTS
+///
+/// Chaque site de rendu choisissait son type, et chacun croyait que l'autre
+/// s'en chargeait. Relevé le 2026-12-24 :
+///
+/// - la réponse au défi (`POST /v1/sessions/challenge`, `201`) partait **sans
+///   type** : la session ne le posait pas, et le conducteur lit celui de la
+///   session ;
+/// - un refus d'identifiants partait avec `application/json` sur un document de
+///   faute : les conducteurs écrivaient le type d'un jeton, quel que soit le
+///   tour rendu ;
+/// - et chaque `204` de l'application — révoquer un jeton, effacer un
+///   brouillon, une boîte… — annonçait un type sur une réponse vide, parce que
+///   les composeurs testaient le TYPE déclaré et non le CORPS.
+///
+/// Les deux composeurs (HTTP/2 et HTTP/3) appellent donc cette fonction, et
+/// n'écrivent que ce qu'elle rend. La règle :
+///
+/// 1. **sans corps, aucun type** (§8.3 de RFC 9110 : le champ décrit un
+///    contenu ; §15.3.5 interdit tout contenu à un `204`, et un `304` n'en
+///    porte pas). C'est le corps qui compte, et non la méthode : un `HEAD`
+///    annonce le type de ce qu'un `GET` aurait rendu (§9.3.2) ;
+/// 2. **le type déclaré**, s'il y en a un — une partie de message porte le
+///    sien ;
+/// 3. **sinon, celui d'un document de cette API** : `application/problem+json`
+///    pour une faute (RFC 9457), `application/json` pour le reste. Un corps
+///    que personne n'a typé est un document de cette API, puisque c'est elle
+///    qui l'a écrit : c'est ce repli qui fait qu'une route nouvelle ne peut plus
+///    partir sans type.
+#[must_use]
+pub fn type_annonce<'m>(status: StatusCode, media: &'m str, corps: &[u8]) -> &'m str {
+    if corps.is_empty() {
+        return "";
+    }
+    if !media.is_empty() {
+        return media;
+    }
+    match status.class() >= 4 {
+        true => PROBLEM_MEDIA_TYPE,
+        false => JSON_MEDIA_TYPE,
+    }
+}
+
+/// Le corps d'une réponse que la session écrit, **et donc son type**.
+///
+/// # LE TYPE NE SE CHOISIT PLUS À PART
+///
+/// Chaque site écrivait ses champs à la main, `content-type` compris — et la
+/// réponse au défi l'avait oublié. Ici, un corps ne se donne qu'avec sa nature :
+/// on ne peut plus rendre un document sans dire lequel, ni annoncer un type sur
+/// une réponse vide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Corps<'o> {
+    /// Aucun corps : aucun type.
+    Aucun,
+    /// Un document JSON de cette API.
+    Json(&'o [u8]),
+    /// Un document de faute (RFC 9457).
+    Probleme(&'o [u8]),
+}
+
+impl<'o> Corps<'o> {
+    /// Les octets, et le type déclaré.
+    const fn en_octets(self) -> (&'o [u8], &'static str) {
+        match self {
+            Self::Aucun => (&[], ""),
+            Self::Json(octets) => (octets, JSON_MEDIA_TYPE),
+            Self::Probleme(octets) => (octets, PROBLEM_MEDIA_TYPE),
+        }
+    }
+}
+
 /// Ce que la session demande à l'appelant de faire ensuite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next<'o> {
@@ -336,6 +411,29 @@ pub struct Turn<'o> {
 }
 
 impl<'o> Turn<'o> {
+    /// Une réponse : son code, son corps et sa nature, ses champs propres, et
+    /// la suite.
+    ///
+    /// **C'EST LA SEULE FAÇON D'EN ÉCRIRE UNE** dans cette session : le type
+    /// vient du [`Corps`], par [`type_annonce`] — la règle même que les
+    /// composeurs appliquent sur le fil. Un site ne peut donc plus oublier le
+    /// type, ni l'annoncer sur une réponse vide.
+    fn nouveau(
+        status: StatusCode,
+        alt_svc: &'o [u8],
+        corps: Corps<'o>,
+        ajouts: &[(&'static [u8], &'o [u8])],
+        next: Next<'o>,
+    ) -> Self {
+        let (body, declare) = corps.en_octets();
+        Self {
+            status,
+            fields: champs_ordinaires(status, alt_svc, type_annonce(status, declare, body), ajouts),
+            body,
+            next,
+        }
+    }
+
     /// La même réponse, qui ne part que si la session de ce jeton est admise.
     fn pour(self, jeton: &Token<'o>) -> Self {
         Self {
@@ -740,11 +838,12 @@ impl Http {
             return Ok(refus(self.alt_svc(), Reason::BadQuery, place_de_la_reponse).pour(&jeton));
         }
 
-        Ok(Turn {
-            status: StatusCode::OK,
-            fields: champs_ordinaires(StatusCode::OK, self.alt_svc(), &[]),
-            body: &[],
-            next: Next::Serve {
+        Ok(Turn::nouveau(
+            StatusCode::OK,
+            self.alt_svc(),
+            Corps::Aucun,
+            &[],
+            Next::Serve {
                 resource: resolu.resource,
                 method: resolu.method,
                 account: jeton.login,
@@ -754,7 +853,7 @@ impl Http {
                 query: requete,
                 owner: resolu.owner,
             },
-        })
+        ))
     }
 
     /// Émet un défi pour ce couple compte-appareil.
@@ -814,21 +913,26 @@ impl Http {
             ams_api::CHALLENGE_VIE_SECONDES,
             sortie,
         ) {
-            Ok(ecrit) => Ok(Turn {
-                status: StatusCode::CREATED,
-                fields: champs_ordinaires(StatusCode::CREATED, self.alt_svc(), &[]),
-                body: ecrit,
-                next: Next::Respond,
-            }),
+            // **LE DÉFI EST UN DOCUMENT JSON, ET IL LE DIT.** Ce tour partait
+            // sans `content-type` : il était le seul `201` à corps que la
+            // session écrivait sans le poser, et le conducteur lit le type ici.
+            Ok(ecrit) => Ok(Turn::nouveau(
+                StatusCode::CREATED,
+                self.alt_svc(),
+                Corps::Json(ecrit),
+                &[],
+                Next::Respond,
+            )),
             // **LE MÊME TRAITEMENT QUE POUR UN JETON QU'ON NE SAIT PAS ÉCRIRE** :
             // le tampon ne suffit pas, c'est notre faute, et l'on ne peut même
             // plus écrire dans ce tampon le document qui le dirait.
-            Err(_) => Ok(Turn {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                fields: champs_ordinaires(StatusCode::INTERNAL_SERVER_ERROR, self.alt_svc(), &[]),
-                body: &[],
-                next: Next::Respond,
-            }),
+            Err(_) => Ok(Turn::nouveau(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                self.alt_svc(),
+                Corps::Aucun,
+                &[],
+                Next::Respond,
+            )),
         }
     }
 
@@ -863,18 +967,19 @@ impl Http {
             Ok(lu) => lu,
             Err(faute) => return Err((faute.reason(), sortie)),
         };
-        Ok(Turn {
-            status: StatusCode::OK,
-            fields: champs_ordinaires(StatusCode::OK, self.alt_svc(), &[]),
-            body: &[],
-            next: Next::CheckDevice {
+        Ok(Turn::nouveau(
+            StatusCode::OK,
+            self.alt_svc(),
+            Corps::Aucun,
+            &[],
+            Next::CheckDevice {
                 account: lu.login,
                 device: lu.device,
                 issued_at_ms: lu.issued_at_ms,
                 challenge: demande.challenge,
                 signature: demande.signature,
             },
-        })
+        ))
     }
 
     /// Combien de temps un jeton qu'on émet vaudra, en microsecondes.
@@ -952,24 +1057,22 @@ impl Http {
             json.finish()
         })();
         match ecrit {
-            Ok(corps) => Turn {
-                status: StatusCode::CREATED,
-                fields: champs_ordinaires(
-                    StatusCode::CREATED,
-                    self.alt_svc(),
-                    &[(EN_TETE_TYPE, JSON_MEDIA_TYPE.as_bytes())],
-                ),
-                body: corps,
-                next: Next::Respond,
-            },
+            Ok(corps) => Turn::nouveau(
+                StatusCode::CREATED,
+                self.alt_svc(),
+                Corps::Json(corps),
+                &[],
+                Next::Respond,
+            ),
             // Le tampon ne suffit pas : c'est notre faute, et l'on ne peut même
             // plus écrire le document qui le dirait dans le même tampon.
-            Err(_) => Turn {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                fields: champs_ordinaires(StatusCode::INTERNAL_SERVER_ERROR, self.alt_svc(), &[]),
-                body: &[],
-                next: Next::Respond,
-            },
+            Err(_) => Turn::nouveau(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                self.alt_svc(),
+                Corps::Aucun,
+                &[],
+                Next::Respond,
+            ),
         }
     }
 }
@@ -1256,18 +1359,19 @@ fn enroler_un_appareil<'o>(
         Ok(lue) => lue,
         Err(_) => return Err((Reason::BadToken, sortie)),
     };
-    Ok(Turn {
-        status: StatusCode::OK,
-        fields: champs_ordinaires(StatusCode::OK, alt_svc, &[]),
-        body: &[],
-        next: Next::Enrol {
+    Ok(Turn::nouveau(
+        StatusCode::OK,
+        alt_svc,
+        Corps::Aucun,
+        &[],
+        Next::Enrol {
             account: lue.login,
             public_key,
             name,
             invitation,
             attestation,
         },
-    })
+    ))
 }
 
 /// Lit un corps d'enrôlement.
@@ -1344,12 +1448,13 @@ fn echanger_un_jeton<'o>(
     sortie: &'o mut [u8],
 ) -> Result<Turn<'o>, (Reason, &'o mut [u8])> {
     match lire_des_identifiants(corps) {
-        Some((login, password)) => Ok(Turn {
-            status: StatusCode::OK,
-            fields: champs_ordinaires(StatusCode::OK, alt_svc, &[]),
-            body: &[],
-            next: Next::CheckCredentials { login, password },
-        }),
+        Some((login, password)) => Ok(Turn::nouveau(
+            StatusCode::OK,
+            alt_svc,
+            Corps::Aucun,
+            &[],
+            Next::CheckCredentials { login, password },
+        )),
         // **LE MÊME REFUS QU'UN MAUVAIS MOT DE PASSE** : un corps mal formé et un
         // compte inconnu se répondent pareil, sans quoi la forme de la réponse
         // dirait laquelle des deux choses on a réussie.
@@ -1402,9 +1507,13 @@ fn lire_des_identifiants(corps: &[u8]) -> Option<(&str, &[u8])> {
 ///
 /// Pas de `server` : nommer le logiciel et sa version à qui demande, c'est
 /// répondre à la première question de tout balayage.
+///
+/// **LE TYPE VIENT EN PREMIER, ET IL NE VIENT QUE D'ICI** : `media` est ce que
+/// [`type_annonce`] a décidé, vide pour une réponse sans corps.
 fn champs_ordinaires<'o>(
     status: StatusCode,
     alt_svc: &'o [u8],
+    media: &'static str,
     ajouts: &[(&'static [u8], &'o [u8])],
 ) -> [Option<(&'static [u8], &'o [u8])>; FIELDS_MAX] {
     let mut champs = [None; FIELDS_MAX];
@@ -1418,6 +1527,7 @@ fn champs_ordinaires<'o>(
     let voulus = champs_de_toute_reponse(status, alt_svc)
         .into_iter()
         .flatten()
+        .chain((!media.is_empty()).then_some((EN_TETE_TYPE, media.as_bytes())))
         .chain(ajouts.iter().copied());
     for (place, champ) in champs.iter_mut().zip(voulus) {
         *place = Some(champ);
@@ -1447,30 +1557,21 @@ fn le_document<'o>(alt_svc: &'o [u8], tete: &RequestHead<'_>, sortie: &'o mut [u
     // enverrait une liste n'obtiendra qu'un document entier — jamais une
     // réponse fausse.
     if tete.field(EN_TETE_SI_AUCUN) == Some(OPENAPI_ETAG) {
-        return Turn {
-            status: StatusCode::NOT_MODIFIED,
-            fields: champs_ordinaires(
-                StatusCode::NOT_MODIFIED,
-                alt_svc,
-                &[(EN_TETE_ETAG, OPENAPI_ETAG)],
-            ),
-            body: &[],
-            next: Next::Respond,
-        };
-    }
-    Turn {
-        status: StatusCode::OK,
-        fields: champs_ordinaires(
-            StatusCode::OK,
+        return Turn::nouveau(
+            StatusCode::NOT_MODIFIED,
             alt_svc,
-            &[
-                (EN_TETE_TYPE, JSON_MEDIA_TYPE.as_bytes()),
-                (EN_TETE_ETAG, OPENAPI_ETAG),
-            ],
-        ),
-        body: OPENAPI.as_bytes(),
-        next: Next::Respond,
+            Corps::Aucun,
+            &[(EN_TETE_ETAG, OPENAPI_ETAG)],
+            Next::Respond,
+        );
     }
+    Turn::nouveau(
+        StatusCode::OK,
+        alt_svc,
+        Corps::Json(OPENAPI.as_bytes()),
+        &[(EN_TETE_ETAG, OPENAPI_ETAG)],
+        Next::Respond,
+    )
 }
 
 /// Le refus d'une méthode, **avec son `Allow`**.
@@ -1495,28 +1596,23 @@ fn methode_refusee<'o>(
     let (place_de_l_allow, place_du_document) = couper(sortie, ams_api::ALLOW_OCTETS_MAX);
     let permises = resource.allow(place_de_l_allow);
     match problem(Reason::MethodNotAllowed, place_du_document) {
-        Ok(corps) => Turn {
+        Ok(corps) => Turn::nouveau(
             status,
-            fields: champs_ordinaires(
-                status,
-                alt_svc,
-                &[
-                    (EN_TETE_TYPE, PROBLEM_MEDIA_TYPE.as_bytes()),
-                    (EN_TETE_ALLOW, permises),
-                ],
-            ),
-            body: corps,
-            next: Next::Respond,
-        },
+            alt_svc,
+            Corps::Probleme(corps),
+            &[(EN_TETE_ALLOW, permises)],
+            Next::Respond,
+        ),
         // Le tampon ne suffit pas pour dire la faute : le code et l'`Allow`
         // partent seuls. C'est le même repli que `refus`, et il garde ce qui
         // tient dans un en-tête.
-        Err(_) => Turn {
+        Err(_) => Turn::nouveau(
             status,
-            fields: champs_ordinaires(status, alt_svc, &[(EN_TETE_ALLOW, permises)]),
-            body: &[],
-            next: Next::Respond,
-        },
+            alt_svc,
+            Corps::Aucun,
+            &[(EN_TETE_ALLOW, permises)],
+            Next::Respond,
+        ),
     }
 }
 
@@ -1552,16 +1648,13 @@ fn methodes_servies<'o>(
 ) -> Turn<'o> {
     let (place_de_l_allow, _) = couper(sortie, ams_api::ALLOW_OCTETS_MAX);
     let permises = resource.allow(place_de_l_allow);
-    Turn {
-        status: StatusCode::NO_CONTENT,
-        fields: champs_ordinaires(
-            StatusCode::NO_CONTENT,
-            alt_svc,
-            &[(EN_TETE_ALLOW, permises)],
-        ),
-        body: &[],
-        next: Next::Respond,
-    }
+    Turn::nouveau(
+        StatusCode::NO_CONTENT,
+        alt_svc,
+        Corps::Aucun,
+        &[(EN_TETE_ALLOW, permises)],
+        Next::Respond,
+    )
 }
 
 /// La réponse qui va avec une faute.
@@ -1571,24 +1664,16 @@ fn refus<'o>(alt_svc: &'o [u8], raison: Reason, sortie: &'o mut [u8]) -> Turn<'o
     // ce que toute réponse porte, et l'ajouter une seconde fois donnerait deux
     // fois le même champ à un client qui n'en attend qu'un.
     match problem(raison, sortie) {
-        Ok(corps) => Turn {
-            status,
-            fields: champs_ordinaires(
-                status,
-                alt_svc,
-                &[(EN_TETE_TYPE, PROBLEM_MEDIA_TYPE.as_bytes())],
-            ),
-            body: corps,
-            next: Next::Respond,
-        },
+        Ok(corps) => Turn::nouveau(status, alt_svc, Corps::Probleme(corps), &[], Next::Respond),
         // Le tampon ne suffit même pas pour dire la faute : on rend le code seul,
         // ce qui reste vrai.
-        Err(_) => Turn {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            fields: champs_ordinaires(StatusCode::INTERNAL_SERVER_ERROR, alt_svc, &[]),
-            body: &[],
-            next: Next::Respond,
-        },
+        Err(_) => Turn::nouveau(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            alt_svc,
+            Corps::Aucun,
+            &[],
+            Next::Respond,
+        ),
     }
 }
 
@@ -1596,3 +1681,6 @@ pub mod render;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod essais_du_type;
