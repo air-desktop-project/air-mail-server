@@ -380,7 +380,10 @@ async fn ecoute_avec(
         ams_api::Key::new(b"une clef de trente-deux octets!!").expect("trente-deux octets"),
         3_600 * 1_000_000,
     )
-    .expect("une durée licite");
+    .expect("une durée licite")
+    // **UN DOMAINE, POUR QUE LE DÉFI S'ÉMETTE** : sans lui, `POST
+    // /v1/sessions/challenge` rend `501`, et l'essai du type n'aurait rien à lire.
+    .avec_domaine(b"localhost");
     let guard = Arc::new(ams_loop_tokio::SharedGuard::new(64, seuils));
     let tache = tokio::spawn(async move {
         let _ = ams_loop_tokio::http::serve_http(
@@ -774,6 +777,234 @@ async fn un_jeton_n_apprend_rien_des_ressources_hors_de_sa_portee() {
     assert!(
         texte.contains(r#""status":405"#),
         "un lecteur légitime doit apprendre que le verbe ne va pas : {texte}"
+    );
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
+
+/// Ce qu'une réponse HTTP/2 a mis sur le fil : son statut, ses champs décodés, et
+/// son corps.
+struct Reponse {
+    /// Le statut.
+    statut: u16,
+    /// Les champs, nom et valeur, pseudo-champs compris.
+    champs: Vec<(String, String)>,
+    /// Le corps, `DATA` mis bout à bout.
+    corps: Vec<u8>,
+}
+
+impl Reponse {
+    /// La valeur de ce champ, s'il y est.
+    fn champ(&self, nom: &str) -> Option<&str> {
+        self.champs
+            .iter()
+            .find(|(vu, _)| vu == nom)
+            .map(|(_, valeur)| valeur.as_str())
+    }
+}
+
+/// Lit la prochaine réponse ENTIÈRE d'une connexion : ses en-têtes, **décodés**,
+/// puis ses `DATA` jusqu'à `END_STREAM`.
+///
+/// # L'AUTORÉFÉRENCE, ET POURQUOI ELLE EST ACCEPTABLE ICI
+///
+/// L'en-tête de ce fichier dit pourquoi les essais d'à côté ne lisent que les
+/// corps : le seul décodeur HPACK à portée est le nôtre. Cet essai-ci l'emploie
+/// quand même, parce que ce qu'il vérifie n'est pas le codage mais la PRÉSENCE
+/// d'un champ : un `content-type` absent ne se fabrique pas au décodage. Le
+/// décodeur est gardé d'une réponse à l'autre — la table dynamique est celle de
+/// la connexion.
+async fn lire_une_reponse<S>(
+    flux: &mut S,
+    tampon: &mut Vec<u8>,
+    decodeur: &mut ams_proto_h2::hpack::Decoder,
+) -> Option<Reponse>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut reponse: Option<Reponse> = None;
+    let mut morceau = [0_u8; 4096];
+    loop {
+        while let Some(tete) = tampon.get(..9) {
+            let longueur = usize::from(tete[0])
+                .saturating_mul(65_536)
+                .saturating_add(usize::from(tete[1]).saturating_mul(256))
+                .saturating_add(usize::from(tete[2]));
+            let (sorte, drapeaux) = (tete[3], tete[4]);
+            let fin = longueur.saturating_add(9);
+            if tampon.len() < fin {
+                break;
+            }
+            let charge: Vec<u8> = tampon.drain(..fin).skip(9).collect();
+            let fin_de_flux = drapeaux & 0x01 != 0;
+            match sorte {
+                // `HEADERS` : ce serveur n'emploie ni remplissage ni priorité, et
+                // sa tête tient dans un cadre (`END_HEADERS`).
+                0x01 => {
+                    assert_eq!(drapeaux & 0x04, 0x04, "une tête en un seul cadre");
+                    decodeur.begin_block();
+                    let mut champs = Vec::new();
+                    let mut lu = 0_usize;
+                    let mut place = [0_u8; 4096];
+                    while let Some(decode) = decodeur
+                        .next(charge.get(lu..).unwrap_or_default(), &mut place)
+                        .expect("un bloc HPACK lisible")
+                    {
+                        champs.push((
+                            String::from_utf8_lossy(decode.field.name).into_owned(),
+                            String::from_utf8_lossy(decode.field.value).into_owned(),
+                        ));
+                        lu = lu.saturating_add(decode.read);
+                    }
+                    let statut = champs
+                        .iter()
+                        .find(|(nom, _)| nom == ":status")
+                        .and_then(|(_, valeur)| valeur.parse().ok())
+                        .expect("un statut");
+                    let lue = Reponse {
+                        statut,
+                        champs,
+                        corps: Vec::new(),
+                    };
+                    if fin_de_flux {
+                        return Some(lue);
+                    }
+                    reponse = Some(lue);
+                }
+                0x00 => {
+                    let mut lue = reponse.take().expect("des DATA après une tête");
+                    lue.corps.extend_from_slice(&charge);
+                    if fin_de_flux {
+                        return Some(lue);
+                    }
+                    reponse = Some(lue);
+                }
+                // `SETTINGS`, `WINDOW_UPDATE`, `PING`… : rien à lire ici.
+                _ => {}
+            }
+        }
+        let lus = flux.read(&mut morceau).await.ok()?;
+        if lus == 0 {
+            return None;
+        }
+        tampon.extend_from_slice(morceau.get(..lus)?);
+    }
+}
+
+/// **LE `Content-Type` SUR LE FIL, FAMILLE PAR FAMILLE** (décision du
+/// 2026-12-24).
+///
+/// Quatre réponses, sur une même connexion HTTP/2 :
+///
+/// 1. le DÉFI (`POST /v1/sessions/challenge`, `201`) — il partait SANS type, et
+///    c'est le défaut qui a ouvert ce chantier ;
+/// 2. un refus d'identifiants (`401`) — il partait en `application/json` sur un
+///    document de faute ;
+/// 3. un jeton émis (`201`) — `application/json` ;
+/// 4. la révocation du jeton (`DELETE /v1/tokens/current`, `204`) — elle
+///    annonçait `application/problem+json` sur une réponse vide.
+#[tokio::test]
+async fn chaque_famille_de_reponse_porte_son_type_sur_le_fil() {
+    let repertoire = std::env::temp_dir().join(format!("ams-http-type-{}", std::process::id()));
+    std::fs::create_dir_all(&repertoire).expect("répertoire temporaire");
+    let Some((cert, cle)) = certificat_pem(&repertoire) else {
+        let _ = std::fs::remove_dir_all(&repertoire);
+        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer de certificat.");
+        return;
+    };
+    let (adresse, arret, tache) = ecoute(&cert, &cle).await;
+
+    let connecteur = tokio_rustls::TlsConnector::from(client_tls(&[b"h2"]));
+    let brut = tokio::net::TcpStream::connect(adresse)
+        .await
+        .expect("connexion");
+    let nom = rustls::pki_types::ServerName::try_from("localhost").expect("un nom");
+    let mut flux = connecteur
+        .connect(nom, brut)
+        .await
+        .expect("poignée de main");
+    let mut tampon = Vec::new();
+    let mut decodeur = ams_proto_h2::hpack::Decoder::new();
+
+    // 1. Le défi.
+    let mut sortie = Vec::from(PREAMBULE);
+    sortie.extend_from_slice(&entete(0, 0x04, 0x00, 0));
+    sortie.extend_from_slice(&requete(
+        1,
+        b"POST",
+        b"/v1/sessions/challenge",
+        None,
+        br#"{"login":"marc","deviceId":"appareil"}"#,
+    ));
+    flux.write_all(&sortie).await.expect("écriture");
+    let defi = lire_une_reponse(&mut flux, &mut tampon, &mut decodeur)
+        .await
+        .expect("une réponse");
+    assert_eq!(
+        defi.statut,
+        201,
+        "{:?}",
+        String::from_utf8_lossy(&defi.corps)
+    );
+    assert_eq!(defi.champ("content-type"), Some("application/json"));
+    assert!(!defi.corps.is_empty());
+
+    // 2. Un refus d'identifiants.
+    let suite = requete(
+        3,
+        b"POST",
+        b"/v1/tokens",
+        None,
+        br#"{"login":"marc","password":"faux"}"#,
+    );
+    flux.write_all(&suite).await.expect("écriture");
+    let refus = lire_une_reponse(&mut flux, &mut tampon, &mut decodeur)
+        .await
+        .expect("une réponse");
+    assert_eq!(refus.statut, 401);
+    assert_eq!(
+        refus.champ("content-type"),
+        Some("application/problem+json")
+    );
+
+    // 3. Un jeton émis.
+    let suite = requete(
+        5,
+        b"POST",
+        b"/v1/tokens",
+        None,
+        br#"{"login":"marc","password":"secret"}"#,
+    );
+    flux.write_all(&suite).await.expect("écriture");
+    let emis = lire_une_reponse(&mut flux, &mut tampon, &mut decodeur)
+        .await
+        .expect("une réponse");
+    assert_eq!(emis.statut, 201);
+    assert_eq!(emis.champ("content-type"), Some("application/json"));
+    let texte = String::from_utf8(emis.corps).expect("de l'UTF-8");
+    let debut = texte.find(':').expect("un premier champ").saturating_add(2);
+    let fin = texte
+        .get(debut..)
+        .and_then(|reste| reste.find('"'))
+        .expect("une fin de chaîne")
+        .saturating_add(debut);
+    let jeton = texte[debut..fin].to_string();
+
+    // 4. La révocation : `204`, aucun corps, aucun type.
+    let suite = requete(7, b"DELETE", b"/v1/tokens/current", Some(&jeton), &[]);
+    flux.write_all(&suite).await.expect("écriture");
+    let vide = lire_une_reponse(&mut flux, &mut tampon, &mut decodeur)
+        .await
+        .expect("une réponse");
+    assert_eq!(vide.statut, 204);
+    assert!(vide.corps.is_empty());
+    assert_eq!(
+        vide.champ("content-type"),
+        None,
+        "une réponse sans corps n'annonce pas de type : {:?}",
+        vide.champs
     );
 
     let _ = arret.send(());
