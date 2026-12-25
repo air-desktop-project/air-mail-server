@@ -133,6 +133,51 @@ impl<'a> SequenceSet<'a> {
         self.ranges(star)
             .any(|(bas, haut)| number >= bas && number <= haut)
     }
+
+    /// Ce numéro fait-il partie de l'ensemble, **et jusqu'où la réponse
+    /// vaut-elle** ?
+    ///
+    /// Rend `(designe, jusqu_a)` : tout numéro de `number` à `jusqu_a`, bornes
+    /// comprises, reçoit la même réponse que `number`. `jusqu_a >= number`.
+    ///
+    /// # POURQUOI CETTE QUESTION, ET NON SEULEMENT [`SequenceSet::contains`]
+    ///
+    /// Qui parcourt une boîte en croissant demande `contains` à chaque message,
+    /// et chaque question relit TOUT l'ensemble : c'est `exists × éléments`.
+    /// Mesuré le 2026-12-25 sur cent mille messages et huit cents intervalles
+    /// disjoints (3905 octets) : neuf dixièmes de seconde par `UID FETCH`, en
+    /// construction optimisée. Cette question-ci, posée une fois, répond pour
+    /// toute une plage — un intervalle entier, ou tout le trou jusqu'au
+    /// suivant —, si bien qu'un parcours croissant ne relit l'ensemble qu'à
+    /// chaque frontière : au plus deux fois par élément, et non plus une fois
+    /// par message.
+    ///
+    /// # POURQUOI LA RÉPONSE EST JUSTE, intervalles non ordonnés compris
+    ///
+    /// Désigné : chaque intervalle qui contient `number` couvre `number..=haut`,
+    /// et l'on garde le plus long. Non désigné : aucun intervalle ne contient
+    /// `number`, donc tout intervalle qui toucherait `number..prochain`
+    /// commencerait APRÈS `number` — et l'on s'arrête juste avant le premier
+    /// de ceux-là.
+    #[must_use]
+    pub fn contains_until(&self, number: u32, star: u32) -> (bool, u32) {
+        let mut dedans: Option<u32> = None;
+        let mut prochain: Option<u32> = None;
+        for (bas, haut) in self.ranges(star) {
+            if bas <= number && number <= haut {
+                dedans = Some(dedans.map_or(haut, |plus_loin| plus_loin.max(haut)));
+            } else if bas > number {
+                prochain = Some(prochain.map_or(bas, |plus_pres| plus_pres.min(bas)));
+            }
+        }
+        match (dedans, prochain) {
+            (Some(jusqu_a), _) => (true, jusqu_a),
+            // `bas > number`, donc la soustraction ne descend pas sous `number`.
+            (None, Some(bas)) => (false, bas.saturating_sub(1)),
+            // Aucun intervalle au-delà : la réponse vaut jusqu'au bout.
+            (None, None) => (false, u32::MAX),
+        }
+    }
 }
 
 /// Les intervalles d'un ensemble, `(bas, haut)` inclus, `bas <= haut`.

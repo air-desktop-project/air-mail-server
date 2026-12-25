@@ -73,6 +73,60 @@ fn l_appartenance_suit_les_intervalles() {
     }
 }
 
+/// **`contains_until` dit la même chose que `contains`, sur toute la plage
+/// qu'il annonce** — intervalles à l'envers, chevauchants, étoile comprise.
+///
+/// C'est la propriété dont dépend un parcours qui ne relit l'ensemble qu'aux
+/// frontières : une plage annoncée trop longue ferait désigner (ou épargner)
+/// des messages que le client n'a pas nommés.
+#[test]
+fn contains_until_ne_dit_jamais_autre_chose_que_contains() {
+    for (texte, star) in [
+        (&b"1:5,8,10:*"[..], 20_u32),
+        (b"12:9,3,7:4,15", 30),
+        (b"5:10,8:12,20", 25),
+        (b"*", 9),
+        (b"1:*", 0),
+        (b"3,1,2", 5),
+        (b"$", 10),
+    ] {
+        let ensemble = SequenceSet::parse(texte, &BORNES).expect("lisible");
+        for depart in 0..=star.saturating_add(3) {
+            let (designe, jusqu_a) = ensemble.contains_until(depart, star);
+            assert!(jusqu_a >= depart, "{texte:?} {depart}");
+            assert_eq!(
+                designe,
+                ensemble.contains(depart, star),
+                "{texte:?} {depart}"
+            );
+            let fin = jusqu_a.min(star.saturating_add(3));
+            for numero in depart..=fin {
+                assert_eq!(
+                    ensemble.contains(numero, star),
+                    designe,
+                    "{texte:?} : {depart} annonce {designe} jusqu'à {jusqu_a}, faux en {numero}"
+                );
+            }
+            // LA PLAGE N'EST PAS TOUJOURS LA PLUS LONGUE : `3` et `4:7` se
+            // touchent sans se fondre, et la réponse en 3 s'arrête à 3. C'est
+            // un coût — une relecture de plus —, jamais une erreur.
+        }
+    }
+}
+
+/// Les extrémités de l'espace des numéros : un intervalle qui COMMENCE au plus
+/// grand numéro n'est pas « rien au-delà ».
+#[test]
+fn contains_until_tient_aux_bornes_de_l_espace() {
+    let max = u32::MAX;
+    let haut = SequenceSet::parse(b"4294967295", &BORNES).expect("lisible");
+    assert_eq!(haut.contains_until(1, max), (false, max - 1));
+    assert_eq!(haut.contains_until(max, max), (true, max));
+    let bas = SequenceSet::parse(b"1:3", &BORNES).expect("lisible");
+    assert_eq!(bas.contains_until(4, max), (false, max));
+    assert_eq!(bas.contains_until(2, max), (true, 3));
+}
+
 // ── CE QU'ON REFUSE ─────────────────────────────────────────────────────────
 
 /// **Zéro n'est pas « le premier message »**, c'est une écriture qu'on refuse.

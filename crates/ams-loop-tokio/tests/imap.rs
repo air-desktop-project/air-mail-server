@@ -1083,6 +1083,70 @@ async fn uid_fetch_traverse_la_socket() {
     );
 }
 
+/// Un ensemble de numéros valide de `octets` octets exactement : `1`, des UID
+/// à six chiffres espacés de deux, et une plage finale qui ajuste le compte.
+/// Environ cinq cent quatre-vingts éléments pour 4096 octets, sous la borne du
+/// nombre d'éléments : c'est la LONGUEUR qui décide.
+fn ensemble_de(octets: usize) -> std::vec::Vec<u8> {
+    let mut texte = std::vec::Vec::from(&b"1"[..]);
+    let mut uid = 100_001_u32;
+    while octets.saturating_sub(texte.len()) > 22 {
+        texte.extend_from_slice(std::format!(",{uid}").as_bytes());
+        uid = uid.saturating_add(2);
+    }
+    let reste = octets.saturating_sub(texte.len()).saturating_sub(12);
+    texte.extend_from_slice(b",4000000000:1");
+    texte.resize(texte.len().saturating_add(reste.saturating_sub(1)), b'0');
+    assert_eq!(texte.len(), octets, "ensemble mal ajusté");
+    texte
+}
+
+/// **UN ENSEMBLE DE 4096 OCTETS TRAVERSE TOUTE LA CHAÎNE** — le découpeur de
+/// lignes, la boucle, la session —, et celui de 4097 reçoit le refus de la
+/// SESSION, `NO [CANNOT]`, et non la fermeture qu'un découpeur trop étroit
+/// aurait imposée. Décision du 2026-12-25 : la moitié des 8192 octets que
+/// RFC 9051 §4 recommande pour une ligne de commande.
+#[tokio::test]
+async fn un_ensemble_de_4096_octets_traverse_la_socket() {
+    let Some(materiel) = materiel("imap-ensemble-4096") else {
+        return;
+    };
+    let mut lecteur = authentifiee(&materiel).await;
+    lecteur
+        .get_mut()
+        .write_all(b"a003 SELECT INBOX\r\n")
+        .await
+        .expect("écriture");
+    jusqu_a(&mut lecteur, "a003 ").await;
+
+    let mut juste = std::vec::Vec::from(&b"a004 UID FETCH "[..]);
+    juste.extend_from_slice(&ensemble_de(4096));
+    juste.extend_from_slice(b" (UID)\r\n");
+    lecteur.get_mut().write_all(&juste).await.expect("écriture");
+    let fetch = jusqu_a(&mut lecteur, "a004 ").await;
+    assert!(fetch.contains("* 1 FETCH (UID 1)\r\n"), "{fetch}");
+    assert!(
+        fetch.ends_with("a004 OK UID FETCH completed\r\n"),
+        "{fetch}"
+    );
+
+    let mut trop = std::vec::Vec::from(&b"a005 UID FETCH "[..]);
+    trop.extend_from_slice(&ensemble_de(4097));
+    trop.extend_from_slice(b" (UID)\r\n");
+    lecteur.get_mut().write_all(&trop).await.expect("écriture");
+    let refus = jusqu_a(&mut lecteur, "a005 ").await;
+    assert_eq!(refus, "a005 NO [CANNOT] Sequence set is too long\r\n");
+
+    // LA SESSION CONTINUE : un refus n'est pas une faute de protocole.
+    lecteur
+        .get_mut()
+        .write_all(b"a006 NOOP\r\n")
+        .await
+        .expect("écriture");
+    let suite = jusqu_a(&mut lecteur, "a006 ").await;
+    assert!(suite.ends_with("a006 OK NOOP completed\r\n"), "{suite}");
+}
+
 /// **Un `STORE` traverse la socket, et sa conclusion vient APRÈS ses réponses.**
 #[tokio::test]
 async fn un_store_traverse_la_socket() {

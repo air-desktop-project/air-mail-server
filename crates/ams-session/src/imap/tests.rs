@@ -472,6 +472,17 @@ fn nom_abonne(name: &[u8]) -> std::vec::Vec<u8> {
     }
 }
 
+/// Combien `Eparse` et `Foisonnante` portent de messages, aux UID impairs.
+///
+/// **C'EST CE QUI FAIT DÉBORDER [`super::SEQUENCE_TEXT_MAX`]** : mille deux cents
+/// UID impairs, de 1 à 2399, s'écrivent en 5444 octets sans qu'aucune plage ne
+/// les comprime. Ils valaient soixante et quatre cents tant que cette borne
+/// valait 1024 et celle d'un `COPYUID` 192.
+const EPARSE: u32 = 1200;
+
+/// Combien `Immense` porte de messages, d'UID 1 à `IMMENSE`.
+const IMMENSE: u32 = 50_000;
+
 /// Quatre boîtes, dont une trouée.
 ///
 /// Le compteur d'effacements est PARTAGÉ avec l'appelant : une boîte d'épreuve
@@ -735,14 +746,19 @@ impl Mailboxes for Boites {
             // fois comprimé en plages, ne tienne pas dans ce qu'une session
             // retient — c'est ce qui éprouve qu'un résultat `SAVE` trop morcelé
             // est ABANDONNÉ plutôt que tronqué.
-            b"Foisonnante" => (0..400)
+            b"Foisonnante" => (0..EPARSE)
                 .map(|rang: u32| {
                     message(rang.saturating_mul(2).saturating_add(1), 10, Flags::NONE, 0)
                 })
                 .collect(),
+            // Une boîte de taille réelle, pour éprouver le pire parcours :
+            // chaque message y est confronté à chaque intervalle.
+            b"Immense" => (1..=IMMENSE)
+                .map(|uid| message(uid, 10, Flags::NONE, 0))
+                .collect(),
             // Assez de messages aux UID espacés pour que leur ensemble ne
             // tienne pas dans ce qu'on accepte d'écrire pour un `COPYUID`.
-            b"Eparse" => (0..60)
+            b"Eparse" => (0..EPARSE)
                 .map(|rang: u32| {
                     message(rang.saturating_mul(2).saturating_add(1), 10, Flags::NONE, 0)
                 })
@@ -3505,21 +3521,252 @@ fn un_fetch_mal_forme_est_une_faute() {
     }
 }
 
-/// Un ensemble plus long que ce que la session retient n'est pas la demande d'un
-/// client qui lit son courrier.
-#[test]
-fn un_ensemble_trop_long_a_retenir_se_refuse() {
-    let mut session = selectionnee();
-    let mut commande = std::vec::Vec::from(&b"a003 FETCH 1"[..]);
-    for _ in 0..600 {
-        commande.extend_from_slice(b",1");
+/// Un ensemble de numéros VALIDE de `octets` octets exactement, en moins de
+/// [`Limits::max_sequence_items`] éléments.
+///
+/// `10`, puis des UID à six chiffres espacés de deux — ce qu'un client qui
+/// synchronise par lots écrit —, et une plage finale dont la longueur ajuste le
+/// compte à l'octet près. Six chiffres et une virgule font sept octets par
+/// élément : 4096 octets en font environ cinq cent quatre-vingts, bien sous la
+/// borne du nombre d'éléments, si bien que c'est la LONGUEUR qui décide.
+fn ensemble_de(octets: usize) -> std::vec::Vec<u8> {
+    let mut texte = std::vec::Vec::from(&b"10"[..]);
+    let mut uid = 100_001_u32;
+    while octets.saturating_sub(texte.len()) > 22 {
+        texte.extend_from_slice(std::format!(",{uid}").as_bytes());
+        uid = uid.saturating_add(2);
     }
-    commande.extend_from_slice(b" UID\r\n");
-    let (texte, _) = dire(&mut session, &commande);
+    // Il reste de seize à vingt-deux octets : `,4000000000:` en prend douze, et
+    // le second bout de la plage fait le reste, de quatre à dix chiffres.
+    let reste = octets.saturating_sub(texte.len()).saturating_sub(12);
+    texte.extend_from_slice(b",4000000000:1");
+    texte.resize(texte.len().saturating_add(reste.saturating_sub(1)), b'0');
+    assert_eq!(texte.len(), octets, "ensemble mal ajusté");
     assert!(
-        texte.contains("NO [CANNOT] Sequence set is too long"),
-        "{texte}"
+        texte.iter().filter(|octet| **octet == b',').count() < BORNES.max_sequence_items,
+        "trop d'éléments : c'est la longueur qu'on veut éprouver"
     );
+    texte
+}
+
+/// Comme [`dire`], dans un tampon de la taille de celui de la boucle réseau
+/// (`2 × max_response_octets + 64`) : un `COPYUID` de quatre kibioctets ne
+/// tient pas dans le kibioctet de `dire`.
+fn dire_au_large(
+    session: &mut Session<UnCompte, Boites>,
+    commande: &[u8],
+) -> (std::string::String, Action) {
+    let mut sortie = std::vec![0_u8; BORNES.max_response_octets * 2 + 64];
+    let tour = session.handle(commande, &mut sortie).expect("traitable");
+    (
+        std::string::String::from_utf8_lossy(tour.reply()).into_owned(),
+        tour.action(),
+    )
+}
+
+/// `<tag> <verbe> <ensemble><suite>\r\n`.
+fn commande_avec(debut: &[u8], ensemble: &[u8], suite: &[u8]) -> std::vec::Vec<u8> {
+    let mut commande = std::vec::Vec::from(debut);
+    commande.extend_from_slice(ensemble);
+    commande.extend_from_slice(suite);
+    commande.extend_from_slice(b"\r\n");
+    commande
+}
+
+/// **4096 OCTETS PASSENT, 4097 SE REFUSENT — sur chaque commande qui retient un
+/// ensemble.** Décision du 2026-12-25 : la moitié des 8192 que RFC 9051 §4
+/// recommande pour une ligne. La commande entière tient sous la borne de ligne,
+/// si bien que c'est bien CETTE borne-ci qui répond.
+#[test]
+fn un_ensemble_de_4096_octets_passe_et_4097_se_refuse() {
+    assert_eq!(super::SEQUENCE_TEXT_MAX, 4096);
+    for (debut, suite, conclusion) in [
+        (
+            &b"a003 UID FETCH "[..],
+            &b" (UID FLAGS)"[..],
+            "a003 OK UID FETCH completed",
+        ),
+        (b"a003 FETCH ", b" (UID)", "a003 OK FETCH completed"),
+        (
+            b"a003 UID STORE ",
+            b" +FLAGS (\\Flagged)",
+            "a003 OK UID STORE completed",
+        ),
+        (
+            b"a003 UID COPY ",
+            b" INBOX",
+            "a003 OK [COPYUID 42 10 31] UID COPY completed",
+        ),
+        (b"a003 UID MOVE ", b" INBOX", "a003 OK UID MOVE completed"),
+        (b"a003 UID EXPUNGE ", b"", "a003 OK UID EXPUNGE completed"),
+        // UN CRITÈRE DE RECHERCHE EST RETENU DANS LA MÊME PLACE, et c'est le
+        // critère ENTIER qui se mesure : `UID ` compris.
+        (b"a003 UID SEARCH UID ", b"", "a003 OK UID SEARCH completed"),
+    ] {
+        let critere = match debut.strip_prefix(b"a003 UID SEARCH ") {
+            Some(cle) => cle.len(),
+            None => 0,
+        };
+        let juste = ensemble_de(4096 - critere);
+        let trop = ensemble_de(4097 - critere);
+        let mut session = selectionnee();
+        let commande = commande_avec(debut, &juste, suite);
+        assert!(
+            commande.len() <= BORNES.max_line_octets,
+            "la ligne doit passer"
+        );
+        let (texte, action) = dire_au_large(&mut session, &commande);
+        let mut fil = texte;
+        if action == Action::SendFetch {
+            let mut morceaux = [0_u8; 2048];
+            while let Some(morceau) = session.next_fetch(&mut morceaux).expect("émettable") {
+                if let super::FetchChunk::Bytes(octets) = morceau {
+                    fil.push_str(&std::string::String::from_utf8_lossy(octets));
+                }
+            }
+        }
+        assert!(
+            fil.contains(conclusion),
+            "{}… : {fil}",
+            std::string::String::from_utf8_lossy(debut)
+        );
+
+        let mut session = selectionnee();
+        let (texte, action) = dire_au_large(&mut session, &commande_avec(debut, &trop, suite));
+        let refus = if debut.starts_with(b"a003 UID SEARCH") {
+            "a003 NO [CANNOT] Search criteria are too long"
+        } else {
+            "a003 NO [CANNOT] Sequence set is too long"
+        };
+        assert!(
+            texte.contains(refus),
+            "{}… : {texte}",
+            std::string::String::from_utf8_lossy(debut)
+        );
+        assert_eq!(action, Action::Continue);
+    }
+}
+
+/// **LE PIRE PARCOURS RESTE BORNÉ** : huit cents intervalles disjoints, dans
+/// une boîte de cinquante mille messages.
+///
+/// # POURQUOI C'EST LE PIRE
+///
+/// La session parcourt les messages de la boîte et demande, pour chacun, si
+/// l'ensemble le désigne. Huit cents UID isolés (`1,13,25,…,9589`, 3905
+/// octets) ne se comprimant en aucune plage, ce sont mille six cents
+/// frontières où la réponse change, et autant de relectures de l'ensemble.
+///
+/// # CE QUE LA BORNE DE TEMPS ATTRAPE
+///
+/// Avant `Memoire`, chaque message relisait l'ensemble : `exists × éléments`.
+/// Mesuré le 2026-12-25 sur ce Mac, en construction optimisée et sur cent
+/// mille messages : 925 ms pour l'`UID FETCH`, 4,6 s pour les cinq commandes ;
+/// en construction de mise au point, deux secondes par commande dès dix mille
+/// messages. Depuis : 32 ms et 290 ms en optimisé, et le coût ne dépend plus
+/// de la taille de la boîte qu'à travers un parcours qui ne relit rien.
+///
+/// Trente secondes pour les cinq commandes, en mise au point et sous
+/// instrumentation de couverture : la borne est large pour ne pas trébucher sur
+/// une machine lente, et reste bien sous ce que le parcours en produit d'une
+/// boîte de cette taille s'il redevient `exists × éléments`.
+#[test]
+fn le_pire_ensemble_reste_borne_sur_une_grande_boite() {
+    let mut ensemble = std::vec::Vec::new();
+    for rang in 0..800_u32 {
+        if rang != 0 {
+            ensemble.push(b',');
+        }
+        ensemble.extend_from_slice(std::format!("{}", 1 + rang * 12).as_bytes());
+    }
+    assert!(
+        ensemble.len() <= super::SEQUENCE_TEXT_MAX,
+        "{}",
+        ensemble.len()
+    );
+
+    let debut = std::time::Instant::now();
+    for (verbe, suite, conclusion, reponses) in [
+        (
+            &b"a003 UID FETCH "[..],
+            &b" (FLAGS)"[..],
+            "a003 OK UID FETCH completed",
+            800,
+        ),
+        (
+            b"a003 UID STORE ",
+            b" +FLAGS (\\Deleted)",
+            "a003 OK UID STORE completed",
+            800,
+        ),
+        (b"a003 UID COPY ", b" INBOX", "] UID COPY completed", 0),
+        (
+            b"a003 UID EXPUNGE ",
+            b"",
+            "a003 OK UID EXPUNGE completed",
+            0,
+        ),
+        (
+            b"a003 UID MOVE ",
+            b" INBOX",
+            "a003 OK UID MOVE completed",
+            800,
+        ),
+    ] {
+        let mut session = nouvelle(true);
+        dire(&mut session, b"a001 LOGIN jean ouvre-toi\r\n");
+        dire(&mut session, b"a002 SELECT Immense\r\n");
+        let (texte, action) = dire_au_large(&mut session, &commande_avec(verbe, &ensemble, suite));
+        let mut fil = texte;
+        if action == Action::SendFetch {
+            let mut morceaux = [0_u8; 2048];
+            while let Some(morceau) = session.next_fetch(&mut morceaux).expect("émettable") {
+                if let super::FetchChunk::Bytes(octets) = morceau {
+                    fil.push_str(&std::string::String::from_utf8_lossy(octets));
+                }
+            }
+        }
+        let nom = std::string::String::from_utf8_lossy(verbe);
+        assert!(fil.contains(conclusion), "{nom} : {fil}");
+        // FETCH et STORE rendent un `FETCH` par message désigné ; MOVE, un
+        // `EXPUNGE`. Huit cents, ni plus ni moins : le parcours n'a rien perdu.
+        let compte = fil.matches(" FETCH (").count() + fil.matches(" EXPUNGE\r\n").count();
+        assert_eq!(compte, reponses, "{nom}");
+    }
+    let duree = debut.elapsed();
+    assert!(
+        duree < std::time::Duration::from_secs(30),
+        "huit cents intervalles sur {IMMENSE} messages : {duree:?}"
+    );
+}
+
+/// **UN `COPY` OU UN `MOVE` TROP LONG EST REFUSÉ, PAS TRONQUÉ.**
+///
+/// Jusqu'à la 0.2.84, ces deux commandes recopiaient l'ensemble dans la place
+/// retenue SANS en vérifier la longueur : `…,30` coupé en `…,3` désignait un
+/// autre message, que l'on copiait — ou, pour un `MOVE`, que l'on retirait.
+/// Ici, l'ensemble trop long finit par `20`, dont la troncature à la borne
+/// garderait un `2` : rien ne doit avoir bougé.
+#[test]
+fn un_copy_ou_un_move_trop_long_ne_designe_rien_d_autre() {
+    // `10`, des UID à six chiffres, puis `,20` qui franchit la borne d'un octet.
+    let mut ensemble = ensemble_de(super::SEQUENCE_TEXT_MAX - 2);
+    ensemble.extend_from_slice(b",20");
+    assert_eq!(ensemble.len(), super::SEQUENCE_TEXT_MAX + 1);
+    for verbe in [&b"a003 UID COPY "[..], b"a003 UID MOVE "] {
+        let mut session = selectionnee();
+        let (texte, _) = dire_au_large(&mut session, &commande_avec(verbe, &ensemble, b" INBOX"));
+        assert!(
+            texte.contains("a003 NO [CANNOT] Sequence set is too long"),
+            "{texte}"
+        );
+        let reste = ecouler(&mut session, b"a004 UID FETCH 1:* (UID)\r\n");
+        assert_eq!(
+            reste,
+            "* 1 FETCH (UID 10)\r\n* 2 FETCH (UID 20)\r\n* 3 FETCH (UID 30)\r\n\
+             a004 OK UID FETCH completed\r\n"
+        );
+    }
 }
 
 /// Sur une boîte vide, un `FETCH` ne rend rien et ne se plaint pas.
@@ -3818,11 +4065,11 @@ fn un_store_mal_forme_est_une_faute() {
 #[test]
 fn un_ensemble_de_store_trop_long_se_refuse() {
     let mut session = selectionnee();
-    let mut commande = std::vec::Vec::from(&b"a003 STORE "[..]);
-    for _ in 0..(super::SEQUENCE_TEXT_MAX / 2) {
-        commande.extend_from_slice(b"1,");
-    }
-    commande.extend_from_slice(b"1 +FLAGS (\\Seen)\r\n");
+    let commande = commande_avec(
+        b"a003 STORE ",
+        &ensemble_de(super::SEQUENCE_TEXT_MAX + 1),
+        b" +FLAGS (\\Seen)",
+    );
     let (texte, _) = dire(&mut session, &commande);
     assert!(
         texte.contains("NO [CANNOT] Sequence set is too long"),
@@ -4463,12 +4710,12 @@ fn une_suite_contigue_s_ecrit_nombre_par_nombre_en_rev1() {
 /// s'écoule en morceaux, et reprend là où elle s'est arrêtée.
 #[test]
 fn la_forme_de_rev1_se_decoupe_sans_perdre_de_resultat() {
-    // `Eparse` porte soixante messages : la ligne de résultats fait bien plus
+    // `Eparse` porte des centaines de messages : la ligne de résultats fait bien plus
     // qu'un tampon, et doit donc se reprendre plusieurs fois. La borne basse est
     // celle de la CONCLUSION étiquetée — `c OK SEARCH completed\r\n`, vingt-trois
     // octets —, qui s'écrit d'un seul geste comme partout ailleurs.
     let mut attendu = std::string::String::from("* SEARCH");
-    for rang in 1..=60 {
+    for rang in 1..=EPARSE {
         attendu.push_str(&std::format!(" {rang}"));
     }
     attendu.push_str("\r\nc OK SEARCH completed\r\n");
@@ -5104,9 +5351,9 @@ fn un_move_dont_l_ensemble_est_trop_morcele_se_refuse() {
         texte.contains("NO [CANNOT] Move set is too fragmented"),
         "{texte}"
     );
-    // La source est intacte : soixante messages, et pas un de plus.
+    // La source est intacte : tous ses messages, et pas un de plus.
     let fil = ecouler(&mut session, b"a004 SEARCH ALL\r\n");
-    assert!(fil.contains("ALL 1:60"), "{fil}");
+    assert!(fil.contains(&std::format!("ALL 1:{EPARSE}")), "{fil}");
 }
 
 #[test]
@@ -6767,7 +7014,7 @@ fn un_resultat_retenu_trop_morcele_est_abandonne() {
     dire(&mut session, b"a001 LOGIN jean ouvre-toi\r\n");
     dire(&mut session, b"a002 SELECT Foisonnante\r\n");
     ecouler(&mut session, b"a003 SEARCH RETURN (SAVE) ALL\r\n");
-    // Quatre cents UID espacés ne se comprimant en aucune plage, leur texte
+    // Mille deux cents UID espacés ne se comprimant en aucune plage, leur texte
     // dépasse ce qu'une session retient. Le marqueur ne désigne donc rien — et
     // la commande réussit quand même.
     let rien = ecouler(&mut session, b"a004 FETCH $ (UID)\r\n");
