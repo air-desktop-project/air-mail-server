@@ -796,9 +796,39 @@ pub const USER_MAX_OCTETS: usize = 64;
 /// La longueur d'un ensemble de numéros que la session retient.
 ///
 /// Elle le recopie pour le parcourir après avoir rendu la main : `1:*` fait
-/// trois octets, et mille intervalles en font quelques milliers. Au-delà, ce
-/// n'est plus la demande d'un client qui lit son courrier.
-pub const SEQUENCE_TEXT_MAX: usize = 1024;
+/// trois octets, mais un client qui synchronise par lots écrit des UID
+/// clairsemés — cinq cents UID à six ou sept chiffres font déjà trois à quatre
+/// kibioctets. Au-delà, le refus est `NO [CANNOT] Sequence set is too long`,
+/// jamais une troncature.
+///
+/// # POURQUOI 4096, ET POURQUOI CE N'EST PAS DÉFINITIF
+///
+/// Cette borne valait 1024 jusqu'à la 0.2.84, et son commentaire disait déjà
+/// que « mille intervalles en font quelques milliers » : il se contredisait.
+/// Air Courrier envoie des lots de cinq cents UID clairsemés, et se heurtait au
+/// refus en boucle.
+///
+/// RFC 9051 §4 recommande aux serveurs d'accepter des lignes de commande d'au
+/// moins 8192 octets. **4096 en est la moitié : c'est une décision de Thierry
+/// du 2026-12-25, révisable**, qui coupe la poire en deux entre la
+/// recommandation et ce que coûte la place retenue — deux tableaux de cette
+/// taille vivent dans chaque session (l'émission en cours et le résultat
+/// `SAVE`).
+///
+/// Elle reste sous la ligne de commande ([`ams_proto_imap::Limits`],
+/// `max_line_octets`, 8192) : une commande qui porte un ensemble de 4096 octets
+/// atteint donc ce contrôle au lieu d'être coupée par le découpeur de lignes.
+/// Le NOMBRE d'éléments, lui, reste borné par `max_sequence_items` (1024) :
+/// c'est cette borne-là qui fait le coût d'un parcours, pas la longueur.
+pub const SEQUENCE_TEXT_MAX: usize = 4096;
+
+// UNE COMMANDE QUI PORTE UN ENSEMBLE DE CETTE LONGUEUR DOIT TENIR SUR UNE LIGNE.
+// Si la borne de ligne descendait sous celle-ci, le découpeur couperait avant
+// que la session puisse dire `[CANNOT]`, et la borne ci-dessus mentirait. Le
+// tag, le verbe et les éléments d'un `FETCH` tiennent largement dans l'écart.
+const _: () = assert!(
+    SEQUENCE_TEXT_MAX.saturating_add(1024) <= ams_proto_imap::Limits::DEFAULT.max_line_octets
+);
 
 /// La longueur d'un nom de boîte que la session retient.
 ///
@@ -1049,6 +1079,65 @@ struct Emission {
     items_faits: usize,
     /// Où en est l'émission du message courant.
     etape: Etape,
+    /// Ce que l'ensemble a déjà répondu, et pour quelle plage de clefs.
+    memoire: Memoire,
+}
+
+/// La dernière réponse d'un ensemble, et la plage de clefs où elle vaut.
+///
+/// # POURQUOI LA SESSION SE SOUVIENT
+///
+/// Un parcours demande à l'ensemble, pour chaque message de la boîte, s'il le
+/// désigne ; et chaque question relisait le texte entier — deux fois même dans
+/// un `FETCH`, qui revalidait l'ensemble à chaque message rendu. Avec un
+/// ensemble de 4096 octets, c'était neuf dixièmes de seconde par `UID FETCH`
+/// sur une boîte de cent mille messages (mesuré le 2026-12-25, construction
+/// optimisée), passés sans rendre la main.
+///
+/// [`SequenceSet::contains_until`] répond pour toute une plage : la session
+/// ne relit plus l'ensemble qu'à chaque frontière d'intervalle, au plus deux
+/// fois par élément. **La réponse reste exacte même si les clefs ne
+/// croissaient pas** : une clef hors de la plage retenue fait relire, rien de
+/// plus.
+#[derive(Debug, Clone, Copy)]
+struct Memoire {
+    /// La clef où la réponse a été apprise.
+    depuis: u32,
+    /// La dernière clef où elle vaut encore.
+    jusqu_a: u32,
+    /// La réponse.
+    designe: bool,
+}
+
+impl Memoire {
+    /// Une mémoire qui ne sait rien : la plage est vide, `depuis > jusqu_a`.
+    const VIERGE: Self = Self {
+        depuis: 1,
+        jusqu_a: 0,
+        designe: false,
+    };
+
+    /// L'ensemble écrit dans `texte` désigne-t-il `clef` ?
+    ///
+    /// Le texte n'est relu — et revalidé — que si la clef sort de la plage
+    /// retenue. **Le texte et l'étoile ne doivent pas changer** d'un appel à
+    /// l'autre : ce sont ceux d'une émission, fixés à sa création.
+    fn designe(&mut self, texte: &[u8], limits: &Limits, clef: u32, star: u32) -> bool {
+        if self.depuis <= clef && clef <= self.jusqu_a {
+            return self.designe;
+        }
+        // LE TEXTE A DÉJÀ ÉTÉ VALIDÉ : on ne retient que ce qui se lit. Un
+        // ensemble vide ne désigne rien, ce qui est aussi la bonne réponse pour
+        // un texte qu'on ne saurait plus lire.
+        let ensemble = SequenceSet::parse(texte, limits).unwrap_or(SequenceSet::EMPTY);
+        let (designe, jusqu_a) = ensemble.contains_until(clef, star);
+        *self = Self {
+            depuis: clef,
+            jusqu_a,
+            designe,
+        };
+        designe
+    }
 }
 
 /// Ce qu'un dépôt fait des octets qu'il reçoit.
@@ -1424,18 +1513,18 @@ impl Emission {
         effaces: 0,
         items_faits: 0,
         etape: Etape::Choisir,
+        memoire: Memoire::VIERGE,
     };
 
-    /// Le prochain rang qui appartient à l'ensemble, et son information.
-    ///
-    /// # Le coût est le produit de deux bornes, et les deux existent
-    ///
-    /// On parcourt les rangs, et pour chacun on demande à l'ensemble s'il le
-    /// désigne. C'est `exists` fois le nombre d'intervalles — l'un borné par la
-    /// boîte, l'autre par `max_sequence_items`. Aucun des deux ne vient du
-    /// réseau sans borne, et c'est ce qui rend ce parcours acceptable.
     /// Le prochain résultat d'une recherche, ou `None` quand la boîte est
     /// parcourue.
+    ///
+    /// # ICI, LE COÛT RESTE LE PRODUIT DE DEUX BORNES
+    ///
+    /// Une recherche est une expression, pas un ensemble : chaque message lui
+    /// est confronté entier, `exists` fois le nombre de clefs — l'un borné par
+    /// la boîte, l'autre par `SEARCH_KEYS_MAX` et, pour un ensemble imbriqué,
+    /// par `max_sequence_items`. [`Memoire`] ne s'y applique pas.
     ///
     /// Rend la CLEF — l'UID pour un `UID SEARCH`, le rang sinon — parce que
     /// c'est elle que la réponse porte (§6.4.4).
@@ -1505,7 +1594,6 @@ impl Emission {
     /// c'est précisément ce qu'on veut.
     fn a_effacer<B: Mailbox>(&mut self, boite: &B, limits: &Limits) -> Option<u32> {
         let texte = self.texte.get(..self.texte_len).unwrap_or_default();
-        let ensemble = SequenceSet::parse(texte, limits).unwrap_or(SequenceSet::EMPTY);
         // ON N'EFFACE JAMAIS PLUS QUE CE QUE LA BOÎTE PORTAIT. Voir `effaces`.
         while self.courant <= boite.exists() && self.effaces < self.exists {
             let rang = self.courant;
@@ -1515,7 +1603,7 @@ impl Emission {
             };
             let clef = if self.cles_uid { info.uid } else { rang };
             let marque = !self.exige_la_marque || info.flags.contains(Flags::DELETED);
-            if marque && ensemble.contains(clef, self.star) {
+            if marque && self.memoire.designe(texte, limits, clef, self.star) {
                 return Some(rang);
             }
             self.courant = self.courant.saturating_add(1);
@@ -1523,13 +1611,19 @@ impl Emission {
         None
     }
 
+    /// Le prochain rang qui appartient à l'ensemble, et son information.
+    ///
+    /// # LE COÛT EST UNE SOMME, ET NON PLUS UN PRODUIT
+    ///
+    /// On parcourt les rangs, et pour chacun on demande à l'ensemble s'il le
+    /// désigne. Jusqu'à la 0.2.84, chaque question relisait l'ensemble :
+    /// `exists` fois le nombre d'intervalles. [`Memoire`] ne le relit plus
+    /// qu'aux frontières : `exists` plus le carré du nombre d'éléments, que
+    /// `max_sequence_items` borne.
     fn suivant<B: Mailbox>(&mut self, boite: &B, limits: &Limits) -> Option<(u32, MessageInfo)> {
-        let texte = self.texte.get(..self.texte_len).unwrap_or_default();
         // LE TEXTE A DÉJÀ ÉTÉ VALIDÉ : `fetch` ne retient que ce qui se lit.
-        // `unwrap_or` porte cette impossibilité dans la bibliothèque standard —
-        // un ensemble vide ne désigne rien, ce qui est aussi la bonne réponse
-        // pour un texte qu'on ne saurait plus lire.
-        let ensemble = SequenceSet::parse(texte, limits).unwrap_or(SequenceSet::EMPTY);
+        // Il n'est relu qu'aux frontières d'intervalle : voir `Memoire`.
+        let texte = self.texte.get(..self.texte_len).unwrap_or_default();
         while self.courant <= self.exists {
             let rang = self.courant;
             self.courant = self.courant.saturating_add(1);
@@ -1537,7 +1631,7 @@ impl Emission {
                 continue;
             };
             let clef = if self.cles_uid { info.uid } else { rang };
-            if ensemble.contains(clef, self.star) {
+            if self.memoire.designe(texte, limits, clef, self.star) {
                 return Some((rang, info));
             }
         }
@@ -3113,6 +3207,18 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
         ) else {
             return self.faute(b"COPY expects a sequence set and a mailbox name", out);
         };
+        // **REFUSÉ PLUTÔT QUE TRONQUÉ**, comme pour `FETCH`, `STORE` et
+        // `UID EXPUNGE`. Sans cette garde, la recopie ci-dessous coupait le
+        // texte à la place retenue : `…,12345` devenait `…,12`, et l'on copiait
+        // un message que personne n'avait désigné.
+        if ensemble.as_bytes().len() > SEQUENCE_TEXT_MAX {
+            return self.termine(
+                Status::No,
+                b"[CANNOT] Sequence set is too long",
+                Action::Continue,
+                out,
+            );
+        }
         // §6.4.4.1 : `$` désigne ce que la dernière recherche a retenu. On le
         // RECOPIE — la copie qui suit emprunte la session, et le texte retenu y
         // vit.
@@ -3219,12 +3325,14 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             copies: 0,
         };
         let mut echec = None;
+        // L'ensemble n'est relu qu'aux frontières d'intervalle : voir `Memoire`.
+        let mut memoire = Memoire::VIERGE;
         for rang in 1..=exists {
             let Some(info) = self.ouverte.as_ref().and_then(|boite| boite.info(rang)) else {
                 continue;
             };
             let clef = if par_uid { info.uid } else { rang };
-            if !ensemble.contains(clef, star) {
+            if !memoire.designe(ensemble.as_bytes(), &self.limits, clef, star) {
                 continue;
             }
             let Some(nouveau) = self
@@ -3519,6 +3627,17 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             .unwrap_or(texte.len());
         let ecrit = SequenceSet::parse(texte.get(..fin).unwrap_or_default(), &self.limits)
             .unwrap_or(SequenceSet::EMPTY);
+        // **REFUSÉ PLUTÔT QUE TRONQUÉ** — voir `copy`. Ici, la troncature aurait
+        // fait pire que copier un message de trop : elle l'aurait RETIRÉ de la
+        // boîte source.
+        if ecrit.as_bytes().len() > SEQUENCE_TEXT_MAX {
+            return self.termine(
+                Status::No,
+                b"[CANNOT] Sequence set is too long",
+                Action::Continue,
+                out,
+            );
+        }
         // §6.4.4.1 : `$` désigne ce que la dernière recherche a retenu. On le
         // RECOPIE — le déplacement qui suit emprunte la session.
         let mut retenu = [0_u8; SEQUENCE_TEXT_MAX];
@@ -3614,6 +3733,7 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             effaces: 0,
             items_faits: 0,
             etape: Etape::Choisir,
+            memoire: Memoire::VIERGE,
         };
         emission.texte_len = uids_len;
         self.emission = Some(emission);
@@ -3764,6 +3884,7 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             effaces: 0,
             items_faits: 0,
             etape: Etape::Choisir,
+            memoire: Memoire::VIERGE,
         };
         for (place, octet) in emission.texte.iter_mut().zip(critere) {
             *place = *octet;
@@ -3855,6 +3976,7 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             effaces: 0,
             items_faits: 0,
             etape: Etape::Choisir,
+            memoire: Memoire::VIERGE,
         };
         for (place, octet) in emission.texte.iter_mut().zip(texte) {
             *place = *octet;
@@ -4147,6 +4269,7 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             effaces: 0,
             items_faits: 0,
             etape: Etape::Choisir,
+            memoire: Memoire::VIERGE,
         };
         for (place, octet) in emission.texte.iter_mut().zip(texte) {
             *place = *octet;
@@ -4688,6 +4811,7 @@ impl<A: Authenticator, M: Mailboxes> Session<A, M> {
             effaces: 0,
             items_faits: 0,
             etape: Etape::Choisir,
+            memoire: Memoire::VIERGE,
         };
         // La longueur a été vérifiée juste au-dessus ; `zip` s'arrête de
         // lui-même, et il n'y a donc pas de garde à écrire.
@@ -5929,13 +6053,20 @@ struct Plume<'a> {
 ///
 /// Au-delà, on omet `COPYUID` : un ensemble tronqué désignerait d'autres
 /// messages que ceux qu'on a copiés, ce qui est pire que de ne rien dire.
-const COPYUID_SOURCE_MAX: usize = 192;
+///
+/// # C'EST AUSSI CE QU'UN `MOVE` PEUT NOMMER, ET C'EST POURQUOI ELLE SUIT
+///
+/// Un `MOVE` retire ce qu'il a copié EN NOMMANT ces UID par cet ensemble ; s'il
+/// déborde, le `MOVE` est refusé (`[CANNOT] Move set is too fragmented`). Elle
+/// valait 192 octets jusqu'à la 0.2.84 : une trentaine d'UID clairsemés, si
+/// bien qu'un `UID MOVE` que [`SEQUENCE_TEXT_MAX`] laissait passer se heurtait
+/// ici à un second refus. Elle vaut désormais la place d'un ensemble retenu —
+/// ce qui est aussi la place où le `MOVE` le recopie pour retirer, et ce qui
+/// interdit à cette recopie de tronquer.
+const COPYUID_SOURCE_MAX: usize = SEQUENCE_TEXT_MAX;
 
 /// La place que prend le texte complet d'une conclusion de `COPY`.
 const COPYUID_MAX: usize = COPYUID_SOURCE_MAX + 64;
-
-/// Vingt-deux octets majorent une plage : `4294967295:4294967295`.
-const PLAGE_MAX_OCTETS: usize = 22;
 
 /// Un ensemble de numéros qu'on construit en avançant, et qui se comprime.
 ///
@@ -5978,25 +6109,42 @@ impl Plage {
     }
 
     /// Écrit une plage close, ou constate qu'elle ne tient pas.
+    ///
+    /// # LA PLAGE SE COMPOSE À PART, PUIS SE MESURE
+    ///
+    /// Jusqu'à la 0.2.84, on réservait vingt-deux octets — la plus longue plage
+    /// possible — avant chaque écriture. C'était sûr, mais faux d'autant : un
+    /// ensemble qui tenait exactement était déclaré débordé dans ses derniers
+    /// octets, et un `UID MOVE` de la longueur que la session accepte aurait
+    /// été refusé comme trop morcelé. On compose donc la plage dans un petit
+    /// tampon, et on ne constate le débordement que si elle ne tient pas.
     fn ecrire(&mut self, (debut, fin): (u32, u32)) {
-        if self.texte.len().saturating_sub(self.len) < PLAGE_MAX_OCTETS {
-            self.deborde = true;
-            return;
-        }
+        // Vingt-quatre octets majorent `,4294967295:4294967295`.
+        let mut petit = [0_u8; 24];
+        let mut taille = 0_usize;
         if self.len != 0 {
-            self.len = recopier(&mut self.texte, self.len, b",");
+            taille = recopier(&mut petit, taille, b",");
         }
-        self.len = self.len.saturating_add(nombre_en_octets(
-            self.texte.get_mut(self.len..).unwrap_or_default(),
+        taille = taille.saturating_add(nombre_en_octets(
+            petit.get_mut(taille..).unwrap_or_default(),
             debut,
         ));
         if fin != debut {
-            self.len = recopier(&mut self.texte, self.len, b":");
-            self.len = self.len.saturating_add(nombre_en_octets(
-                self.texte.get_mut(self.len..).unwrap_or_default(),
+            taille = recopier(&mut petit, taille, b":");
+            taille = taille.saturating_add(nombre_en_octets(
+                petit.get_mut(taille..).unwrap_or_default(),
                 fin,
             ));
         }
+        let apres = self.len.saturating_add(taille);
+        let Some(place) = self.texte.get_mut(self.len..apres) else {
+            self.deborde = true;
+            return;
+        };
+        for (endroit, octet) in place.iter_mut().zip(petit.iter()) {
+            *endroit = *octet;
+        }
+        self.len = apres;
     }
 
     /// Ferme la plage en cours : après cela, le texte est complet.

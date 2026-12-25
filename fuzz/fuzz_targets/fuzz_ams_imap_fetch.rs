@@ -27,6 +27,12 @@
 //!    à l'envers ferait une boucle qui ne tourne pas.
 //! 4. **LES DEUX LECTURES S'ACCORDENT** : `contains(n)` vaut exactement « un
 //!    intervalle rendu couvre `n` ».
+//! 4 bis. **`contains_until` NE DIT RIEN D'AUTRE QUE `contains`** : la plage
+//!    qu'il annonce commence au numéro demandé, et chaque numéro qu'elle
+//!    couvre — ses deux bouts et les numéros tirés qui y tombent — reçoit la
+//!    même réponse. C'est ce dont dépend la session, qui ne relit l'ensemble
+//!    qu'aux frontières : une plage annoncée trop longue ferait désigner un
+//!    message que le client n'a pas nommé.
 //! 5. **LE TEXTE RECOPIÉ SE RELIT PAREIL** : `as_bytes` puis `parse` rend les
 //!    mêmes intervalles — le texte qu'on retient est bien celui qu'on a lu.
 //! 6. **UNE LISTE D'ÉLÉMENTS ACCEPTÉE EST BORNÉE ET COHÉRENTE** :
@@ -162,6 +168,26 @@ fuzz_target!(|entree: Entree<'_>| {
                 core::str::from_utf8(ensemble.as_bytes()),
                 entree.star
             );
+        }
+
+        // PROPRIÉTÉ 4 bis : la plage annoncée ne contredit pas `contains`.
+        for numero in entree.numeros {
+            let (designe, jusqu_a) = ensemble.contains_until(numero, entree.star);
+            assert!(jusqu_a >= numero, "la plage de {numero} finit avant lui");
+            for temoin in [numero, jusqu_a].into_iter().chain(
+                entree
+                    .numeros
+                    .into_iter()
+                    .filter(|autre| (numero..=jusqu_a).contains(autre)),
+            ) {
+                assert_eq!(
+                    ensemble.contains(temoin, entree.star),
+                    designe,
+                    "{:?} : {numero} annonce {designe} jusqu'à {jusqu_a}, faux en {temoin} (star = {})",
+                    core::str::from_utf8(ensemble.as_bytes()),
+                    entree.star
+                );
+            }
         }
 
         // PROPRIÉTÉ 5 : le texte retenu se relit pareil.

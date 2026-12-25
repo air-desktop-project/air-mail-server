@@ -2831,6 +2831,76 @@ préservés, `NO [TRYCREATE]` pour une destination inconnue, et **un message ren
 illisible en cours de commande** : rien n'a été retiré, et aucune copie n'est
 restée.
 
+## Les ensembles de numéros : 4096 octets, depuis le 2026-12-25 (0.2.85)
+
+LA BORNE VALAIT 1024 OCTETS, ET SON COMMENTAIRE LA CONTREDISAIT. `SEQUENCE_TEXT_MAX`
+(`ams-session`) est la longueur d'un ensemble que la session retient pour le
+parcourir après avoir rendu la main. Elle valait 1024, sous un commentaire qui
+disait « mille intervalles en font quelques milliers ». Air Courrier synchronise
+par lots de cinq cents UID clairsemés — trois à quatre kibioctets — et recevait
+`NO [CANNOT] Sequence set is too long` en boucle.
+
+**4096, DÉCISION DE THIERRY DU 2026-12-25, RÉVISABLE.** RFC 9051 §4 recommande
+d'accepter des lignes de commande d'au moins 8192 octets ; 4096 en est la moitié.
+Ce que la borne coûte est la place retenue : deux tableaux de cette taille vivent
+dans chaque session, l'émission en cours et le résultat `SAVE`. La session pèse
+8 664 octets avec une borne de 1024 et 14 808 avec 4096 (mesuré par `size_of`) : six
+kibioctets de plus par connexion IMAP, soit 1,5 Mio pour les 256 connexions du
+plafond par défaut. Ces octets vivent dans la tâche de la connexion, au tas ;
+sur la pile, un `MOVE` pose au plus quelques dizaines de kibioctets, loin des
+deux mébioctets d'un fil de `tokio`.
+
+LA CHAÎNE A ÉTÉ SUIVIE JUSQU'AU BOUT, et une seule borne coupait avant :
+
+- **le découpeur de lignes** (`ams-proto-imap`, `max_line_octets`) admet 8192
+  octets : une commande qui porte un ensemble de 4096 octets atteint la session.
+  Une assertion à la compilation exige désormais que l'écart reste d'au moins un
+  kibioctet ;
+- **la boucle** (`ams-loop-tokio`) accumule sous la même borne de ligne, lit par
+  morceaux de 4096 octets sans conséquence sur la longueur, et répond dans un
+  tampon de `2 × max_response_octets + 64` octets, assez pour un `COPYUID` de
+  quatre kibioctets ;
+- **la source d'un `COPYUID`** (`COPYUID_SOURCE_MAX`) valait 192 octets. Pour un
+  `COPY`, son débordement ne fait qu'omettre `COPYUID` ; pour un `MOVE`, qui
+  retire ce qu'il a copié EN LE NOMMANT par cet ensemble, il le faisait refuser
+  (`[CANNOT] Move set is too fragmented`) dès une trentaine d'UID clairsemés.
+  Elle vaut désormais `SEQUENCE_TEXT_MAX` — la place où le `MOVE` la recopie,
+  ce qui interdit à cette recopie de tronquer — et se mesure à l'octet près au
+  lieu de réserver vingt-deux octets avant chaque plage.
+
+Le NOMBRE d'éléments reste borné par `max_sequence_items` (1024). Un ensemble de
+4096 octets fait d'éléments de deux octets (`1,1,1,…`) en compte 2048, et se
+refuse donc comme mal formé (`BAD`) avant que la longueur ne soit examinée ;
+c'est cette borne-là qui fait le coût d'un parcours, et elle n'a pas bougé.
+
+UN `COPY` OU UN `MOVE` TROP LONG ÉTAIT TRONQUÉ, ET NON REFUSÉ. `FETCH`, `STORE` et
+`UID EXPUNGE` vérifiaient la longueur ; `COPY` et `MOVE` recopiaient l'ensemble
+dans la place retenue en coupant ce qui dépassait. `…,12345` devenait `…,12` :
+on copiait un message que personne n'avait désigné — et `MOVE` le retirait de la
+boîte source. Les deux répondent désormais `NO [CANNOT] Sequence set is too long`,
+comme les autres.
+
+LE PARCOURS NE RELIT PLUS L'ENSEMBLE À CHAQUE MESSAGE. La session parcourt la
+boîte et demande, pour chaque message, si l'ensemble le désigne ; chaque question
+relisait le texte entier, et un `FETCH` le revalidait en plus à chaque message
+rendu. Avec quatre fois plus de texte, mesuré sur ce Mac en construction
+optimisée, sur cent mille messages et huit cents UID isolés (3905 octets) :
+925 ms pour un `UID FETCH`, 1,9 s pour un `UID MOVE`, passés sans rendre la main
+au moteur. `SequenceSet::contains_until` répond pour toute une plage — un
+intervalle entier, ou le trou jusqu'au suivant —, et la session (`Memoire`) ne
+relit l'ensemble qu'aux frontières. Même mesure : 32 ms pour l'`UID FETCH`,
+150 ms pour l'`UID MOVE`. La réponse reste exacte si les clefs ne croissent pas :
+une clef hors de la plage retenue fait relire, rien de plus. `SEARCH` n'en
+profite pas : une expression n'est pas un ensemble, et chaque message lui est
+confronté entier.
+
+Éprouvé : 4096 octets acceptés et 4097 refusés sur `FETCH`, `UID FETCH`,
+`UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE` et `UID SEARCH UID` ; le même
+couple à travers une vraie socket, découpeur compris ; le pire cas sur cinq
+commandes dans une boîte de cinquante mille messages, sous une borne de temps ;
+`contains_until` confronté à `contains` sur tous les numéros d'une plage, et par
+une propriété de `fuzz_ams_imap_fetch`.
+
 ## `APPEND` : un message qui ne séjourne nulle part, depuis le 2026-08-29
 
 C'EST LA SEULE COMMANDE DONT UN ARGUMENT EST UN MESSAGE. Toutes les autres
