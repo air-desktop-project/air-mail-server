@@ -229,6 +229,13 @@ pub struct Dmarc {
     /// **Vide, la quarantaine n'existe pas** : le message va dans la boîte de
     /// réception, et le rapport dit `none`, parce que c'est la vérité.
     pub quarantine_folder: String,
+    /// Les scelleurs ARC dont on croit la parole (RFC 8617), domaines en
+    /// minuscules.
+    ///
+    /// **Vide par défaut, et vide ne change aucune décision** : ARC se
+    /// vérifie et se consigne, sans plus. Une chaîne valide prouve que
+    /// personne ne l'a altérée, pas que son scelleur est honnête.
+    pub arc_trusted_sealers: Vec<String>,
 }
 
 impl Dmarc {
@@ -1126,6 +1133,13 @@ pub fn decode(octets: &[u8]) -> Result<Configuration, Error> {
         // vaut « pas de quarantaine » : une configuration existante se comporte
         // exactement comme avant.
         quarantine_folder: texte(alignement.get_quarantine_folder()?)?,
+        // Un fichier d'avant ce champ décode une liste VIDE : aucun scelleur
+        // n'est cru, et rien ne change.
+        arc_trusted_sealers: alignement
+            .get_arc_trusted_sealers()?
+            .iter()
+            .map(|domaine| texte(domaine?))
+            .collect::<Result<Vec<String>, Error>>()?,
     };
 
     let chiffrement = lu.get_tls()?;
@@ -1353,6 +1367,12 @@ pub fn encode(config: &Configuration) -> Result<Vec<u8>, Error> {
             alignement.set_send_reports(config.dmarc.send_reports);
             alignement.set_failure_reports(config.dmarc.failure_reports);
             alignement.set_quarantine_folder(&config.dmarc.quarantine_folder);
+            let sceaux = &config.dmarc.arc_trusted_sealers;
+            let mut liste = alignement
+                .init_arc_trusted_sealers(u32::try_from(sceaux.len()).unwrap_or(u32::MAX));
+            for (rang, domaine) in sceaux.iter().enumerate() {
+                liste.set(u32::try_from(rang).unwrap_or(u32::MAX), domaine);
+            }
         }
         ecrit.set_accounts(&config.accounts);
         // LA LISTE S'ÉCRIT AVANT LES CHAMPS SIMPLES QUI SUIVENT, parce que
@@ -2040,6 +2060,7 @@ mod tests {
                 send_reports: true,
                 failure_reports: false,
                 quarantine_folder: String::from("Junk"),
+                arc_trusted_sealers: vec![String::from("google.com")],
             },
             dkim: Dkim {
                 selector: String::from("mars2026"),
@@ -2546,6 +2567,7 @@ mod tests {
             send_reports: true,
             failure_reports: true,
             quarantine_folder: String::from("Junk"),
+            arc_trusted_sealers: vec![String::from("google.com"), String::from("outlook.com")],
         };
         let octets = encode(&original).expect("encodable");
         let relue = decode(&octets).expect("relisible");
@@ -2661,6 +2683,7 @@ mod tests {
             send_reports: true,
             failure_reports: true,
             quarantine_folder: String::from("Junk"),
+            arc_trusted_sealers: vec![String::from("google.com"), String::from("outlook.com")],
         };
         // TOUT EST DEMANDÉ, et il ne manque QUE le résolveur.
         assert!(config.spf.resolvers.is_empty());

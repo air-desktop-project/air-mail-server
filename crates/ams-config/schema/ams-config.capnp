@@ -848,6 +848,18 @@ struct Dmarc {
   # perdre, et il n'y a donc rien à découvrir avant de l'ouvrir.
   quarantineFolder @8 :Text;
 
+  # Les scelleurs ARC (RFC 8617) dont on croit la parole : un `dmarc=fail`
+  # n'est passé outre que si la chaîne vaut `pass`, que son DERNIER scelleur
+  # (`d=` de l'`ARC-Seal` de plus haute instance) figure ici au domaine exact,
+  # et que son `ARC-Authentication-Results` dit le `From:` authentifié.
+  #
+  # VIDE PAR DÉFAUT, ET VIDE NE CHANGE AUCUNE DÉCISION : ARC se vérifie et se
+  # consigne, sans plus. Une chaîne valide prouve que personne ne l'a altérée,
+  # pas que son scelleur est honnête — c'est une décision de confiance, et elle
+  # se prend ici, nommément. Un fichier écrit avant ce champ décode une liste
+  # vide.
+  arcTrustedSealers @9 :List(Text);
+
   enum Enforcement {
     # On évalue, on retient, on n'oppose rien. L'état où l'on découvre ce qu'une
     # politique refuserait AVANT de la laisser refuser — et il faut y rester

@@ -71,7 +71,8 @@ pub use sign::{SIGNATURE_FIELD_MAX, Signer, SigningKey};
 // laisserait deux versions de `rand_core` diverger sans que rien ne le dise.
 pub use rsa::rand_core::{TryCryptoRng, TryRng};
 pub use signature::{Algorithm, Signature, SignedHeaders};
-pub use tag::{Tag, Tags};
+pub use tag::{Tag, Tags, sans_blancs};
 pub use verify::{
-    BodyHasher, DIGEST_LEN, HeaderHasher, hash_signed_headers, verifier_la_signature, verify,
+    BodyHasher, DIGEST_LEN, HeaderHasher, hash_listed_headers, hash_signed_headers,
+    verifier_la_signature, verify,
 };

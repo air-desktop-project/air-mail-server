@@ -1,0 +1,6 @@
+ARC-Seal: i=1; a=ed25519-sha256; cv=none; d=liste.example.org; s=s1; t=1; b=AAAA
+ARC-Message-Signature: i=1; a=ed25519-sha256; c=relaxed/relaxed; d=liste.example.org; s=s1; h=from; bh=AAAA; b=AAAA
+ARC-Authentication-Results: i=1; mx.liste.example.org; dmarc=pass header.from=marque.com
+From: auteur@marque.com
+
+Bonjour.

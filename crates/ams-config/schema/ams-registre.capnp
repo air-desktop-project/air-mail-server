@@ -178,6 +178,20 @@ struct Dmarc {
   ecartee @4 :Bool;
 }
 
+# Ce qu'une chaîne ARC a donné (RFC 8617), et ce qu'on en a fait.
+struct Arc {
+  # `none`, `pass`, `fail` ou `tempError`.
+  resultat @0 :Resultat;
+  # La plus haute instance lue ; zéro si aucune ne l'a été.
+  instances @1 :UInt32;
+  # Le `d=` du dernier `ARC-Seal`, ou vide.
+  scelleur @2 :Text;
+  # L'échec DMARC a-t-il été passé outre sur la foi de cette chaîne ?
+  rattrapage @3 :Bool;
+  # Pourquoi `fail`, en un mot (`seal-signature`, `incomplete`…), ou vide.
+  raison @4 :Text;
+}
+
 # Un destinataire, et où le message est allé.
 struct Destinataire {
   adresse @0 :Text;
@@ -253,6 +267,9 @@ struct Transaction {
   # Le compte authentifié qui soumet ; vide pour du courrier entrant, et dans
   # les fichiers d'avant 2026-12-20.
   deposant @18 :Text;
+  # La chaîne ARC, si elle a été vérifiée ; absente des fichiers d'avant
+  # 2026-12-28, qui n'en notaient que la présence (`entetes.arc`).
+  arc @19 :Arc;
 }
 
 # Une transaction écrite `acceptee`, que la remise n'a finalement pas pu

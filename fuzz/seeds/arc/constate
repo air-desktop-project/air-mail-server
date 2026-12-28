@@ -1,0 +1,1 @@
+dkim=pass header.d=marque.com; dmarc=pass (commentaire) header.from=marque.com

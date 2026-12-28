@@ -97,6 +97,9 @@ path = "../crates/ams-dns"
 [dependencies.ams-dkim]
 path = "../crates/ams-dkim"
 
+[dependencies.ams-arc]
+path = "../crates/ams-arc"
+
 [dependencies.ams-dmarc]
 path = "../crates/ams-dmarc"
 
@@ -364,6 +367,13 @@ bench = false
 [[bin]]
 name = "fuzz_ams_spf_header"
 path = "fuzz_targets/fuzz_ams_spf_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ams_arc"
+path = "fuzz_targets/fuzz_ams_arc.rs"
 test = false
 doc = false
 bench = false

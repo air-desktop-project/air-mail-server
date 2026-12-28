@@ -1,0 +1,15 @@
+[package]
+name = "ams-arc"
+description = "ARC (RFC 8617) : vérification d'une chaîne reçue, sans entrée-sortie"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ams-dkim = { workspace = true }
+
+[lints]
+workspace = true

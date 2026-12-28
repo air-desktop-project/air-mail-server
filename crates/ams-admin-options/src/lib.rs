@@ -229,6 +229,10 @@ pub struct Options {
     /// **Vide, la quarantaine n'existe pas** : le message va dans la boîte de
     /// réception, et le rapport dit `none`, parce que c'est la vérité.
     pub dmarc_quarantine: Option<String>,
+    /// Les scelleurs ARC dont on croit la parole, en minuscules.
+    ///
+    /// **Vide par défaut, et vide ne change aucune décision.**
+    pub arc_trusted_sealers: Vec<String>,
     /// Les seuils du garde — le `x` et le `y` de C8, et le reste.
     ///
     /// **RIEN ICI N'EST UNE CONSTANTE**, dit C8 ; il fallait donc que l'outil
@@ -399,6 +403,9 @@ impl Default for Options {
             // ILS PORTENT LE COURRIER DE QUELQU'UN. Le défaut n'en compose pas.
             dmarc_failures: false,
             dmarc_quarantine: None,
+            // AUCUN SCELLEUR N'EST CRU PAR DÉFAUT : une chaîne ARC valide ne
+            // prouve pas que son scelleur dit vrai.
+            arc_trusted_sealers: Vec::new(),
             // PAS DE RELAIS PAR DÉFAUT. Un serveur qu'on met à jour ne devient
             // pas un émetteur sans que personne l'ait décidé — la même règle que
             // pour `--dmarc-send`, et pour la même raison.
@@ -527,6 +534,7 @@ impl Options {
                 send_reports: self.dmarc_send,
                 failure_reports: self.dmarc_failures,
                 quarantine_folder: self.dmarc_quarantine.clone().unwrap_or_default(),
+                arc_trusted_sealers: self.arc_trusted_sealers.clone(),
             },
             dkim: Dkim {
                 selector: self.dkim_selector.clone().unwrap_or_default(),
@@ -656,6 +664,34 @@ fn nom_de_dossier(brut: &str) -> Result<String, ArgError> {
         )));
     }
     Ok(String::from(brut))
+}
+
+/// Un scelleur ARC : un nom de domaine, mis en minuscules, sans point final.
+///
+/// **Au moins deux étiquettes** : `com` seul ferait croire tout scelleur d'un
+/// suffixe entier — c'est-à-dire n'importe qui.
+///
+/// # Errors
+///
+/// [`ArgError`] si ce n'est pas un nom de domaine complet.
+pub fn arc_sealer(brut: &str) -> Result<String, ArgError> {
+    let domaine = brut.strip_suffix('.').unwrap_or(brut).to_ascii_lowercase();
+    let etiquettes_valables = domaine.split('.').all(|etiquette| {
+        !etiquette.is_empty()
+            && etiquette.len() <= 63
+            && !etiquette.starts_with('-')
+            && !etiquette.ends_with('-')
+            && etiquette
+                .bytes()
+                .all(|octet| octet.is_ascii_alphanumeric() || octet == b'-')
+    });
+    if domaine.len() > 253 || !domaine.contains('.') || !etiquettes_valables {
+        return Err(ArgError::new(format!(
+            "`{brut}` n'est pas un domaine de scelleur ARC : il en faut un nom complet, \
+             comme `google.com` — au moins deux étiquettes, lettres, chiffres et tirets"
+        )));
+    }
+    Ok(domaine)
 }
 
 /// Le texte des options de `config write`.
@@ -1200,10 +1236,18 @@ OPTIONS DE `config write`
     signature DKIM a rendu `temperror` est AJOURNÉ (`451 4.4.3`) : le mécanisme
     qui aurait aligné n'a peut-être pas pu répondre, et le pair réessaiera.
 
-    UN TRANSFERT N'EST PAS RECONNU : ce serveur ne vérifie pas ARC (RFC 8617).
-    Une liste ou une redirection qui casse DKIM et réémet sous le `From:`
-    d'origine d'un domaine en `p=reject` est refusée. Une liste qui réécrit le
-    `From:` (ce que font les listes courantes) n'est pas concernée.
+    ARC (RFC 8617) SE VÉRIFIE ET SE CONSIGNE, SANS RIEN DÉCIDER PAR DÉFAUT. Une
+    liste ou une redirection qui casse DKIM et réémet sous le `From:` d'origine
+    d'un domaine en `p=reject` est refusée — sauf si `--arc-trusted-sealer
+    <domaine>` (RÉPÉTABLE) nomme son DERNIER scelleur, que la chaîne vaut `pass`,
+    et que ce scelleur dit lui-même `dmarc=pass` ou un `dkim=pass` aligné pour le
+    `From:`. Le domaine se compare EXACTEMENT : un sous-domaine peut avoir été
+    délégué à un tiers. Une chaîne valide prouve que personne ne l'a altérée,
+    pas que son scelleur dit vrai : c'est une décision de confiance, et elle se
+    prend ici, nommément. Valeurs à envisager, après avoir lu le `d=` de leur
+    `ARC-Seal` sur un message réel : `google.com`, `outlook.com`, `icloud.com`.
+    Une liste qui réécrit le `From:` (ce que font les listes courantes) n'est
+    pas concernée.
 
     LES RAPPORTS AGRÉGÉS (RFC 7489 §7.2) NE SONT COMPOSÉS QUE SI UN DOSSIER EST
     NOMMÉ : `--dmarc-report-dir /var/spool/ams/rapports`. Ils y sont DÉPOSÉS, pas
@@ -1690,6 +1734,12 @@ where
             "--dmarc-quarantine-folder" => {
                 options.dmarc_quarantine = Some(nom_de_dossier(&valeur()?)?);
             }
+            "--arc-trusted-sealer" => {
+                let domaine = arc_sealer(&valeur()?)?;
+                if !options.arc_trusted_sealers.contains(&domaine) {
+                    options.arc_trusted_sealers.push(domaine);
+                }
+            }
             "--dmarc-org-name" => options.dmarc_org_name = Some(valeur()?),
             "--dmarc-report-email" => options.dmarc_report_email = Some(valeur()?),
             // ZÉRO EST LICITE ICI, ET IL VEUT DIRE « UN JOUR ». C'est la valeur
@@ -2048,6 +2098,10 @@ where
             "--dmarc-quarantine-folder",
         ),
         (options.dmarc_report_dir.is_some(), "--dmarc-report-dir"),
+        (
+            !options.arc_trusted_sealers.is_empty(),
+            "--arc-trusted-sealer",
+        ),
         (options.dmarc_send, "--dmarc-send"),
         (options.dmarc_failures, "--dmarc-failure-reports"),
     ]
@@ -3236,6 +3290,89 @@ mod tests {
             erreur.message.contains("--public-suffix-list")
                 && erreur.message.contains("--resolver"),
             "« {} » ne dit pas ce qui manque",
+            erreur.message
+        );
+    }
+
+    // ── LES SCELLEURS ARC DE CONFIANCE ──────────────────────────────────────
+
+    /// **SANS L'OPTION, AUCUN SCELLEUR N'EST CRU.**
+    #[test]
+    fn sans_option_aucun_scelleur_arc_n_est_cru() {
+        let config = ecrire(&["--domain", "mail.example.com"]).en_configuration();
+        assert!(config.dmarc.arc_trusted_sealers.is_empty());
+    }
+
+    /// Répétable, en minuscules, sans point final, et sans doublon.
+    #[test]
+    fn les_scelleurs_arc_traversent_jusqu_a_la_configuration() {
+        let config = ecrire(&[
+            "--public-suffix-list",
+            "/etc/ams/psl.dat",
+            "--resolver",
+            "127.0.0.1:53",
+            "--arc-trusted-sealer",
+            "Google.com.",
+            "--arc-trusted-sealer",
+            "outlook.com",
+            "--arc-trusted-sealer",
+            "google.com",
+        ])
+        .en_configuration();
+        assert_eq!(
+            config.dmarc.arc_trusted_sealers,
+            ["google.com", "outlook.com"]
+        );
+    }
+
+    /// **UN SUFFIXE N'EST PAS UN SCELLEUR** : `com` ferait croire n'importe qui.
+    #[test]
+    fn un_scelleur_qui_n_est_pas_un_domaine_est_refuse() {
+        for brut in [
+            "com",
+            "",
+            ".",
+            "a..b",
+            "-a.example",
+            "a-.example",
+            "a_b.example",
+            "exemple.example/",
+            &std::format!("{}.example", "a".repeat(64)),
+            &std::format!("{}example", "a.".repeat(127)),
+        ] {
+            let erreur = parse(
+                [
+                    "--public-suffix-list",
+                    "/etc/ams/psl.dat",
+                    "--resolver",
+                    "127.0.0.1:53",
+                    "--arc-trusted-sealer",
+                    brut,
+                ]
+                .as_slice(),
+            )
+            .expect_err("refusé");
+            assert!(
+                erreur.message.contains("scelleur ARC"),
+                "{brut} : {}",
+                erreur.message
+            );
+        }
+    }
+
+    /// L'option sans valeur est refusée.
+    #[test]
+    fn un_scelleur_arc_sans_valeur_est_refuse() {
+        assert!(parse(["--arc-trusted-sealer"].as_slice()).is_err());
+    }
+
+    /// **UN SCELLEUR SANS ÉVALUATION DMARC NE RATTRAPERAIT RIEN.**
+    #[test]
+    fn un_scelleur_arc_sans_dmarc_est_refuse() {
+        let erreur = parse(["--arc-trusted-sealer", "google.com"].as_slice()).expect_err("refusé");
+        assert!(
+            erreur.message.contains("--arc-trusted-sealer"),
+            "{}",
             erreur.message
         );
     }

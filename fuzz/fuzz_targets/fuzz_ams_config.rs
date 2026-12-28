@@ -94,6 +94,8 @@ struct Entree {
     /// Cette crate les transporte ; c'est ailleurs qu'on refuse ce qui n'est pas
     /// un nom, et le lui faire faire ici cacherait ce partage.
     rapports: [String; 3],
+    /// Les scelleurs ARC crus.
+    scelleurs: Vec<String>,
     /// Le dossier de quarantaine DMARC, LIBRE lui aussi : c'est
     /// `air-mail-admin` qui exige un nom de boîte recevable, pas le format.
     quarantaine: String,
@@ -371,6 +373,7 @@ fuzz_target!(|entree: Entree| {
             send_reports: entree.remet,
             failure_reports: entree.echecs,
             quarantine_folder: entree.quarantaine.clone(),
+            arc_trusted_sealers: entree.scelleurs.clone(),
         },
         tlsrpt: ams_config::Tlsrpt {
             directory: entree.tlsrpt.clone(),

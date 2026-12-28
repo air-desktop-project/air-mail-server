@@ -37,7 +37,7 @@ use sha2::{Digest as _, Sha256};
 use crate::base64::decoder_base64;
 use crate::body::BodyCanon;
 use crate::canonical::{Canon, Trailer, canonicalize_header, canonicalize_header_parts};
-use crate::signature::{Algorithm, Signature, etendue_du_b};
+use crate::signature::{Algorithm, Signature, SignedHeaders, etendue_du_b};
 use crate::{Error, PublicKeyRecord};
 
 /// La taille d'un condensat SHA-256.
@@ -203,10 +203,24 @@ pub fn hash_signed_headers<'a, F, I>(
     F: Fn() -> I,
     I: Iterator<Item = (&'a [u8], &'a [u8])>,
 {
-    for (rang, nom) in signature.signed_headers().enumerate() {
+    hash_listed_headers(signature.headers, hasher, fields);
+}
+
+/// Condense les champs qu'une liste `h=` BRUTE nomme, selon les mêmes règles
+/// que [`hash_signed_headers`].
+///
+/// C'est la même opération pour l'`ARC-Message-Signature` (RFC 8617 §4.1.2),
+/// qui a la syntaxe d'un `DKIM-Signature` sans en être un : son `i=` est un
+/// rang, pas une identité, et il n'a pas de `v=`.
+pub fn hash_listed_headers<'a, F, I>(headers: &[u8], hasher: &mut HeaderHasher, fields: F)
+where
+    F: Fn() -> I,
+    I: Iterator<Item = (&'a [u8], &'a [u8])>,
+{
+    let noms = || SignedHeaders::new(headers);
+    for (rang, nom) in noms().enumerate() {
         // Combien de fois ce nom a-t-il déjà été demandé avant ce rang ?
-        let deja = signature
-            .signed_headers()
+        let deja = noms()
             .take(rang)
             .filter(|autre| autre.eq_ignore_ascii_case(nom))
             .count();

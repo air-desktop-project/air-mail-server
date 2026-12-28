@@ -60,6 +60,7 @@ ams-config = { workspace = true }
 # DKIM (C9) : la boucle conduit la vérification — elle seule a le droit
 # d'attendre une clé — mais elle n'en décide rien.
 ams-dkim = { workspace = true }
+ams-arc = { workspace = true }
 # DMARC (C9) : c'est le seul endroit où un message est refusé pour ce qu'il
 # prétend être.
 ams-dmarc = { workspace = true }

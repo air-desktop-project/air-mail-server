@@ -866,6 +866,7 @@ pub fn resultats_absents(nous: &[u8]) -> Vec<u8> {
             dkim: &[],
             dmarc: None,
             auth: None,
+            arc: None,
         },
     )
     .map(<[u8]>::to_vec)
@@ -2956,6 +2957,7 @@ pub(crate) mod signature_locale {
                 dkim: &[],
                 dmarc: None,
                 auth: Some(&adresse),
+                arc: None,
             },
         )
         .expect("composable");
