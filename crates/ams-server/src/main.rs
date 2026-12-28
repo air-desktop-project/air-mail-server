@@ -1655,7 +1655,7 @@ async fn servir(fichier: &Path) -> Result<(), String> {
             if options.dmarc.arc_trusted_sealers.is_empty() {
                 String::from(
                     "ARC vérifié et consigné ; AUCUN scelleur cru, aucun échec DMARC n'est \
-                     rattrapé (`air-mail-admin config set … --arc-trusted-sealers …`)",
+                     rattrapé (`air-mail-admin config write … --arc-trusted-sealer …`)",
                 )
             } else {
                 format!(
