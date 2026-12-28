@@ -1,6 +1,7 @@
 # ARC (RFC 8617) — ce que fait air-mail-server d'une chaîne reçue
 
-**Statut : PROPOSITION, à ratifier.** Rédigée le 2026-12-28, après le passage
+**Statut : RATIFIÉE le 2026-12-28** (voir §9), livrée en 0.2.87. Rédigée le
+2026-12-28 comme proposition, après le passage
 de DMARC en `enforce` par défaut (0.2.86). Elle couvre les phases 1 à 3 de
 `feuille-de-route.md` : vérifier, consigner, et — sous conditions strictes —
 passer outre un échec DMARC. Le sceau sortant (phase 4) reste hors périmètre.
@@ -193,3 +194,20 @@ Le relevé mensuel (`ams-releve-arc`) compte les messages entrants portant ARC
 et ceux qui échouent aussi en DMARC. Avec cette version, le registre dit en
 plus **quel scelleur** et **si la chaîne vaut** : la liste de confiance se
 décide sur ces chiffres, pas sur une intuition.
+
+## 9. Ratification du 28.12.2026
+
+Les questions du §7 ont été tranchées le 2026-12-28. Le tableau du §7 est
+conservé tel qu'il a été soumis ; ce qui suit fait foi.
+
+| | Décision |
+|---|---|
+| **Q-1** | **Liste vide dans le code.** `google.com`, `outlook.com` et `icloud.com` seront ajoutés plus tard sur les serveurs, un par un, après relevé du `d=` réel de leur `ARC-Seal` sur un message reçu. La 0.2.87 se déploie sans aucun `--arc-trusted-sealer` : ARC est vérifié et consigné, aucune décision ne change. |
+| **Q-2** | **Oui** : domaine exact, sans sous-domaines. |
+| **Q-3** | **Oui** : `arc=temperror` est écrit sur une panne. |
+| **Q-4** | **Oui** : huit clés distinctes au plus par chaîne. |
+| **Q-5** | **Oui** : seule l'AAR du dernier scelleur est lue ; `dmarc=pass` ou `dkim=pass` aligné, `spf=pass` seul écarté. |
+| **Q-6** | **Non** : pas de sceau sortant. |
+| **Q-7** | **Oui, dans une PR suivante** : `trusted_forwarder` n'est pas écrit dans les rapports agrégés de la 0.2.87. |
+| **Q-8** | **Oui** : la panne d'une chaîne de confiance ajourne en `451 4.4.3`. |
+| **Q-9** | **Oui** : le rattrapage vaut aussi pour `p=quarantine`. |
