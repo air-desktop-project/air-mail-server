@@ -498,12 +498,15 @@ fn statut_de(code: Code, texte: &[u8]) -> Option<Status> {
         // texte, écrit à la main. Elles passent par la table comme les autres :
         // deux endroits qui décident du même état finissent par en donner deux.
         b"Message rejected: sender domain policy (DMARC)" => Some(Status::POLICY),
-        b"Temporary error while checking sender domain policy (DMARC), try again later" => {
+        b"Sender address rejected: not authorized by SPF" => Some(Status::SPF_REFUSED),
+        // UNE SEULE BRANCHE POUR LES TROIS PANNES DE DNS : elles disent la même
+        // chose au pair, et trois branches identiques se laissent fusionner par
+        // le compilateur, au point que la mesure de couverture en perd une.
+        b"Temporary error while checking SPF, try again later"
+        | b"Temporary error while checking sender domain, try again later"
+        | b"Temporary error while checking sender domain policy (DMARC), try again later" => {
             Some(Status::DNS_TEMP)
         }
-        b"Sender address rejected: not authorized by SPF" => Some(Status::SPF_REFUSED),
-        b"Temporary error while checking SPF, try again later" => Some(Status::DNS_TEMP),
-        b"Temporary error while checking sender domain, try again later" => Some(Status::DNS_TEMP),
         // `1.8` — « Bad sender's system address » : le domaine ne peut rien
         // recevoir, donc aucun rapport ne reviendra.
         b"Sender address rejected: domain not found" => Some(Status::SENDER_SYSTEM),
@@ -3013,7 +3016,9 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         let limites = self.config.limits();
         // LE DOMAINE N'EST CITÉ QUE S'IL SE LIT COMME UN NOM, et que la réponse
         // qui le porte tient là où elle doit aller ; sinon, mot pour mot, la
-        // réponse générique.
+        // réponse générique — et son code étendu vient de la TABLE, comme pour
+        // toutes les autres réponses. Un tampon qui ne tient même pas celle-là
+        // se dit comme pour toute réponse : `BufferTooSmall`.
         let texte = nom_citable(domaine)
             .then(|| {
                 prefixer(
@@ -3024,7 +3029,10 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
             })
             .flatten()
             .filter(|texte| encoded_len(&[texte], limites).is_ok_and(|long| long <= out.len()))
-            .or_else(|| prefixer(&mut generique, Status::POLICY, TEXTE))
+            .or_else(|| {
+                statut_de(Code::MAILBOX_UNAVAILABLE, TEXTE)
+                    .and_then(|statut| prefixer(&mut generique, statut, TEXTE))
+            })
             .unwrap_or(TEXTE);
         let reply =
             encode(out, Code::MAILBOX_UNAVAILABLE, &[texte], limites).map_err(Error::Reply)?;
@@ -5828,8 +5836,8 @@ mod tests {
                     b"email.marque.com",
                     &mut minuscule,
                 )
-                .map(|tour| tour.reply().len()),
-            Err(Error::Reply(SmtpError::BufferTooSmall { needed: 58 }))
+                .err(),
+            Some(Error::Reply(SmtpError::BufferTooSmall { needed: 58 }))
         );
     }
 
