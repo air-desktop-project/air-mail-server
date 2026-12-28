@@ -35,8 +35,8 @@
 #![no_main]
 
 use ams_mime::{
-    AUTHRES_MAX, AUTHRES_RESERVE, Authentication, DkimResult, DkimSeen, DmarcResult, SpfIdentity,
-    SpfResult, authres_max, pad_authres, write_authres,
+    AUTHRES_MAX, AUTHRES_RESERVE, ArcResult, ArcSeen, Authentication, DkimResult, DkimSeen,
+    DmarcResult, SpfIdentity, SpfResult, authres_max, pad_authres, write_authres,
 };
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -59,7 +59,19 @@ struct Entree {
     dmarc: Option<(u8, Vec<u8>)>,
     /// Le compte d'une soumission authentifiée (§2.7.4), s'il y en a un.
     auth: Option<Vec<u8>>,
+    /// La chaîne ARC : résultat, instance, scelleur, rattrapage.
+    arc: Option<(u8, u8, Vec<u8>, bool)>,
     place: u16,
+}
+
+/// Un résultat ARC, depuis un octet quelconque.
+fn arc(brut: u8) -> ArcResult {
+    match brut % 4 {
+        0 => ArcResult::None,
+        1 => ArcResult::Pass,
+        2 => ArcResult::Fail,
+        _ => ArcResult::TempError,
+    }
 }
 
 /// Un résultat SPF, depuis un octet quelconque.
@@ -124,6 +136,15 @@ fuzz_target!(|entree: Entree| {
         }),
         dkim: &signatures,
         auth: entree.auth.as_deref(),
+        arc: entree
+            .arc
+            .as_ref()
+            .map(|(brut, instance, scelleur, rattrape)| ArcSeen {
+                result: arc(*brut),
+                instance: *instance,
+                sealer: scelleur,
+                dmarc_override: *rattrape,
+            }),
         dmarc: entree
             .dmarc
             .as_ref()
@@ -152,7 +173,10 @@ fuzz_target!(|entree: Entree| {
             // `auth=` EST UN RÉSULTAT COMME LES AUTRES au sens du comptage :
             // il a son `;` devant lui, et l'oublier ici ferait croire qu'un
             // résultat est apparu de nulle part.
-            + usize::from(entree.auth.is_some());
+            + usize::from(entree.auth.is_some())
+            // `arc=` aussi — et le scelleur, qui vient du message, ne doit pas
+            // en ajouter un : il s'écrit en commentaire, ou pas du tout.
+            + usize::from(entree.arc.is_some());
         verifier(ecrit, annonces);
 
         // ── LE MÊME, REMPLI À UNE PLACE QUELCONQUE ──────────────────────────
