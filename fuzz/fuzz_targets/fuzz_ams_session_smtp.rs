@@ -16,6 +16,12 @@
 //! court*, donc aussi la fuite d'un nom de boîte dans un message d'erreur — le
 //! genre de détail qui transforme un serveur en annuaire.
 //!
+//! **UNE SEULE EXCEPTION, BORNÉE** (0.2.86) : le `550` d'un refus DMARC nomme
+//! le domaine d'auteur — celui que le pair a lui-même écrit dans son `From:`.
+//! Cette cible exige qu'il ne le fasse que sous la forme exacte prévue, et
+//! seulement pour un nom d'hôte (lettres, chiffres, `-`, `.`, 253 octets au
+//! plus).
+//!
 //! Harnais **pur** : aucune entrée-sortie (C1).
 
 #![no_main]
@@ -82,6 +88,9 @@ enum Evenement {
     ReponseSasl(Vec<u8>),
     /// Le message a été lu.
     MessageRegle(u8),
+    /// Le message a été lu, et DMARC le refuse au nom de CE domaine — choisi
+    /// par le pair, puisque c'est lui qui écrit le `From:`.
+    RefusDmarc(Vec<u8>),
 }
 
 #[derive(Debug, Arbitrary)]
@@ -157,6 +166,7 @@ fn vocabulaire() -> Vec<Vec<u8>> {
         "421 4.3.2 Service not available, closing transmission channel",
         "451 4.3.0 Message not accepted, try again later",
         "550 5.7.1 Message rejected: sender domain policy (DMARC)",
+        "451 4.4.3 Temporary error while checking sender domain policy (DMARC), try again later",
         "550 5.7.23 Sender address rejected: not authorized by SPF",
         "451 4.4.3 Temporary error while checking SPF, try again later",
         // Les paramètres ESMTP qu'on ne sert pas (§4.1.1.11).
@@ -364,14 +374,48 @@ fuzz_target!(|entree: Entree| {
                 }
             }
             Evenement::MessageRegle(choix) => {
-                let verdict = match choix % 3 {
+                let verdict = match choix % 5 {
                     0 => DataOutcome::Accepted,
                     1 => DataOutcome::RejectedPermanent,
+                    2 => DataOutcome::RejectedByPolicy,
+                    3 => DataOutcome::DeferredByPolicy,
                     _ => DataOutcome::RejectedTemporary,
                 };
                 if let Ok(tour) = session.on_data_settled(verdict, &mut tampon) {
                     verifier_reponse_a_une_commande(tour.reply(), &connu);
                     assert_eq!(tour.action(), Action::Continue);
+                }
+            }
+            Evenement::RefusDmarc(domaine) => {
+                // **LE SEUL ÉCHO PERMIS** (0.2.86) : le domaine d'auteur, et
+                // seulement s'il se lit comme un nom d'hôte. Toute autre forme
+                // rend la réponse générique, qui est dans le vocabulaire.
+                if let Ok(tour) = session.on_data_settled_for_author(
+                    DataOutcome::RejectedByPolicy,
+                    &domaine,
+                    &mut tampon,
+                ) {
+                    let reply = tour.reply();
+                    assert_eq!(tour.action(), Action::Continue);
+                    if connu.iter().any(|attendu| attendu == reply) {
+                        verifier_reponse_a_une_commande(reply, &connu);
+                    } else {
+                        let mut attendu =
+                            b"550 5.7.1 Message rejected: sender domain policy (DMARC) of "
+                                .to_vec();
+                        attendu.extend_from_slice(&domaine);
+                        attendu.extend_from_slice(b"\r\n");
+                        assert_eq!(reply, attendu.as_slice(), "écho hors de la forme permise");
+                        assert!(
+                            !domaine.is_empty()
+                                && domaine.len() <= 253
+                                && domaine.iter().all(|octet| {
+                                    octet.is_ascii_alphanumeric() || matches!(octet, b'-' | b'.')
+                                }),
+                            "un domaine non citable a été cité : {:?}",
+                            String::from_utf8_lossy(&domaine)
+                        );
+                    }
                 }
             }
             Evenement::Ligne(ligne) => {

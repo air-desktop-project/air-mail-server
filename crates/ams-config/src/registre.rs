@@ -290,7 +290,10 @@ pub struct Dmarc {
     pub resultat: Resultat,
     /// Le domaine du `From:`.
     pub domaine: String,
-    /// La politique publiée.
+    /// La politique publiée : `none`, `quarantine` ou `reject`.
+    ///
+    /// **Vide quand elle n'a pas pu être lue** (`temperror`, 0.2.86) : le
+    /// message a alors été remis sans jugement, et c'est ce que la case dit.
     pub politique: String,
     /// Appliquée, et non seulement publiée.
     pub appliquee: bool,

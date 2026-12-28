@@ -306,6 +306,23 @@ Le cœur du sujet, et ce n'est pas de la cryptographie.
 C'est à ce moment-là, et pas avant, que `--dmarc enforce` devient tenable sans
 sacrifier le courrier réexpédié.
 
+> **Correction (0.2.86).** La phrase ci-dessus disait :
+> « C'est à ce moment-là, et pas avant, que `--dmarc enforce` devient tenable
+> sans sacrifier le courrier réexpédié. »
+>
+> `--dmarc enforce` est devenu le défaut AVANT ARC. Ce qui a décidé : en
+> observation, une usurpation pure (`dmarc=fail` sous `p=reject; sp=reject`,
+> sans DKIM, SPF `softfail`) est remise à la boîte qu'elle vise, alors que le
+> domaine a demandé son rejet. Le raisonnement ci-dessus supposait un courrier
+> réexpédié en échec assez fréquent pour peser plus lourd que ces usurpations ;
+> les alias de ce serveur remettent en local, et le relevé (`ams-releve-arc`)
+> dira si ce courrier existe.
+>
+> **Ce qui reste vrai** : une redirection d'un tiers vers une boîte d'ici, qui
+> casserait DKIM sous un `From:` en `p=reject`, sera refusée tant que la
+> phase 3 n'existe pas. Le relevé mensuel (`ams-releve-arc`) compte
+> `arc_et_fail` ; c'est ce chiffre qui dira s'il faut la faire.
+
 ---
 
 ## Phase 4 — sceller en réexpédition — **probablement jamais**

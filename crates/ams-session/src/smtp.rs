@@ -3,7 +3,7 @@
 use ams_proto_smtp::{
     ChunkEvent, ChunkReceiver, Class, ClientId, Code, Command, DataEvent, DataFault, DataReceiver,
     ENVID_MAX, Error as SmtpError, Notify, ORCPT_MAX, Parameter, Parameters, Path, Ret, Status,
-    decode_xtext, encode, parse_orcpt,
+    decode_xtext, encode, encoded_len, parse_orcpt,
 };
 use ams_sasl::{decode_base64, parse_plain};
 use core::net::IpAddr;
@@ -498,6 +498,9 @@ fn statut_de(code: Code, texte: &[u8]) -> Option<Status> {
         // texte, écrit à la main. Elles passent par la table comme les autres :
         // deux endroits qui décident du même état finissent par en donner deux.
         b"Message rejected: sender domain policy (DMARC)" => Some(Status::POLICY),
+        b"Temporary error while checking sender domain policy (DMARC), try again later" => {
+            Some(Status::DNS_TEMP)
+        }
         b"Sender address rejected: not authorized by SPF" => Some(Status::SPF_REFUSED),
         b"Temporary error while checking SPF, try again later" => Some(Status::DNS_TEMP),
         b"Temporary error while checking sender domain, try again later" => Some(Status::DNS_TEMP),
@@ -601,6 +604,18 @@ pub enum DataOutcome {
     RejectedSubmission(SubmissionFault),
     /// Refusé **pour l'instant** : le pair doit réessayer.
     RejectedTemporary,
+    /// Ajourné parce que la politique du domaine d'auteur condamnerait ce
+    /// message, mais qu'une vérification n'a pas abouti (0.2.86).
+    ///
+    /// # Pourquoi pas un refus
+    ///
+    /// DMARC a rendu `fail` sous `p=reject`, ET une signature DKIM ou SPF a
+    /// rendu `temperror` : le mécanisme qui aurait aligné n'a peut-être
+    /// simplement pas pu répondre. Refuser définitivement perdrait un message
+    /// légitime ; l'accepter laisserait passer une usurpation. Un `451` ne
+    /// perd rien et ne livre rien : le pair réessaie, et la vérification
+    /// suivante tranche.
+    DeferredByPolicy,
 }
 
 /// Ce qui empêche de prendre en charge un message soumis.
@@ -995,6 +1010,45 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         outcome: DataOutcome,
         out: &'b mut [u8],
     ) -> Result<Turn<'b>, Error> {
+        self.regler(outcome, b"", out)
+    }
+
+    /// Comme [`Self::on_data_settled`], en NOMMANT le domaine d'auteur dont la
+    /// politique refuse le message (0.2.86).
+    ///
+    /// # Pourquoi le nommer
+    ///
+    /// Un `550` qui dit « DMARC » sans dire de quel domaine laisse l'expéditeur
+    /// honnête — un relais, une liste — deviner lequel des domaines qu'il
+    /// manipule a parlé. Le domaine n'apprend rien à un usurpateur : c'est
+    /// celui qu'il a lui-même écrit dans le `From:`.
+    ///
+    /// Le domaine n'est cité que s'il est un nom d'hôte lisible (lettres,
+    /// chiffres, `-` et `.`, au plus 253 octets) et que la réponse tient dans
+    /// le tampon et la borne de réponse ; sinon la réponse est celle de
+    /// [`Self::on_data_settled`], mot pour mot. Rien de ce que le pair a écrit
+    /// n'entre donc dans une réponse sans avoir été lu comme un nom.
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::on_data_settled`].
+    pub fn on_data_settled_for_author<'b>(
+        &mut self,
+        outcome: DataOutcome,
+        author_domain: &[u8],
+        out: &'b mut [u8],
+    ) -> Result<Turn<'b>, Error> {
+        self.regler(outcome, author_domain, out)
+    }
+
+    /// Le corps commun de [`Self::on_data_settled`] et de
+    /// [`Self::on_data_settled_for_author`].
+    fn regler<'b>(
+        &mut self,
+        outcome: DataOutcome,
+        auteur: &[u8],
+        out: &'b mut [u8],
+    ) -> Result<Turn<'b>, Error> {
         let refus = match self.phase {
             Phase::Looped => {
                 self.quitter_la_transaction();
@@ -1039,9 +1093,10 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
             }
             // On NOMME la raison : le pair doit pouvoir corriger, et il ne
             // corrigera pas ce qu'il ne sait pas.
-            DataOutcome::RejectedByPolicy => self.simple(
-                Code::MAILBOX_UNAVAILABLE,
-                b"Message rejected: sender domain policy (DMARC)",
+            DataOutcome::RejectedByPolicy => self.refus_de_politique(auteur, out),
+            DataOutcome::DeferredByPolicy => self.simple(
+                Code::LOCAL_ERROR,
+                b"Temporary error while checking sender domain policy (DMARC), try again later",
                 out,
             ),
             DataOutcome::RejectedSubmission(faute) => {
@@ -2940,6 +2995,47 @@ impl<'a, P: Policy> SmtpSession<'a, P> {
         })
     }
 
+    /// Le `550 5.7.1` d'un refus DMARC, qui nomme le domaine quand il le peut.
+    ///
+    /// Voir [`Self::on_data_settled_for_author`] pour ce qui est cité, et
+    /// quand.
+    fn refus_de_politique<'b>(&self, domaine: &[u8], out: &'b mut [u8]) -> Result<Turn<'b>, Error> {
+        const TEXTE: &[u8] = b"Message rejected: sender domain policy (DMARC)";
+        const DE: &[u8] = b" of ";
+        let mut brut = [0_u8; TEXTE.len() + DE.len() + DOMAINE_CITE_MAX];
+        let mut long = 0_usize;
+        for (case, octet) in brut.iter_mut().zip(TEXTE.iter().chain(DE).chain(domaine)) {
+            *case = *octet;
+            long = long.saturating_add(1);
+        }
+        let mut ligne = [0_u8; LIGNE_MAX + DE.len() + DOMAINE_CITE_MAX];
+        let mut generique = [0_u8; LIGNE_MAX];
+        let limites = self.config.limits();
+        // LE DOMAINE N'EST CITÉ QUE S'IL SE LIT COMME UN NOM, et que la réponse
+        // qui le porte tient là où elle doit aller ; sinon, mot pour mot, la
+        // réponse générique.
+        let texte = nom_citable(domaine)
+            .then(|| {
+                prefixer(
+                    &mut ligne,
+                    Status::POLICY,
+                    brut.get(..long).unwrap_or_default(),
+                )
+            })
+            .flatten()
+            .filter(|texte| encoded_len(&[texte], limites).is_ok_and(|long| long <= out.len()))
+            .or_else(|| prefixer(&mut generique, Status::POLICY, TEXTE))
+            .unwrap_or(TEXTE);
+        let reply =
+            encode(out, Code::MAILBOX_UNAVAILABLE, &[texte], limites).map_err(Error::Reply)?;
+        Ok(Turn {
+            reply,
+            action: Action::Continue,
+            peer_fault: false,
+            refused_recipient: false,
+        })
+    }
+
     /// Une réponse qui REFUSE UN DESTINATAIRE, définitivement.
     ///
     /// Ce n'est pas une faute du pair — voir [`Turn::refused_recipient`].
@@ -2961,6 +3057,24 @@ fn est_bdat(ligne: &[u8]) -> bool {
     ligne
         .get(..4)
         .is_some_and(|verbe| verbe.eq_ignore_ascii_case(b"BDAT"))
+}
+
+/// La longueur d'un nom de domaine, au plus (RFC 1035 §2.3.4, sans le point
+/// final).
+const DOMAINE_CITE_MAX: usize = 253;
+
+/// Ce domaine peut-il être cité tel quel dans une réponse ?
+///
+/// **UN NOM D'HÔTE, ET RIEN D'AUTRE** : lettres, chiffres, `-` et `.`. Une
+/// réponse SMTP ne doit porter ni contrôle, ni espace, ni octet au-delà de
+/// l'ASCII ; un domaine qui en porte n'est pas cité, et la réponse générique
+/// part à sa place.
+fn nom_citable(domaine: &[u8]) -> bool {
+    !domaine.is_empty()
+        && domaine.len() <= DOMAINE_CITE_MAX
+        && domaine
+            .iter()
+            .all(|octet| octet.is_ascii_alphanumeric() || matches!(octet, b'-' | b'.'))
 }
 
 /// La ligne est-elle un `XABOUT`, bien ou mal formé ?
@@ -4185,6 +4299,14 @@ mod tests {
             (
                 DataOutcome::RejectedTemporary,
                 "451 4.3.2 Message not accepted, try again later\r\n",
+            ),
+            (
+                DataOutcome::DeferredByPolicy,
+                "451 4.4.3 Temporary error while checking sender domain policy (DMARC), try again later\r\n",
+            ),
+            (
+                DataOutcome::RejectedByPolicy,
+                "550 5.7.1 Message rejected: sender domain policy (DMARC)\r\n",
             ),
             (
                 DataOutcome::RejectedSubmission(SubmissionFault::MissingAuthor),
@@ -5605,6 +5727,110 @@ mod tests {
         assert!(reponse.contains("DMARC"), "{reponse}");
         // Ce n'est PAS une faute du pair : son message était bien formé.
         assert!(!tour.peer_fault(), "{reponse}");
+    }
+
+    /// Une session arrivée au point final d'un message.
+    fn au_point_final() -> SmtpSession<'static, Verdict> {
+        let mut session = acceptante();
+        identifier(&mut session);
+        jouer(&mut session, b"MAIL FROM:<a@b.co>\r\n");
+        jouer(&mut session, b"RCPT TO:<c@d.co>\r\n");
+        jouer(&mut session, b"DATA\r\n");
+        session
+    }
+
+    /// **LE `550` NOMME LE DOMAINE** (0.2.86) : `email.marque.com`,
+    /// `p=reject`, rien d'aligné.
+    #[test]
+    fn un_refus_dmarc_nomme_le_domaine() {
+        let mut session = au_point_final();
+        let mut tampon = [0_u8; 512];
+        let tour = session
+            .on_data_settled_for_author(
+                DataOutcome::RejectedByPolicy,
+                b"email.marque.com",
+                &mut tampon,
+            )
+            .expect("réponse");
+        assert_eq!(
+            tour.reply(),
+            b"550 5.7.1 Message rejected: sender domain policy (DMARC) of email.marque.com\r\n"
+        );
+        assert!(!tour.peer_fault());
+        // Le domaine est sans effet sur les autres issues.
+        let mut session = au_point_final();
+        let tour = session
+            .on_data_settled_for_author(DataOutcome::Accepted, b"example.com", &mut tampon)
+            .expect("réponse");
+        assert_eq!(tour.reply(), b"250 2.0.0 Message accepted\r\n");
+    }
+
+    /// **CE QUI NE SE LIT PAS COMME UN NOM N'EST PAS CITÉ** : la réponse
+    /// générique part, mot pour mot. Aucun octet du pair hors d'un nom d'hôte
+    /// n'entre dans une réponse.
+    #[test]
+    fn un_domaine_non_citable_rend_la_reponse_generique() {
+        let trop_long = [b'a'; 254];
+        let tout_juste = [b'a'; 253];
+        for domaine in [
+            &b""[..],
+            b"exemple.com\r\n250 OK",
+            b"exemple com",
+            b"\xc3\xa9t\xc3\xa9.fr",
+            b"x_y.example",
+            &trop_long[..],
+        ] {
+            let mut session = au_point_final();
+            let mut tampon = [0_u8; 512];
+            let tour = session
+                .on_data_settled_for_author(DataOutcome::RejectedByPolicy, domaine, &mut tampon)
+                .expect("réponse");
+            assert_eq!(
+                tour.reply(),
+                b"550 5.7.1 Message rejected: sender domain policy (DMARC)\r\n",
+                "{:?}",
+                std::string::String::from_utf8_lossy(domaine)
+            );
+        }
+        // 253 octets tiennent encore.
+        let mut session = au_point_final();
+        let mut tampon = [0_u8; 512];
+        let tour = session
+            .on_data_settled_for_author(DataOutcome::RejectedByPolicy, &tout_juste, &mut tampon)
+            .expect("réponse");
+        assert!(tour.reply().ends_with(b"aaaa\r\n"));
+        assert_eq!(tour.reply().len(), 58 + 4 + 253);
+    }
+
+    /// **UN TAMPON QUI NE TIENT QUE LA RÉPONSE GÉNÉRIQUE LA REÇOIT**, et un
+    /// tampon qui ne tient rien se dit, comme pour toute autre réponse.
+    #[test]
+    fn un_refus_dmarc_qui_ne_tient_pas_se_replie() {
+        let mut session = au_point_final();
+        let mut tampon = [0_u8; 64];
+        let tour = session
+            .on_data_settled_for_author(
+                DataOutcome::RejectedByPolicy,
+                b"email.marque.com",
+                &mut tampon,
+            )
+            .expect("réponse");
+        assert_eq!(
+            tour.reply(),
+            b"550 5.7.1 Message rejected: sender domain policy (DMARC)\r\n"
+        );
+        let mut session = au_point_final();
+        let mut minuscule = [0_u8; 8];
+        assert_eq!(
+            session
+                .on_data_settled_for_author(
+                    DataOutcome::RejectedByPolicy,
+                    b"email.marque.com",
+                    &mut minuscule,
+                )
+                .map(|tour| tour.reply().len()),
+            Err(Error::Reply(SmtpError::BufferTooSmall { needed: 58 }))
+        );
     }
 
     // ── LE `Return-Path:` DE LA REMISE FINALE (RFC 5321 §4.4) ───────────────

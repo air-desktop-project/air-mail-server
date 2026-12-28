@@ -375,10 +375,15 @@ impl Default for Options {
             // embarquer une la ferait vieillir avec le binaire, et personne ne
             // saurait de quand date la sienne.
             public_suffix_list: None,
-            // ON REGARDE AVANT DE REFUSER, et plus longtemps qu'ailleurs : un
+            // **UN `p=reject` S'OPPOSE PAR DÉFAUT** (0.2.86). Le défaut était
+            // l'observation, « plus longtemps qu'ailleurs », parce qu'un
             // domaine qui publie `p=reject` refuse aussi le courrier de ses
-            // propres listes de diffusion.
-            dmarc_enforce: false,
+            // propres listes. Mais l'observation remet une usurpation pure —
+            // `dmarc=fail` sous `p=reject`, sans DKIM, SPF en `softfail` — à
+            // la boîte qu'elle vise, et c'est exactement ce que le domaine a
+            // demandé de refuser. C'est à lui de répondre de ses listes, pas à
+            // ce serveur de les deviner.
+            dmarc_enforce: true,
             // PAS DE DOSSIER PAR DÉFAUT : composer des rapports est un service
             // qu'on rend à autrui, et il se demande. En choisir un d'office
             // ferait écrire un serveur là où l'administrateur ne l'attend pas.
@@ -1183,10 +1188,22 @@ OPTIONS DE `config write`
     sache de quand date la sienne — et s'y tromper fait aligner deux domaines
     étrangers, ce que DMARC existe précisément pour empêcher.
 
-    `--dmarc observe` (le défaut) évalue et retient ; `--dmarc enforce` oppose un
-    550 aux messages qu'un `p=reject` condamne. Restez en observation plus
-    longtemps qu'ailleurs : un domaine qui publie `p=reject` refuse aussi le
-    courrier de ses propres listes de diffusion.
+    `--dmarc enforce` (le défaut depuis la 0.2.86) oppose un `550 5.7.1`, qui
+    nomme le domaine, aux messages qu'un `p=reject` (ou `sp=reject` pour un
+    sous-domaine) condamne, dans la part que `pct=` désigne. `--dmarc observe`
+    évalue et retient sans rien refuser. Un message aligné par SPF OU par DKIM
+    n'est jamais refusé.
+
+    UNE PANNE NE FAIT JAMAIS REFUSER. Une politique qui ne se lit pas
+    (`temperror`) laisse le message être remis, marqué `dmarc=temperror` et
+    consigné au registre. Un `fail` sous `p=reject` alors que SPF ou une
+    signature DKIM a rendu `temperror` est AJOURNÉ (`451 4.4.3`) : le mécanisme
+    qui aurait aligné n'a peut-être pas pu répondre, et le pair réessaiera.
+
+    UN TRANSFERT N'EST PAS RECONNU : ce serveur ne vérifie pas ARC (RFC 8617).
+    Une liste ou une redirection qui casse DKIM et réémet sous le `From:`
+    d'origine d'un domaine en `p=reject` est refusée. Une liste qui réécrit le
+    `From:` (ce que font les listes courantes) n'est pas concernée.
 
     LES RAPPORTS AGRÉGÉS (RFC 7489 §7.2) NE SONT COMPOSÉS QUE SI UN DOSSIER EST
     NOMMÉ : `--dmarc-report-dir /var/spool/ams/rapports`. Ils y sont DÉPOSÉS, pas
@@ -1485,6 +1502,11 @@ where
     S: AsRef<str>,
 {
     let mut options = Options::default();
+    // **`--dmarc enforce` ÉCRIT N'EST PAS `enforce` PAR DÉFAUT** (0.2.86). Le
+    // défaut est sûr sans résolveur : rien n'est évalué, donc rien n'est
+    // refusé. Seule la demande EXPLICITE promet un refus, et c'est elle seule
+    // que l'on confronte à ce qui manque pour évaluer.
+    let mut dmarc_enforce_demande = false;
     // **LA PREMIÈRE ÉCOUTE NOMMÉE REMPLACE LE DÉFAUT ; LES SUIVANTES S'AJOUTENT.**
     // Sans ce drapeau, `--listen 0.0.0.0:25` ouvrirait AUSSI `127.0.0.1:2525` —
     // un port que personne n'a demandé, et une surprise sur un port est un
@@ -1686,7 +1708,10 @@ where
                 let mot = valeur()?;
                 match mot.as_str() {
                     "observe" => options.dmarc_enforce = false,
-                    "enforce" => options.dmarc_enforce = true,
+                    "enforce" => {
+                        options.dmarc_enforce = true;
+                        dmarc_enforce_demande = true;
+                    }
                     autre => {
                         return Err(ArgError::new(format!(
                             "`{autre}` n'est ni `observe` ni `enforce`"
@@ -2014,7 +2039,10 @@ where
     // dossier de file sans émission : elle ne promet rien à personne, et permet
     // de la préparer avant.
     let demande = [
-        (options.dmarc_enforce, "--dmarc enforce"),
+        (
+            options.dmarc_enforce && dmarc_enforce_demande,
+            "--dmarc enforce",
+        ),
         (
             options.dmarc_quarantine.is_some(),
             "--dmarc-quarantine-folder",
@@ -3191,8 +3219,10 @@ mod tests {
         .en_configuration();
         assert_eq!(config.dmarc.quarantine_folder, "Junk");
         assert!(config.dmarc.met_en_quarantaine(&config.spf));
-        // ET SANS `--dmarc enforce` : la quarantaine remet, elle ne refuse pas.
-        assert_eq!(config.dmarc.enforcement, ams_config::Enforcement::Observe);
+        // La quarantaine ne change pas le mode : depuis 0.2.86, il est
+        // `enforce` sans qu'on l'écrive, et un `p=quarantine` se remet quand
+        // même — dans ce dossier.
+        assert_eq!(config.dmarc.enforcement, ams_config::Enforcement::Enforce);
     }
 
     /// **UN DOSSIER SANS ÉVALUATION NE VERRAIT JAMAIS RIEN**, et le silence
@@ -3567,10 +3597,46 @@ mod tests {
         .en_configuration();
         assert_eq!(config.spf.enforcement, ams_config::Enforcement::Enforce);
         assert_eq!(config.dmarc.enforcement, ams_config::Enforcement::Enforce);
-        // Et le défaut RETIENT, sans rien opposer : appliquer se demande.
+        // SPF, par défaut, RETIENT sans rien opposer : appliquer se demande.
         let defaut = ecrire(&["--domain", "mail.example.com"]).en_configuration();
         assert_eq!(defaut.spf.enforcement, ams_config::Enforcement::Observe);
-        assert_eq!(defaut.dmarc.enforcement, ams_config::Enforcement::Observe);
+    }
+
+    /// **PAR DÉFAUT, UN `p=reject` S'OPPOSE** (0.2.86).
+    ///
+    /// Un message `spf=softfail`, sans DKIM, `dmarc=fail` sous
+    /// `p=reject; sp=reject` est une usurpation pure, et il était remis. La
+    /// boucle savait le refuser depuis longtemps ; c'est la
+    /// configuration écrite sans `--dmarc` qui la laissait en observation.
+    /// Une configuration qui évalue DMARC sans rien demander de plus doit
+    /// désormais l'opposer, et `--dmarc observe` reste là pour qui le veut.
+    #[test]
+    fn par_defaut_dmarc_oppose_un_p_reject() {
+        let defaut = ecrire(&[
+            "--domain",
+            "mail.example.com",
+            "--public-suffix-list",
+            "/etc/ams/psl.dat",
+            "--resolver",
+            "127.0.0.1:53",
+        ]);
+        assert!(defaut.dmarc_enforce);
+        assert_eq!(
+            defaut.en_configuration().dmarc.enforcement,
+            ams_config::Enforcement::Enforce
+        );
+        let observe = ecrire(&[
+            "--dmarc",
+            "observe",
+            "--public-suffix-list",
+            "/etc/ams/psl.dat",
+            "--resolver",
+            "127.0.0.1:53",
+        ]);
+        assert_eq!(
+            observe.en_configuration().dmarc.enforcement,
+            ams_config::Enforcement::Observe
+        );
     }
 
     /// **ZÉRO EST LICITE POUR L'INTERVALLE, ET VAUT UN JOUR** — c'est ce que la
