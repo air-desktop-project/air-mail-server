@@ -588,7 +588,8 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/mailboxes</span><span class="portee">mail:read</span></div>
   <pre><code>{ "mailboxes": [
     { "name": "INBOX", "messages": 716, "unseen": 12,
-      "uidNext": 1793, "uidValidity": 1756900000 }
+      "uidNext": 1793, "uidValidity": 1756900000,
+      "highestModseq": 1790000000142 }
 ] }</code></pre>
 </div>
 
@@ -597,7 +598,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
     <span class="verbe get">GET</span>
     <span class="chemin">/v1/mailboxes/{mailbox}</span><span class="portee">mail:read</span>
   </div>
-  <p><code>GET</code> returns a mailbox's state, in the same shape as a list entry — <strong>plus <code>highestModseq</code></strong>, the point of the change journal from which to ask for deltas (see <a href="#r-messages">…/changes</a>). The mailbox list does not carry it: it would mean re-reading every mailbox.</p>
+  <p><code>GET</code> returns a mailbox's state, in the same shape as a list entry — <strong>plus <code>highestModseq</code></strong>, the point of the change journal from which to ask for deltas (see <a href="#r-messages">…/changes</a>). Since 0.2.88, <strong>every entry of the list carries it too</strong>; up to 0.2.87, each mailbox had to be asked for one by one.</p>
   <p><code>PUT</code> creates the mailbox and returns <code>204</code>. It is <strong>idempotent</strong> (RFC 9110 §9.3.4): replayed on a mailbox that already exists, it does not fault — the requested state is the state that is.</p>
   <div class="note danger">
     <span class="etiquette">A mailbox DELETE is permanent</span>
@@ -645,14 +646,14 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   ],
   "vanished": [1201, 1203]
 }</code></pre>
-  <p><strong>Incremental sync</strong>: what changed in the mailbox since point <code>since</code>. <code>changed</code> carries messages that <strong>arrived or whose flags moved</strong>, in full — you tell them apart by whether you know the UID. <code>vanished</code> carries removed UIDs. <code>modseq</code> is the cursor to send back as <code>since</code> next time; <code>more: true</code> means do it right away. <code>limit</code> (1 to 50) caps the number of messages returned.</p>
+  <p><strong>Incremental sync</strong>: what changed in the mailbox since point <code>since</code>. <code>changed</code> carries messages that <strong>arrived or whose flags moved</strong>, in full — you tell them apart by whether you know the UID. <code>vanished</code> carries removed UIDs. <strong>A UID is never in both sets of the same delta</strong>: a message changed then removed is only in <code>vanished</code>. <code>modseq</code> is the cursor to send back as <code>since</code> next time; <code>more: true</code> means do it right away. <code>limit</code> (1 to 50) caps the number of messages returned.</p>
   <div class="note info">
     <span class="etiquette">A client's path</span>
     <p>1. <code>GET /v1/mailboxes/{box}</code>: take <code>highestModseq</code> <strong>before</strong> reading the mailbox. 2. Read it all through <code>…/messages</code>. 3. From then on: <code>…/changes?since=</code> the last <code>modseq</code> received. A change made during step 2 comes back in step 3 — duplicated at worst, never lost.</p>
   </div>
   <div class="note prudence">
     <span class="etiquette">410: read everything again</span>
-    <p>A cursor the journal no longer serves — too old (it keeps only the last ten thousand removals), or from a recreated journal — returns <code>410</code> (<code>/problems/gone</code>). Start again at step 1. Without <code>since</code>, the request is refused with <code>400</code>.</p>
+    <p>A cursor the journal no longer serves — too old (it keeps only the last ten thousand removals), or from a recreated journal — returns <code>410</code> (<code>/problems/gone</code>). Start again at step 1. <code>since=0</code> is read, and returns <code>410</code>: no journal starts at zero. Without <code>since</code>, the request is refused with <code>400</code>.</p>
   </div>
   <p>The journal <strong>is derived from the mailbox</strong>: what Thunderbird changes over IMAP, what POP3 deletes, what arrives over SMTP, all of it shows. A change undone between two syncs — read, then marked unread again — leaves no trace; your final state is right regardless.</p>
 </div>
@@ -742,6 +743,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
 <div class="ressource">
   <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/mailboxes/{mailbox}/messages/{uid}/raw</span><span class="portee">mail:read</span></div>
   <p>The message <strong>exactly as it arrived</strong>, as <code>message/rfc822</code>. This is not an alternative representation of the previous resource: one is what was received, the other is our reading of it. The question "what did the server actually receive?" must have a stable answer that does not depend on an <code>Accept</code> header.</p>
+  <p>It is read <strong>by ranges</strong> (<code>Range</code>), like a part: <code>206</code> and <code>Content-Range</code>, at most 64 KiB per response. Without a range, a message that does not fit in one response returns <code>413</code> (<code>/problems/content-too-large</code>); a range starting past the end returns <code>416</code> (<code>/problems/range-not-satisfiable</code>), with <code>Content-Range: bytes */&lt;size&gt;</code>. <strong>A zero-byte message returns <code>200</code> and an empty body</strong>, with or without a range: no range can cut zero bytes. Up to 0.2.87 it returned <code>416</code>, and the documents of both refusals carried <code>not-found</code> and <code>404</code> under their <code>413</code> or <code>416</code> status line.</p>
 </div>
 
 <div class="ressource">

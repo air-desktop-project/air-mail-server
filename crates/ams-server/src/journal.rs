@@ -38,8 +38,24 @@ fn depart() -> u64 {
         })
 }
 
+/// Ce qu'une vue de la boîte montre au journal : son `UIDVALIDITY` et ses
+/// `(uid, drapeaux)`.
+pub type Releve = (u32, Vec<(u32, u16)>);
+
 /// Réconcilie le journal de la boîte qui vit dans `racine` avec ce que son
-/// répertoire montre, et le rend.
+/// répertoire montre, et le rend — avec la vue sur laquelle il a été tenu.
+///
+/// # LA VUE SE PREND SOUS LE VERROU, ET C'EST TOUT LE POINT
+///
+/// `ouvrir` relève la boîte APRÈS que le verrou est pris. Deux requêtes qui
+/// réconcilient la même boîte se suivent donc dans l'ordre de leurs vues : la
+/// seconde voit toujours un répertoire au moins aussi récent que la première.
+/// Une vue prise AVANT le verrou pouvait arriver en retard sur une plus
+/// récente, et le journal reculait — un message effacé y revenait, un message
+/// arrivé y partait — pendant que le delta rendu se lisait sur une autre vue
+/// que celle du journal.
+///
+/// `None` si `ouvrir` ne trouve plus la boîte.
 ///
 /// # UN JOURNAL ILLISIBLE N'EST PAS UNE PANNE
 ///
@@ -53,19 +69,21 @@ fn depart() -> u64 {
 /// Le verrou ne se prend pas, ou le disque refuse d'écrire le journal.
 /// **Servir un delta sans l'avoir écrit** ferait attribuer les mêmes points
 /// deux fois à la requête suivante : on refuse plutôt.
-pub fn reconcilier(
+pub fn reconcilier<T>(
     racine: &Path,
-    uid_validity: u32,
-    vus: &[(u32, u16)],
-) -> Result<Journal, String> {
+    ouvrir: impl FnOnce() -> Option<(T, Releve)>,
+) -> Result<Option<(Journal, T)>, String> {
     let chemin = racine.join(NOM);
     tokio::task::block_in_place(|| {
         let _verrou = ams_fichier::verrouiller(&chemin)
             .map_err(|erreur| format!("`{}` : {erreur}", chemin.display()))?;
+        let Some((vue, (uid_validity, vus))) = ouvrir() else {
+            return Ok(None);
+        };
         let (journal, a_ecrire) = match std::fs::read(&chemin) {
             Ok(octets) => match ams_config::decode_journal(&octets) {
                 Ok(mut journal) => {
-                    let change = journal.reconcile(uid_validity, depart(), vus);
+                    let change = journal.reconcile(uid_validity, depart(), &vus);
                     (journal, change)
                 }
                 Err(erreur) => {
@@ -74,11 +92,11 @@ pub fn reconcilier(
                          clients resynchroniseront une fois",
                         chemin.display()
                     );
-                    (Journal::initial(uid_validity, depart(), vus), true)
+                    (Journal::initial(uid_validity, depart(), &vus), true)
                 }
             },
             Err(erreur) if erreur.kind() == std::io::ErrorKind::NotFound => {
-                (Journal::initial(uid_validity, depart(), vus), true)
+                (Journal::initial(uid_validity, depart(), &vus), true)
             }
             Err(erreur) => return Err(format!("`{}` : {erreur}", chemin.display())),
         };
@@ -88,7 +106,7 @@ pub fn reconcilier(
             ams_fichier::poser(&chemin, &octets)
                 .map_err(|erreur| format!("`{}` : {erreur}", chemin.display()))?;
         }
-        Ok(journal)
+        Ok(Some((journal, vue)))
     })
 }
 

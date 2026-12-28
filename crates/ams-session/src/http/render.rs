@@ -69,14 +69,14 @@ pub struct MailboxRow<'a> {
     pub uid_next: u32,
     /// Sous quel `uidvalidity` ces UID valent (§2.3.1.1 de RFC 9051).
     pub uid_validity: u32,
-    /// Le dernier point du journal des changements, **quand on l'a tenu**.
+    /// Le dernier point du journal des changements.
     ///
     /// C'est le curseur à partir duquel un client demande les deltas : il le
     /// prend AVANT sa lecture complète de la boîte, pour ne rien manquer de ce
-    /// qui change pendant. `None` dans la liste des boîtes, où réconcilier
-    /// chacune coûterait une relecture par boîte — le champ n'est alors pas
-    /// écrit.
-    pub highest_modseq: Option<u64>,
+    /// qui change pendant. **Écrit partout, liste des boîtes comprise**
+    /// (0.2.88) : il y manquait, et un client devait demander chaque boîte une
+    /// à une pour connaître son point de départ.
+    pub highest_modseq: u64,
 }
 
 /// Un message, tel que l'API le rend.
@@ -141,9 +141,7 @@ fn ecrire_une_boite(json: &mut Json<'_>, boite: &MailboxRow<'_>) -> Result<(), E
     json.field_u64("uidNext", u64::from(boite.uid_next))?;
     // **IL ACCOMPAGNE TOUT CE QUI PORTE UN UID** (§2.3.1.1 de RFC 9051).
     json.field_u64("uidValidity", u64::from(boite.uid_validity))?;
-    if let Some(modseq) = boite.highest_modseq {
-        json.field_u64("highestModseq", modseq)?;
-    }
+    json.field_u64("highestModseq", boite.highest_modseq)?;
     json.end_object()
 }
 

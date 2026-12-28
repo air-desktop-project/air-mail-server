@@ -160,6 +160,21 @@ pub enum Reason {
     /// c'est sa TAILLE qui gêne. Un message qui porte des pièces jointes ne se
     /// soumet pas d'un seul tenant — il passe par un brouillon.
     BodyTooLarge,
+    /// **La représentation demandée dépasse ce qu'une réponse porte** (0.2.88) :
+    /// un message ou une partie plus long que la fenêtre de réponse, demandé
+    /// sans `Range`. Le client la redemande par portées.
+    ///
+    /// `413`, comme [`Self::BodyTooLarge`] et sous le même `type` : c'est la
+    /// TAILLE qui gêne. Elle se distingue par sa phrase, qui dit quoi faire.
+    /// Jusqu'en 0.2.87, ce cas écrivait un document `not-found` et `404` sous
+    /// une ligne `413` — un document que §3.1 de RFC 9457 interdit, puisque son
+    /// `status` doit être celui de la ligne.
+    ResponseTooLarge,
+    /// **La portée demandée commence au-delà de la représentation** (§15.5.17
+    /// de RFC 9110). `416`, avec un `Content-Range: bytes */<taille>` qui dit
+    /// la taille entière (0.2.88 pour le document : il portait `not-found` et
+    /// `404` sous une ligne `416`).
+    RangeNotSatisfiable,
     /// **Le message porte plus que son corps** : une pièce jointe, une image
     /// en ligne. Il ne se soumet pas — ni ne se dépose — d'un seul tenant : il
     /// passe par un brouillon (`/v1/drafts`), corps d'abord, pièces jointes
@@ -283,6 +298,7 @@ impl Reason {
             410 => "/problems/gone",
             413 => "/problems/content-too-large",
             414 => "/problems/uri-too-long",
+            416 => "/problems/range-not-satisfiable",
             429 => "/problems/too-many-requests",
             501 => "/problems/not-implemented",
             503 => "/problems/service-unavailable",
@@ -292,12 +308,12 @@ impl Reason {
         }
     }
 
-    /// Les trente-neuf motifs, pour les ÉNUMÉRER.
+    /// Les quarante et un motifs, pour les ÉNUMÉRER.
     ///
     /// **C'EST UN TABLEAU, ET NON UN `match`** : il faut pouvoir les parcourir —
     /// le document OpenAPI énumère les types de refus, et un `match` ne se
     /// parcourt pas. Un essai exige qu'il les porte tous, une fois chacun.
-    pub const TOUS: [Self; 39] = [
+    pub const TOUS: [Self; 41] = [
         Self::BadPath,
         Self::PathTooLong,
         Self::NoSuchResource,
@@ -320,6 +336,8 @@ impl Reason {
         Self::BadQuery,
         Self::SyncExpired,
         Self::BodyTooLarge,
+        Self::ResponseTooLarge,
+        Self::RangeNotSatisfiable,
         Self::AttachmentsNeedDraft,
         Self::DraftConflict,
         Self::BadIdempotencyKey,
@@ -382,7 +400,8 @@ impl Reason {
             | Self::NotADevice => StatusCode::CONFLICT,
             Self::SyncExpired => StatusCode::GONE,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
-            Self::BodyTooLarge => StatusCode::CONTENT_TOO_LARGE,
+            Self::BodyTooLarge | Self::ResponseTooLarge => StatusCode::CONTENT_TOO_LARGE,
+            Self::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::AttachmentsNeedDraft
             | Self::IdempotencyKeyReused
             | Self::UnknownEncoding
@@ -430,6 +449,12 @@ impl Reason {
             Self::BadQuery => "la chaîne de requête est refusée",
             Self::SyncExpired => "ce curseur n'est plus servi ; relisez la boîte entière",
             Self::BodyTooLarge => "le corps de la requête est trop long pour cette ressource",
+            Self::ResponseTooLarge => {
+                "la représentation dépasse une réponse ; demandez-la par portées (Range)"
+            }
+            Self::RangeNotSatisfiable => {
+                "la portée demandée commence au-delà de la représentation ; sa taille est dans Content-Range"
+            }
             Self::BadIdempotencyKey => "le champ Idempotency-Key est refusé",
             Self::IdempotencyKeyReused => {
                 "cette clé d'idempotence a déjà servi pour une autre requête"

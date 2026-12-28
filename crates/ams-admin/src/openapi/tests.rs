@@ -397,20 +397,88 @@ fn le_refus_suit_la_rfc_9457() {
 
 /// Le document dit ce qu'il ne décrit pas.
 ///
-/// C'est la clause d'honnêteté : les codes de succès et les schémas de corps ne
-/// sont pas dans la table de routage, et le document ne doit pas laisser croire
-/// qu'ils y sont.
+/// C'est la clause d'honnêteté : hors des lectures que `ams_api::succes`
+/// publie, les codes de succès et les schémas de corps ne sont pas dans la
+/// table, et le document ne doit pas laisser croire qu'ils y sont.
 #[test]
 fn le_document_avoue_ses_manques() {
     let document = document();
     assert!(
         document.contains("\"2XX\": {"),
-        "les succès devraient être par plage"
+        "les succès non publiés devraient être par plage"
     );
     assert!(
-        document.contains("schémas de corps"),
+        document.contains("CE QU'IL NE DÉCRIT PAS ENCORE"),
         "le document ne dit pas ce qu'il ne décrit pas"
     );
+}
+
+/// **LES LECTURES PUBLIÉES ONT LEURS CODES EXACTS ET LEUR SCHÉMA**, et pas de
+/// `2XX` ; `416` n'apparaît que là où l'on sert par portées.
+#[test]
+fn les_lectures_publiees_ont_leur_corps() {
+    let document = document();
+    for (gabarit, schema) in [
+        ("/v1/mailboxes", "ListeDeBoites"),
+        ("/v1/mailboxes/{boite}", "Boite"),
+        ("/v1/mailboxes/{boite}/messages", "PageDeMessages"),
+        ("/v1/mailboxes/{boite}/messages/{uid}", "MessageSeul"),
+        ("/v1/mailboxes/{boite}/changes", "Changements"),
+    ] {
+        let bloc = bloc(&document, gabarit);
+        let lecture = &bloc[bloc.find("\"get\": {").expect("une lecture")..];
+        let lecture = &lecture[..lecture.find("\"default\"").expect("des refus")];
+        assert!(lecture.contains("\"200\": {"), "{gabarit}");
+        assert!(!lecture.contains("\"2XX\""), "{gabarit}");
+        assert!(!lecture.contains("\"416\""), "{gabarit}");
+        assert!(
+            lecture.contains(&format!("\"$ref\": \"#/components/schemas/{schema}\"")),
+            "{gabarit}"
+        );
+    }
+    let brut = bloc(&document, "/v1/mailboxes/{boite}/messages/{uid}/raw");
+    for attendu in [
+        "\"200\": {",
+        "\"206\": {",
+        "\"416\": {",
+        "\"Content-Range\": {",
+        "\"format\": \"binary\"",
+        "message/rfc822",
+    ] {
+        assert!(brut.contains(attendu), "{attendu}");
+    }
+    assert!(
+        bloc(
+            &document,
+            "/v1/mailboxes/{boite}/messages/{uid}/parts/{partie}"
+        )
+        .contains("\"416\": {")
+    );
+    for publie in ams_api::SCHEMAS {
+        assert!(
+            document.contains(&format!(
+                "      \"{}\": {{\n        \"type\": \"object\"",
+                publie.nom
+            )),
+            "{}",
+            publie.nom
+        );
+    }
+    assert!(document.contains("\"additionalProperties\": false"));
+    assert!(document.contains("\"anyOf\": ["));
+    assert!(document.contains("\"type\": \"null\""));
+}
+
+/// **`since` ADMET ZÉRO**, comme sa lecture ; les autres partent de un.
+#[test]
+fn since_admet_zero() {
+    let document = document();
+    let changements = bloc(&document, "/v1/mailboxes/{boite}/changes");
+    let since = &changements[changements.find("\"name\": \"since\"").expect("since")..];
+    let since = &since[..since.find('}').expect("fermé")];
+    assert!(since.contains("\"minimum\": 0"), "{since}");
+    assert!(super::minimum_de_la_requete("limit") == "1");
+    assert!(super::minimum_de_la_requete("before") == "1");
 }
 
 /// Le document est indenté, pour que son `diff` soit lisible.
