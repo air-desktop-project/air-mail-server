@@ -515,7 +515,9 @@ etape_configurer_serveur() {
         "--drafts" "$ETAT_DIR/brouillons"
         "--app-passwords" "$ETAT_DIR/applicatifs.bin"
         "--spf" "observe"
-        "--dmarc" "observe"
+        # Un `p=reject` S'OPPOSE (0.2.86) : c'est le défaut, écrit ici pour
+        # qu'on le lise. Une panne de DNS n'en fait jamais un refus définitif.
+        "--dmarc" "enforce"
         # Un `p=quarantine` est MIS DE CÔTÉ au lieu d'être remis en boîte.
         "--dmarc-quarantine-folder" "Junk"
         # Les rapports agrégés se composent et se DÉPOSENT ; `--dmarc-send`

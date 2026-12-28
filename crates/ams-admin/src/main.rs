@@ -57,6 +57,13 @@ COMMANDES
     config show [<fichier>]
                         relit une configuration et l'affiche. SANS ARGUMENT,
                         /var/lib/air-mail/air-mail.conf.
+    config set <fichier> --dmarc observe|enforce
+                        change LE SEUL mode DMARC d'une configuration existante,
+                        sans rien réécrire d'autre : les secrets (scellement,
+                        relais, DKIM) restent ceux du fichier, et rien n'est lu
+                        sur l'entrée standard. Le fichier est relu avant d'être
+                        posé, et posé sans être tronqué. Le serveur ne le lit
+                        qu'à son démarrage.
     openapi             écrit sur la sortie standard le document OpenAPI 3.1
                         de l'API REST de ce binaire.
                         IL NE PREND AUCUN FICHIER : il ne décrit pas CETTE
@@ -857,6 +864,7 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         ["config", "write", fichier, reste @ ..] => ecrire(Path::new(fichier), reste),
+        ["config", "set", fichier, "--dmarc", mode] => regler_dmarc(Path::new(fichier), mode),
         ["config", "show", fichier] => montrer(Path::new(fichier)),
         ["config", "show"] => montrer(&configuration_par_defaut()),
         // **ELLE N'OUVRE AUCUN FICHIER ET NE LIT AUCUNE CONFIGURATION** : le
@@ -1295,6 +1303,87 @@ fn avertissements(config: &Configuration) -> std::vec::Vec<String> {
         ));
     }
     dits
+}
+
+/// Change le seul mode DMARC d'une configuration existante (0.2.86).
+///
+/// # POURQUOI PAS `config write`
+///
+/// `config write` remplace le fichier entier à partir de la ligne de
+/// commande : basculer UN réglage sur une machine en service demandait de
+/// retaper toutes les options, et de redonner le mot de passe du relais sur
+/// l'entrée standard. C'est le genre d'opération qu'on fait mal, ou pas. Cette
+/// commande-ci décode le fichier, change un champ, relit ce qu'elle va poser, et
+/// le pose sans le tronquer — tout le reste, secrets compris, est recopié tel
+/// que le fichier le portait.
+fn regler_dmarc(fichier: &Path, mode: &str) -> ExitCode {
+    let voulu = match mode {
+        "observe" => Enforcement::Observe,
+        "enforce" => Enforcement::Enforce,
+        autre => {
+            eprintln!("air-mail-admin : `{autre}` n'est ni `observe` ni `enforce`");
+            return ExitCode::from(2);
+        }
+    };
+    let octets = match std::fs::read(fichier) {
+        Ok(octets) => octets,
+        Err(erreur) => {
+            eprintln!("air-mail-admin : `{}` : {erreur}", fichier.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut config = match ams_config::decode(&octets) {
+        Ok(config) => config,
+        Err(erreur) => {
+            eprintln!("air-mail-admin : `{}` : {erreur}", fichier.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let avant = config.dmarc.enforcement;
+    config.dmarc.enforcement = voulu;
+    let nouveaux = match ams_config::encode(&config) {
+        Ok(octets) => octets,
+        Err(erreur) => {
+            eprintln!("air-mail-admin : {erreur}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // RELU AVANT D'ÊTRE POSÉ, et relu À L'IDENTIQUE hors du champ changé : un
+    // codec qui perdrait un champ en route effacerait un secret sans un mot.
+    match ams_config::decode(&nouveaux) {
+        Ok(relu) if relu == config => {}
+        Ok(_) => {
+            eprintln!(
+                "air-mail-admin : la configuration réécrite ne se relit pas à l'identique ;                  rien n'est posé"
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(erreur) => {
+            eprintln!("air-mail-admin : la configuration écrite ne se relit pas : {erreur}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(erreur) = ams_fichier::poser(fichier, &nouveaux) {
+        eprintln!("air-mail-admin : `{}` : {erreur}", fichier.display());
+        return ExitCode::FAILURE;
+    }
+    let dire = |mode: Enforcement| match mode {
+        Enforcement::Observe => "observe",
+        Enforcement::Enforce => "enforce",
+    };
+    println!(
+        "DMARC : {} -> {} dans `{}`. Le serveur le lira à son prochain démarrage.",
+        dire(avant),
+        dire(voulu),
+        fichier.display()
+    );
+    if !config.dmarc.est_configure(&config.spf) {
+        println!(
+            "ATTENTION  DMARC n'est pas évalué par cette configuration (liste de suffixes \
+             publics ou résolveur manquant) : ce mode ne s'appliquera à rien."
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// Relit une configuration et l'affiche.

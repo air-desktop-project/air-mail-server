@@ -1645,6 +1645,12 @@ where
     // DNS et une exponentiation modulaire ; les dépenser pour un message qu'on
     // jette offrirait à un pair de faire travailler la machine sans rien livrer.
     let mut usurpe = false;
+    // **AJOURNÉ PLUTÔT QUE REFUSÉ** (0.2.86) : DMARC condamne, mais SPF ou une
+    // signature DKIM a rendu `temperror` — le mécanisme qui aurait aligné n'a
+    // peut-être pas pu répondre. Voir `DataOutcome::DeferredByPolicy`.
+    let mut ajourne = false;
+    // Le domaine que la politique a fait refuser, pour le `550` qui le nomme.
+    let mut domaine_refuse = String::new();
     // Ce que l'en-tête `Authentication-Results` dira. Les trois se remplissent
     // au fil des vérifications, et rien n'est écrit qui n'ait été mesuré.
     let mut dkim_vus: Vec<(ams_mime::DkimResult, String, String)> = Vec::new();
@@ -1733,7 +1739,32 @@ where
             {
                 authentifies.spf = Some(String::from_utf8_lossy(identite.domain).into_owned());
             }
-            let resultat = verificateur.verdict(lecture.headers(), &authentifies).await;
+            let mut resultat = verificateur.verdict(lecture.headers(), &authentifies).await;
+            // ── UNE PANNE NE FAIT JAMAIS REFUSER (0.2.86) ───────────────────
+            //
+            // Un `fail` sous `p=reject` n'est un verdict que si les deux
+            // mécanismes ont pu répondre. Quand SPF ou une signature DKIM a
+            // rendu `temperror`, l'échec peut n'être que l'ombre de la panne :
+            // la clé DKIM du vrai expéditeur, par exemple, n'a pas pu être lue.
+            // On AJOURNE (`451 4.4.3`) : rien ne se perd, rien n'entre, et le
+            // pair réessaie. La politique n'est alors pas APPLIQUÉE — le
+            // compte, le registre et les rapports le disent ainsi.
+            //
+            // Ce n'est pas une porte pour l'usurpateur : un message ajourné
+            // n'est pas remis, et il le sera autant de fois qu'il reviendra
+            // avec sa panne.
+            let panne_dkim = vues
+                .iter()
+                .any(|vue| vue.result == DkimAuthResult::TempError);
+            let panne_spf = session.sender_verdict() == Some(SpfVerdict::TempError);
+            if resultat.applies
+                && resultat.verdict == DmarcVerdict::Fail
+                && resultat.policy == DmarcPolicy::Reject
+                && (panne_dkim || panne_spf)
+            {
+                ajourne = true;
+                resultat.applies = false;
+            }
             etat.faits.resume.dmarc = compter_dmarc(etat.faits.resume.dmarc, &resultat);
             // **LA QUARANTAINE NE DÉPEND PAS DE `enforce`**, qui gouverne le
             // refus d'un `p=reject` — c'est-à-dire ce qui se perd si l'on se
@@ -1759,20 +1790,29 @@ where
                 && !ecarte;
             usurpe = resultat.applies
                 && (resultat.policy == DmarcPolicy::Reject || illisible_non_ecarte);
-            dmarc_registre = resultat
-                .report
-                .as_ref()
-                .map(|_| ams_config::registre::Dmarc {
+            if usurpe {
+                domaine_refuse.clone_from(&resultat.domain);
+            }
+            // **UNE PANNE DE POLITIQUE SE CONSIGNE AUSSI** (0.2.86) : la
+            // politique n'a pas pu être lue, le message est REMIS — refuser sur
+            // une panne de notre résolveur perdrait du courrier légitime —, et
+            // le registre doit pouvoir dire après coup ce qui est entré sans
+            // jugement. La politique est alors inconnue : chaîne vide.
+            let panne_de_politique = resultat.verdict == DmarcVerdict::TempError;
+            dmarc_registre = (resultat.report.is_some() || panne_de_politique).then(|| {
+                ams_config::registre::Dmarc {
                     resultat: resultat_registre_dmarc(resultat.verdict),
                     domaine: ams_config::registre::borne(&resultat.domain).0,
-                    politique: String::from(match resultat.policy {
-                        DmarcPolicy::None => "none",
-                        DmarcPolicy::Quarantine => "quarantine",
-                        DmarcPolicy::Reject => "reject",
+                    politique: String::from(match (panne_de_politique, resultat.policy) {
+                        (true, _) => "",
+                        (false, DmarcPolicy::None) => "none",
+                        (false, DmarcPolicy::Quarantine) => "quarantine",
+                        (false, DmarcPolicy::Reject) => "reject",
                     }),
                     appliquee: resultat.applies,
                     ecartee: ecarte,
-                });
+                }
+            });
             // **CE QU'ON ÉCRIT EST CE QU'ON A TROUVÉ**, et non ce que la
             // politique demandait ni ce qu'on en a fait : `pass` quand le
             // message est aligné, `fail` sinon, et rien du tout quand le domaine
@@ -1790,6 +1830,12 @@ where
             // ce n'est jamais un `pass`.
             dmarc_vu = match resultat.verdict {
                 DmarcVerdict::Unusable => Some((ams_mime::DmarcResult::PermError, String::new())),
+                // **UNE PANNE SE DIT `temperror`** (RFC 8601 §2.7.1), et non
+                // par un silence : un filtre en aval doit savoir que ce message
+                // n'a PAS été jugé.
+                DmarcVerdict::TempError => {
+                    Some((ams_mime::DmarcResult::TempError, resultat.domain.clone()))
+                }
                 _ => resultat
                     .report
                     .as_ref()
@@ -1803,8 +1849,11 @@ where
             // `none`, parce que c'est la vérité. Écrire `quarantine` ferait
             // croire à un domaine qu'il est protégé là où il ne l'est pas, et
             // c'est le seul mensonge qu'un rapport ne peut pas se permettre.
+            // UN MESSAGE AJOURNÉ NE SE RAPPORTE PAS : il reviendra, et c'est
+            // son issue finale que le domaine doit lire, une fois.
             if let Some(spool) = service.reports.as_ref()
                 && let Some(pour) = resultat.report.as_ref()
+                && !ajourne
             {
                 // ── LE RAPPORT D'ÉCHEC, S'IL EST DEMANDÉ ────────────────
                 //
@@ -1944,6 +1993,8 @@ where
         use ams_config::registre::{IssueTransaction, Resultat};
         let issue = if usurpe {
             IssueTransaction::RefuseePolitique
+        } else if ajourne {
+            IssueTransaction::RefuseeTemporaire
         } else if refuse {
             IssueTransaction::RefuseeDefinitive
         } else {
@@ -2026,7 +2077,10 @@ where
         delivery.record(constat);
     }
 
-    let verdict = if refuse || usurpe {
+    let verdict = if ajourne {
+        delivery.abort();
+        DataOutcome::DeferredByPolicy
+    } else if refuse || usurpe {
         // Refusé : soit la session a dit la faute, soit DMARC vient de dire que
         // ce message n'est pas de qui il prétend. On nettoie ce qui a été écrit
         // — un message refusé ne se remet pas à moitié.
@@ -2058,7 +2112,8 @@ where
         }
     };
 
-    let tour = session.on_data_settled(verdict, &mut etat.sortie)?;
+    let tour =
+        session.on_data_settled_for_author(verdict, domaine_refuse.as_bytes(), &mut etat.sortie)?;
     stream.write_all(tour.reply()).await?;
     stream.flush().await?;
     Ok(verdict == DataOutcome::Accepted)
