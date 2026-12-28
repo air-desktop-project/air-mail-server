@@ -318,7 +318,12 @@ pub struct SignedHeaders<'a> {
 }
 
 impl<'a> SignedHeaders<'a> {
-    fn new(liste: &'a [u8]) -> Self {
+    /// Lit une liste `h=` brute.
+    ///
+    /// Publique pour ARC : l'`ARC-Message-Signature` porte un `h=` de la même
+    /// grammaire sans être un `DKIM-Signature` (RFC 8617 §4.1.2).
+    #[must_use]
+    pub fn new(liste: &'a [u8]) -> Self {
         Self { reste: Some(liste) }
     }
 }

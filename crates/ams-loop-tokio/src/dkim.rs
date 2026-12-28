@@ -298,12 +298,50 @@ struct Candidate {
     corps: BodyHasher,
 }
 
+/// Ce qu'une chaîne ARC a donné (RFC 8617), possédé.
+///
+/// **ARC NE DÉCIDE DE RIEN TOUT SEUL**, pas plus que DKIM : une chaîne valide
+/// prouve que personne ne l'a altérée, pas que son scelleur dit vrai. C'est
+/// DMARC, avec la liste des scelleurs crus, qui en fait — ou non — quelque
+/// chose ([`crate::DmarcChecker`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArcResult {
+    /// Le verdict.
+    pub validation: ams_arc::Validation,
+    /// Pourquoi `fail`, s'il l'est.
+    pub failure: Option<ams_arc::Failure>,
+    /// La plus haute instance lue.
+    pub instances: u8,
+    /// Le domaine du dernier scelleur, ou vide.
+    pub sealer: String,
+    /// La charge de son `ARC-Authentication-Results`, après `i=N;`.
+    pub results: Vec<u8>,
+}
+
+impl ArcResult {
+    fn of(issue: &ams_arc::Outcome<'_>) -> Self {
+        Self {
+            validation: issue.validation,
+            failure: issue.failure,
+            instances: issue.instances,
+            sealer: String::from_utf8_lossy(issue.sealer).into_owned(),
+            results: issue.results.to_vec(),
+        }
+    }
+}
+
 /// La vérification d'un message pendant qu'il arrive.
 #[derive(Debug, Clone)]
 pub struct DkimStream {
     entetes: Vec<u8>,
     phase: Phase,
     candidats: Vec<Candidate>,
+    /// Le condensat du corps qu'attend l'AMS de plus haute instance, si le
+    /// message porte une chaîne ARC dont la structure tient.
+    ///
+    /// **UN SEUL** : RFC 8617 §5.2 ne fait vérifier que la dernière AMS. Il ne
+    /// coûte donc qu'un SHA-256 de plus, quel que soit le nombre d'instances.
+    arc: Option<BodyHasher>,
     /// Les signatures présentes et ILLISIBLES.
     ///
     /// On en compte le nombre, et rien de plus : §6.1.1 de RFC 6376 veut qu'on
@@ -328,6 +366,7 @@ impl DkimStream {
             entetes: Vec::new(),
             phase: Phase::Entetes,
             candidats: Vec::new(),
+            arc: None,
             illisibles: 0,
             condenser,
         }
@@ -356,6 +395,7 @@ impl DkimStream {
             self.phase = Phase::Deborde;
             self.entetes = Vec::new();
             self.candidats = Vec::new();
+            self.arc = None;
             // Zéro à ce stade — `demarrer` n'a pas encore tourné — mais un bloc
             // qui déborde ne doit rien laisser derrière lui, pas même un compte
             // qu'une lecture ultérieure croirait sien.
@@ -389,6 +429,15 @@ impl DkimStream {
         };
         if !self.condenser {
             return;
+        }
+        // ARC suit le même résolveur que DKIM, donc la même décision : on ne
+        // le vérifie que si DKIM l'est.
+        let champs: Vec<(&[u8], &[u8])> = message
+            .fields()
+            .map(|champ| (champ.name(), champ.raw_value()))
+            .collect();
+        if let ams_arc::Reading::Chain(chaine) = ams_arc::read(&champs) {
+            self.arc = Some(chaine.body_hasher());
         }
         for (rang, champ) in message.fields().enumerate() {
             if self.candidats.len() >= SIGNATURES_MAX {
@@ -424,6 +473,63 @@ impl DkimStream {
         for candidat in &mut self.candidats {
             candidat.corps.update(morceau);
         }
+        if let Some(arc) = self.arc.as_mut() {
+            arc.update(morceau);
+        }
+    }
+
+    /// Termine la vérification ARC, et rend le verdict de la chaîne.
+    ///
+    /// `None` quand le message ne porte AUCUN champ ARC, ou que DKIM n'est pas
+    /// vérifié : il n'y a rien à dire, et rien ne s'écrit.
+    ///
+    /// # UNE PANNE DNS DONNE `temperror`, JAMAIS `fail`
+    ///
+    /// La clé d'un scelleur qui n'a pas répondu ne dit rien de sa chaîne. Une
+    /// clé ABSENTE, elle, la fait échouer : rien ne la vérifiera jamais.
+    pub async fn finish_arc(&mut self, checker: &DkimChecker) -> Option<ArcResult> {
+        if !self.condenser {
+            return None;
+        }
+        let message = Message::parse(&self.entetes, &MimeLimits::DEFAULT).ok()?;
+        let champs: Vec<(&[u8], &[u8])> = message
+            .fields()
+            .map(|champ| (champ.name(), champ.raw_value()))
+            .collect();
+        let chaine = match ams_arc::read(&champs) {
+            ams_arc::Reading::Absent => return None,
+            ams_arc::Reading::Failed(issue) => return Some(ArcResult::of(&issue)),
+            ams_arc::Reading::Chain(chaine) => chaine,
+        };
+        let noms = match chaine.keys() {
+            Ok(noms) => noms,
+            Err(issue) => return Some(ArcResult::of(&issue)),
+        };
+        // Les réponses vivent ici, et les clés les empruntent.
+        let mut reponses: Vec<Result<Vec<Vec<u8>>, DkimVerdict>> = Vec::with_capacity(noms.len());
+        for nom in &noms {
+            reponses.push(checker.cle(nom.selector, nom.domain).await);
+        }
+        let cles: Vec<ams_arc::Key<'_>> = noms
+            .iter()
+            .zip(&reponses)
+            .map(|(nom, reponse)| ams_arc::Key {
+                name: *nom,
+                answer: match reponse {
+                    Ok(textes) => ams_arc::Answer::Records(textes),
+                    Err(DkimVerdict::TempError) => ams_arc::Answer::TempFail,
+                    Err(_) => ams_arc::Answer::Absent,
+                },
+            })
+            .collect();
+        let (condensat, ecrits) = self
+            .arc
+            .take()
+            .unwrap_or_else(|| chaine.body_hasher())
+            .finish();
+        Some(ArcResult::of(
+            &chaine.verify(&champs, &condensat, ecrits, &cles),
+        ))
     }
 
     /// Termine, et rend un verdict par signature.

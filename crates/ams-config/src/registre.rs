@@ -301,6 +301,21 @@ pub struct Dmarc {
     pub ecartee: bool,
 }
 
+/// Ce qu'une chaîne ARC a donné, et ce qu'on en a fait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arc {
+    /// `none`, `pass`, `fail` ou `temperror`.
+    pub resultat: Resultat,
+    /// La plus haute instance lue ; zéro si aucune ne l'a été.
+    pub instances: u32,
+    /// Le domaine du dernier scelleur, ou vide.
+    pub scelleur: String,
+    /// L'échec DMARC a été passé outre sur la foi de cette chaîne.
+    pub rattrapage: bool,
+    /// Pourquoi `fail`, en un mot, ou vide.
+    pub raison: String,
+}
+
 /// Un destinataire, et où le message est allé.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Destinataire {
@@ -402,6 +417,12 @@ pub struct Transaction {
     pub presentation: String,
     /// Le compte authentifié qui soumet ; vide pour du courrier entrant.
     pub deposant: String,
+    /// La chaîne ARC, si elle a été vérifiée.
+    ///
+    /// **Absente des fichiers d'avant la vérification ARC**, qui ne notaient que la
+    /// présence d'en-têtes ARC ([`EnTetes::arc`]) : le champ est AJOUTÉ au
+    /// schéma, un fichier ancien se relit, et sa case est vide.
+    pub arc: Option<Arc>,
 }
 
 /// Une transaction écrite acceptée, que la remise n'a pas pu conclure.
@@ -668,6 +689,14 @@ fn ecrire_transaction(mut ecrit: transaction::Builder<'_>, lu: &Transaction) {
         case.set_appliquee(dmarc.appliquee);
         case.set_ecartee(dmarc.ecartee);
     }
+    if let Some(arc) = &lu.arc {
+        let mut case = ecrit.reborrow().init_arc();
+        case.set_resultat(resultat_c(arc.resultat));
+        case.set_instances(arc.instances);
+        case.set_scelleur(arc.scelleur.as_str());
+        case.set_rattrapage(arc.rattrapage);
+        case.set_raison(arc.raison.as_str());
+    }
     ecrit.set_authentification(lu.authentification.as_str());
     ecrit.set_issue(match lu.issue {
         IssueTransaction::Acceptee => IssueT::Acceptee,
@@ -932,6 +961,13 @@ fn lire_transaction(lu: transaction::Reader<'_>) -> Transaction {
                 appliquee: case.get_appliquee(),
                 ecartee: case.get_ecartee(),
             }),
+        arc: lu.get_arc().ok().filter(|_| lu.has_arc()).map(|case| Arc {
+            resultat: resultat(case.get_resultat()),
+            instances: case.get_instances(),
+            scelleur: texte(case.get_scelleur()),
+            rattrapage: case.get_rattrapage(),
+            raison: texte(case.get_raison()),
+        }),
         authentification: texte(lu.get_authentification()),
         issue: match lu.get_issue() {
             Ok(IssueT::RefuseePolitique) => IssueTransaction::RefuseePolitique,
@@ -1359,6 +1395,21 @@ pub fn en_json(quoi: &Enregistrement) -> String {
                         case.texte("politique", &dmarc.politique);
                         case.booleen("appliquee", dmarc.appliquee);
                         case.booleen("ecartee", dmarc.ecartee);
+                        case.fin()
+                    },
+                ),
+            );
+            objet.brut(
+                "arc",
+                &lu.arc.as_ref().map_or_else(
+                    || String::from("null"),
+                    |arc| {
+                        let mut case = Objet::new();
+                        case.texte("resultat", arc.resultat.mot());
+                        case.nombre("instances", u64::from(arc.instances));
+                        case.texte("scelleur", &arc.scelleur);
+                        case.booleen("rattrapage", arc.rattrapage);
+                        case.texte("raison", &arc.raison);
                         case.fin()
                     },
                 ),

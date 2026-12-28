@@ -1616,11 +1616,10 @@ async fn servir(fichier: &Path) -> Result<(), String> {
     };
     let dmarc_applique = options.dmarc.enforcement == Enforcement::Enforce;
     let verificateur_dmarc = match (verificateur.as_ref(), alignement) {
-        (Some(checker), Some(liste)) => Some(DmarcChecker::new(
-            checker.resolver().clone(),
-            liste,
-            dmarc_applique,
-        )),
+        (Some(checker), Some(liste)) => Some(
+            DmarcChecker::new(checker.resolver().clone(), liste, dmarc_applique)
+                .with_arc_trusted_sealers(options.dmarc.arc_trusted_sealers.clone()),
+        ),
         _ => None,
     };
     eprintln!(
@@ -1647,6 +1646,25 @@ async fn servir(fichier: &Path) -> Result<(), String> {
             ),
         }
     );
+    // **ARC SE DIT AUSSI** : vérifié dès que DKIM l'est, et cru pour les seuls
+    // scelleurs nommés. Le dire au démarrage évite de croire qu'une chaîne
+    // valide suffit à rattraper un échec DMARC.
+    if verificateur_dmarc.is_some() {
+        eprintln!(
+            "air-mail-server : {}",
+            if options.dmarc.arc_trusted_sealers.is_empty() {
+                String::from(
+                    "ARC vérifié et consigné ; AUCUN scelleur cru, aucun échec DMARC n'est \
+                     rattrapé (`air-mail-admin config set … --arc-trusted-sealers …`)",
+                )
+            } else {
+                format!(
+                    "ARC : un échec DMARC se rattrape sur la foi de {}",
+                    options.dmarc.arc_trusted_sealers.join(", ")
+                )
+            }
+        );
+    }
     // **VIDE, LA QUARANTAINE N'EXISTE PAS** : un `p=quarantine` est remis dans la
     // boîte de réception, et le rapport agrégé le dit. `met_en_quarantaine`
     // exige aussi que DMARC soit évalué — un dossier que rien ne remplirait

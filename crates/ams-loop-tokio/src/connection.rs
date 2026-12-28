@@ -1655,6 +1655,10 @@ where
     // au fil des vérifications, et rien n'est écrit qui n'ait été mesuré.
     let mut dkim_vus: Vec<(ams_mime::DkimResult, String, String)> = Vec::new();
     let mut dmarc_vu: Option<(ams_mime::DmarcResult, String)> = None;
+    // La chaîne ARC, quand le message en porte une et que DKIM est vérifié —
+    // et si DMARC a été passé outre sur sa foi.
+    let mut arc_vu: Option<crate::dkim::ArcResult> = None;
+    let mut rattrape = false;
     // ── UNE SOUMISSION AUTHENTIFIÉE N'EST PAS DU COURRIER ENTRANT ───────────
     //
     // SPF, DKIM et DMARC répondent à une question : **ce message vient-il bien
@@ -1730,6 +1734,10 @@ where
                     }
                 }
             }
+            // ARC (RFC 8617) : les mêmes clés, le même résolveur. Le verdict
+            // ne change rien tout seul — c'est DMARC qui en fait, ou non,
+            // quelque chose.
+            arc_vu = lecture.finish_arc(verificateur).await;
         }
         if let Some(verificateur) = service.dmarc.as_ref() {
             // Le domaine que SPF a autorisé est celui de l'ENVELOPPE, et il ne
@@ -1740,6 +1748,37 @@ where
                 authentifies.spf = Some(String::from_utf8_lossy(identite.domain).into_owned());
             }
             let mut resultat = verificateur.verdict(lecture.headers(), &authentifies).await;
+            // ── ARC : LE RATTRAPAGE, ET POUR UN SCELLEUR CRU SEULEMENT ──────
+            //
+            // Une liste de diffusion ou une redirection casse DKIM et SPF : le
+            // message ressort `dmarc=fail` alors qu'il était authentifié à son
+            // premier saut. On passe outre SI la chaîne vaut `pass`, que son
+            // DERNIER scelleur est nommé par `--arc-trusted-sealer`, et que ce
+            // scelleur dit lui-même le `From:` authentifié à son entrée. Rien
+            // n'est alors refusé ni mis en quarantaine ; le verdict DMARC, lui,
+            // reste `fail` partout où il s'écrit.
+            //
+            // **UNE PANNE D'UNE CHAÎNE CRUE AJOURNE** un refus `p=reject`,
+            // comme une panne SPF ou DKIM (0.2.86) : la chaîne l'aurait
+            // peut-être rattrapé. Une chaîne d'un scelleur inconnu, en panne
+            // ou non, ne change rien.
+            if resultat.verdict == DmarcVerdict::Fail
+                && resultat.designated
+                && let Some(arc) = arc_vu.as_ref()
+            {
+                if verificateur.arc_override(&resultat, arc) == ams_arc::Override::Granted {
+                    rattrape = true;
+                    resultat.applies = false;
+                    resultat.designated = false;
+                } else if arc.validation == ams_arc::Validation::TempError
+                    && resultat.applies
+                    && resultat.policy == DmarcPolicy::Reject
+                    && verificateur.trusts_arc_sealer(&arc.sealer)
+                {
+                    ajourne = true;
+                    resultat.applies = false;
+                }
+            }
             // ── UNE PANNE NE FAIT JAMAIS REFUSER (0.2.86) ───────────────────
             //
             // Un `fail` sous `p=reject` n'est un verdict que si les deux
@@ -1970,6 +2009,17 @@ where
             serv_id: service.config.domain(),
             spf: spf_vu,
             dkim: &signatures,
+            arc: arc_vu.as_ref().map(|arc| ams_mime::ArcSeen {
+                result: match arc.validation {
+                    ams_arc::Validation::None => ams_mime::ArcResult::None,
+                    ams_arc::Validation::Pass => ams_mime::ArcResult::Pass,
+                    ams_arc::Validation::Fail => ams_mime::ArcResult::Fail,
+                    ams_arc::Validation::TempError => ams_mime::ArcResult::TempError,
+                },
+                instance: arc.instances,
+                sealer: arc.sealer.as_bytes(),
+                dmarc_override: rattrape,
+            }),
             dmarc: dmarc_vu
                 .as_ref()
                 .map(|(resultat, domaine)| (*resultat, domaine.as_bytes())),
@@ -2014,6 +2064,18 @@ where
             numero: etat.faits.numero,
             recue: crate::registre::maintenant_ms(),
             soumission,
+            arc: arc_vu.as_ref().map(|arc| ams_config::registre::Arc {
+                resultat: match arc.validation {
+                    ams_arc::Validation::None => Resultat::None,
+                    ams_arc::Validation::Pass => Resultat::Pass,
+                    ams_arc::Validation::Fail => Resultat::Fail,
+                    ams_arc::Validation::TempError => Resultat::TempError,
+                },
+                instances: u32::from(arc.instances),
+                scelleur: ams_config::registre::borne(&arc.sealer).0,
+                rattrapage: rattrape,
+                raison: String::from(arc.failure.map_or("", ams_arc::Failure::name)),
+            }),
             // Le même nom que celui que la remise contrôle.
             deposant: session
                 .submitter()

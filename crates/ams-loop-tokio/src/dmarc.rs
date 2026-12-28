@@ -135,6 +135,9 @@ pub struct DmarcChecker {
     suffixes: std::sync::Arc<Vec<u8>>,
     /// Faut-il opposer la politique, ou seulement la consigner ?
     enforce: bool,
+    /// Les scelleurs ARC crus, en minuscules. **Vide par défaut** : ARC se
+    /// vérifie et se consigne sans rien changer.
+    arc_trusted: std::sync::Arc<Vec<String>>,
 }
 
 impl DmarcChecker {
@@ -145,7 +148,56 @@ impl DmarcChecker {
             resolveur,
             suffixes,
             enforce,
+            arc_trusted: std::sync::Arc::new(Vec::new()),
         }
+    }
+
+    /// Nomme les scelleurs ARC dont on croit la parole.
+    ///
+    /// **Sans eux, ARC ne change aucune décision** : une chaîne valide prouve
+    /// que personne ne l'a altérée, pas que son scelleur dit vrai.
+    #[must_use]
+    pub fn with_arc_trusted_sealers(mut self, sealers: Vec<String>) -> Self {
+        self.arc_trusted = std::sync::Arc::new(sealers);
+        self
+    }
+
+    /// Ce scelleur est-il cru ?
+    #[must_use]
+    pub fn trusts_arc_sealer(&self, sealer: &str) -> bool {
+        ams_arc::sealer_is_trusted(sealer.as_bytes(), &self.arc_trusted)
+    }
+
+    /// Faut-il passer outre CET échec DMARC sur la foi de CETTE chaîne ?
+    ///
+    /// Le `dkim=pass` qu'affirme le scelleur s'aligne selon le `adkim=` que
+    /// le domaine publie, et la liste des suffixes du serveur — la même règle
+    /// que pour une signature vérifiée ici.
+    #[must_use]
+    pub fn arc_override(
+        &self,
+        dmarc: &DmarcResult,
+        arc: &crate::dkim::ArcResult,
+    ) -> ams_arc::Override {
+        let issue = ams_arc::Outcome {
+            validation: arc.validation,
+            failure: arc.failure,
+            instances: arc.instances,
+            sealer: arc.sealer.as_bytes(),
+            results: &arc.results,
+        };
+        let mode = dmarc
+            .report
+            .as_ref()
+            .map(|pour| pour.published.dkim_alignment)
+            .unwrap_or_default();
+        let liste = Suffixes::new(&self.suffixes);
+        ams_arc::dmarc_override(
+            &issue,
+            &self.arc_trusted,
+            dmarc.domain.as_bytes(),
+            |d, from| ams_dmarc::aligned(mode, d, from, &liste),
+        )
     }
 
     /// Évalue un message.

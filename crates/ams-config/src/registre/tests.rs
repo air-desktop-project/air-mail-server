@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::net::IpAddr;
 
 use super::{
-    Abandon, Destinataire, Dkim, Dmarc, EnTetes, Enregistrement, Entete, Faute, Inverse,
+    Abandon, Arc, Destinataire, Dkim, Dmarc, EnTetes, Enregistrement, Entete, Faute, Inverse,
     IssueSession, IssueTransaction, Resultat, Salut, Sceau, Session, Spf, StatutDns, StatutSalut,
     TEXTE_MAX, TRAME_MAX, Tls, Transaction, borne, borne_octets, en_hex, en_json, en_tetes,
     jour_utc, lire_trame, trame, trames_entieres, verifier,
@@ -145,6 +145,13 @@ fn transaction(issue: IssueTransaction, complete: bool) -> Transaction {
             politique: String::from("reject"),
             appliquee: true,
             ecartee: false,
+        }),
+        arc: complete.then(|| Arc {
+            resultat: Resultat::Pass,
+            instances: 2,
+            scelleur: String::from("liste.example.org"),
+            rattrapage: true,
+            raison: String::new(),
         }),
         authentification: String::from("Authentication-Results: mail.narro.ch; spf=pass"),
         issue,
@@ -552,6 +559,18 @@ fn chaque_enregistrement_s_ecrit_en_json() {
     ))));
     assert!(ligne.contains("\"deposant\":\"jean\""), "{ligne}");
     assert!(ligne.contains("\"nombreFrom\":2"), "{ligne}");
+    assert!(
+        ligne.contains(
+            "\"arc\":{\"resultat\":\"pass\",\"instances\":2,\"scelleur\":\"liste.example.org\",\
+             \"rattrapage\":true,\"raison\":\"\"}"
+        ),
+        "{ligne}"
+    );
+    let sans = en_json(&Enregistrement::Transaction(Box::new(transaction(
+        IssueTransaction::Acceptee,
+        false,
+    ))));
+    assert!(sans.contains("\"arc\":null"), "{sans}");
     let abandon = en_json(&Enregistrement::Abandon(Abandon {
         session: [1; 16],
         numero: 2,
@@ -670,5 +689,9 @@ fn une_transaction_d_avant_le_deposant_se_relit() {
     let mut attendue = transaction(IssueTransaction::Acceptee, true);
     attendue.deposant = String::new();
     attendue.entetes.nombre_from = 0;
+    // **ET LA CASE ARC** : le fichier ne la portait pas, elle se
+    // relit absente — c'est ce qui laisse `registre verifie` accepter les
+    // fichiers d'avant.
+    attendue.arc = None;
     assert_eq!(relue, Enregistrement::Transaction(Box::new(attendue)));
 }

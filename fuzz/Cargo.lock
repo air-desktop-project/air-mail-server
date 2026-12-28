@@ -109,6 +109,7 @@ version = "0.0.0"
 dependencies = [
  "air-locator-id",
  "ams-api",
+ "ams-arc",
  "ams-asl",
  "ams-attest",
  "ams-auth",
@@ -148,6 +149,13 @@ dependencies = [
  "ams-proto-http",
  "ams-sasl",
  "sha2",
+]
+
+[[package]]
+name = "ams-arc"
+version = "0.2.86"
+dependencies = [
+ "ams-dkim",
 ]
 
 [[package]]

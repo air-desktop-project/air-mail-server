@@ -64,6 +64,10 @@ COMMANDES
                         sur l'entrée standard. Le fichier est relu avant d'être
                         posé, et posé sans être tronqué. Le serveur ne le lit
                         qu'à son démarrage.
+    config set <fichier> --arc-trusted-sealers <a,b,…>
+                        remplace LA SEULE liste des scelleurs ARC crus, de la
+                        même façon. Une liste vide (deux guillemets) n'en croit aucun —
+                        c'est le défaut.
     openapi             écrit sur la sortie standard le document OpenAPI 3.1
                         de l'API REST de ce binaire.
                         IL NE PREND AUCUN FICHIER : il ne décrit pas CETTE
@@ -865,6 +869,9 @@ fn main() -> ExitCode {
         }
         ["config", "write", fichier, reste @ ..] => ecrire(Path::new(fichier), reste),
         ["config", "set", fichier, "--dmarc", mode] => regler_dmarc(Path::new(fichier), mode),
+        ["config", "set", fichier, "--arc-trusted-sealers", liste] => {
+            regler_arc(Path::new(fichier), liste)
+        }
         ["config", "show", fichier] => montrer(Path::new(fichier)),
         ["config", "show"] => montrer(&configuration_par_defaut()),
         // **ELLE N'OUVRE AUCUN FICHIER ET NE LIT AUCUNE CONFIGURATION** : le
@@ -1325,6 +1332,60 @@ fn regler_dmarc(fichier: &Path, mode: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    reecrire_un_champ(fichier, |config| {
+        let avant = config.dmarc.enforcement;
+        config.dmarc.enforcement = voulu;
+        let dire = |mode: Enforcement| match mode {
+            Enforcement::Observe => "observe",
+            Enforcement::Enforce => "enforce",
+        };
+        format!("DMARC : {} -> {}", dire(avant), dire(voulu))
+    })
+}
+
+/// `config set <fichier> --arc-trusted-sealers <a,b,…>` : la liste des
+/// scelleurs ARC crus, et elle seule. Une liste VIDE (`""`) n'en croit aucun.
+fn regler_arc(fichier: &Path, liste: &str) -> ExitCode {
+    let mut voulus: Vec<String> = Vec::new();
+    for brut in liste
+        .split(',')
+        .map(str::trim)
+        .filter(|brut| !brut.is_empty())
+    {
+        match ams_admin_options::arc_sealer(brut) {
+            Ok(domaine) if !voulus.contains(&domaine) => voulus.push(domaine),
+            Ok(_) => {}
+            Err(erreur) => {
+                eprintln!("air-mail-admin : {}", erreur.message);
+                return ExitCode::from(2);
+            }
+        }
+    }
+    reecrire_un_champ(fichier, |config| {
+        let avant = core::mem::replace(&mut config.dmarc.arc_trusted_sealers, voulus);
+        let dire = |liste: &[String]| {
+            if liste.is_empty() {
+                String::from("aucun")
+            } else {
+                liste.join(", ")
+            }
+        };
+        format!(
+            "scelleurs ARC crus : {} -> {}",
+            dire(&avant),
+            dire(&config.dmarc.arc_trusted_sealers)
+        )
+    })
+}
+
+/// Relit une configuration, n'en change qu'un champ, et la repose.
+///
+/// **RELUE AVANT D'ÊTRE POSÉE, et relue À L'IDENTIQUE hors du champ changé** :
+/// un codec qui perdrait un champ en route effacerait un secret sans un mot.
+fn reecrire_un_champ(
+    fichier: &Path,
+    changer: impl FnOnce(&mut Configuration) -> String,
+) -> ExitCode {
     let octets = match std::fs::read(fichier) {
         Ok(octets) => octets,
         Err(erreur) => {
@@ -1339,8 +1400,7 @@ fn regler_dmarc(fichier: &Path, mode: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let avant = config.dmarc.enforcement;
-    config.dmarc.enforcement = voulu;
+    let dit = changer(&mut config);
     let nouveaux = match ams_config::encode(&config) {
         Ok(octets) => octets,
         Err(erreur) => {
@@ -1348,8 +1408,6 @@ fn regler_dmarc(fichier: &Path, mode: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // RELU AVANT D'ÊTRE POSÉ, et relu À L'IDENTIQUE hors du champ changé : un
-    // codec qui perdrait un champ en route effacerait un secret sans un mot.
     match ams_config::decode(&nouveaux) {
         Ok(relu) if relu == config => {}
         Ok(_) => {
@@ -1367,14 +1425,8 @@ fn regler_dmarc(fichier: &Path, mode: &str) -> ExitCode {
         eprintln!("air-mail-admin : `{}` : {erreur}", fichier.display());
         return ExitCode::FAILURE;
     }
-    let dire = |mode: Enforcement| match mode {
-        Enforcement::Observe => "observe",
-        Enforcement::Enforce => "enforce",
-    };
     println!(
-        "DMARC : {} -> {} dans `{}`. Le serveur le lira à son prochain démarrage.",
-        dire(avant),
-        dire(voulu),
+        "{dit} dans `{}`. Le serveur le lira à son prochain démarrage.",
         fichier.display()
     );
     if !config.dmarc.est_configure(&config.spf) {
@@ -1983,6 +2035,16 @@ fn afficher(config: &Configuration) {
             println!("  quarantaine      {}", config.dmarc.quarantine_folder);
         } else {
             println!("  quarantaine      AUCUN DOSSIER — un `p=quarantine` est remis quand même");
+        }
+        if config.dmarc.arc_trusted_sealers.is_empty() {
+            println!(
+                "  ARC              vérifié et consigné ; AUCUN scelleur cru, rien n'est rattrapé"
+            );
+        } else {
+            println!(
+                "  ARC              un échec DMARC se rattrape sur la foi de : {}",
+                config.dmarc.arc_trusted_sealers.join(", ")
+            );
         }
         if config.dmarc.rapporte(&config.spf) {
             println!("  rapports         {}", config.dmarc.report_directory);

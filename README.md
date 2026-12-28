@@ -272,6 +272,7 @@ des octets **et des actions**. Elles n'attendent jamais.
 | `ams-queue` | file de réémission : quand réessayer, quand renoncer | **implémenté, câblé, et il porte les demandes de RFC 3461** |
 | `ams-auth` | le magasin d'identifiants, vérification Argon2id | **implémenté** |
 | `ams-dkim` | RFC 6376 | **vérifiées, câblées, et posées** |
+| `ams-arc` | RFC 8617 | **chaîne vérifiée, consignée ; rattrape DMARC pour les seuls scelleurs crus** |
 | `ams-push` | RFC 8291, RFC 8292 — chiffrement Web Push et jeton VAPID | **implémenté, éprouvé contre l'annexe A de RFC 8291** |
 | `ams-attest` | l'attestation de clef d'Android : chaîne, `KeyDescription`, politique — sans Google Play | **implémenté, éprouvé contre de vraies chaînes de Google** |
 | `ams-spf` | RFC 7208 | **évalué, câblé, et écrit dans le message** |

@@ -139,6 +139,53 @@ impl DmarcResult {
     }
 }
 
+/// Ce qu'une chaîne ARC a rendu (RFC 8617 §4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArcResult {
+    /// Aucune chaîne.
+    None,
+    /// La chaîne est intacte.
+    Pass,
+    /// Elle ne l'est pas, ou ne se lit pas.
+    Fail,
+    /// Une clé n'a pas pu être résolue. **Temporaire.**
+    ///
+    /// Le registre IANA d'ARC ne connaît que `none`, `pass` et `fail` ; RFC 8601
+    /// définit ce mot pour les autres méthodes, et écrire `fail` mentirait sur
+    /// une chaîne peut-être bonne.
+    TempError,
+}
+
+impl ArcResult {
+    /// Le mot écrit.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::TempError => "temperror",
+        }
+    }
+}
+
+/// Ce qu'une chaîne ARC a donné, et ce qu'on en a fait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArcSeen<'a> {
+    /// Le verdict de la chaîne.
+    pub result: ArcResult,
+    /// La plus haute instance, zéro si aucune n'a été lue.
+    pub instance: u8,
+    /// Le domaine du dernier scelleur, ou vide.
+    pub sealer: &'a [u8],
+    /// L'échec DMARC a-t-il été passé outre sur la foi de cette chaîne ?
+    ///
+    /// **LE VERDICT DMARC RESTE CELUI QUI A ÉTÉ MESURÉ** : `dmarc=fail`, suivi
+    /// du commentaire `(arc override)`. Écrire `pass` mentirait à tout filtre
+    /// en aval.
+    pub dmarc_override: bool,
+}
+
 /// Sur quelle identité SPF a porté (§2.7.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpfIdentity {
@@ -182,6 +229,8 @@ pub struct Authentication<'a, 'd> {
     pub spf: Option<(SpfResult, SpfIdentity, &'a [u8])>,
     /// Ce que chaque signature a rendu.
     pub dkim: &'d [DkimSeen<'a>],
+    /// Ce que la chaîne ARC a rendu, si elle a été vérifiée (RFC 8617).
+    pub arc: Option<ArcSeen<'a>>,
     /// Ce que DMARC a rendu, et pour le domaine de quel `From:`.
     ///
     /// Un domaine VIDE écrit le résultat seul, sans `header.from` — en
@@ -232,6 +281,11 @@ pub fn authres_max(authentication: &Authentication<'_, '_>) -> usize {
         )
         .saturating_add(authentication.dmarc.map_or(0, |(_, domaine)| domaine.len()))
         .saturating_add(authentication.auth.map_or(0, <[u8]>::len))
+        .saturating_add(
+            authentication
+                .arc
+                .map_or(0, |arc| arc.sealer.len().saturating_add(PAR_SIGNATURE)),
+        )
         .saturating_add(signatures)
 }
 
@@ -241,7 +295,9 @@ pub fn authres_max(authentication: &Authentication<'_, '_>) -> usize {
 ///
 /// Les signatures sont la seule partie dont le nombre suit ce qu'un tiers a
 /// écrit : au-delà de [`DKIM_MAX`], ou de la place offerte, les dernières ne sont
-/// pas rapportées. Le reste est borné, et tient toujours dans [`AUTHRES_MAX`].
+/// pas rapportées. Si cela ne suffit pas, le commentaire qui nomme le scelleur
+/// ARC part à son tour — le résultat `arc=` reste. Le reste est borné, et tient
+/// toujours dans [`AUTHRES_MAX`].
 ///
 /// # Errors
 ///
@@ -255,11 +311,13 @@ pub fn write_authres<'b>(
         return Err(Error::NotPrintable);
     }
     let mut gardees = authentication.dkim.len().min(DKIM_MAX);
+    let mut scelleur = true;
     let ecrits = loop {
         let dkim = authentication.dkim.get(..gardees).unwrap_or_default();
-        match composer(sortie, authentication, dkim) {
+        match composer(sortie, authentication, dkim, scelleur) {
             Ok(ecrits) => break ecrits,
-            Err(faute) if gardees == 0 => return Err(faute),
+            Err(faute) if gardees == 0 && !scelleur => return Err(faute),
+            Err(_) if gardees == 0 => scelleur = false,
             Err(_) => gardees = gardees.saturating_sub(1),
         }
     };
@@ -271,6 +329,7 @@ fn composer(
     sortie: &mut [u8],
     authentication: &Authentication<'_, '_>,
     signatures: &[DkimSeen<'_>],
+    scelleur: bool,
 ) -> Result<usize, Error> {
     let mut ecrits = pousser(sortie, 0, b"Authentication-Results: ")?;
     ecrits = pousser(sortie, ecrits, authentication.serv_id)?;
@@ -293,6 +352,7 @@ fn composer(
             sortie,
             ecrits,
             (b"spf", resultat.name(), resultat == SpfResult::Pass),
+            b"",
             &[(identite.property(), domaine)],
         )?;
     }
@@ -305,8 +365,25 @@ fn composer(
             sortie,
             ecrits,
             (b"dkim", vue.result.name(), vue.result == DkimResult::Pass),
+            b"",
             &[("header.d", vue.domain), ("header.s", vue.selector)],
         )?;
+    }
+    // **ARC ENTRE DKIM ET DMARC** : c'est sur sa foi que DMARC a pu être passé
+    // outre, et le lecteur doit le lire avant. Le scelleur se dit dans un
+    // COMMENTAIRE : RFC 8617 §10.2 n'enregistre que `smtp.remote-ip` et
+    // `header.oldest-pass` comme propriétés, et aucune ne le nomme.
+    if let Some(arc) = authentication.arc {
+        ecrits = pousser(sortie, ecrits, b";\r\n\tarc=")?;
+        ecrits = pousser(sortie, ecrits, arc.result.name().as_bytes())?;
+        if scelleur && arc.instance > 0 && jeton_recevable(arc.sealer, VALEUR_MAX) {
+            ecrits = pousser(sortie, ecrits, b" (i=")?;
+            let mut chiffres = [0_u8; 3];
+            ecrits = pousser(sortie, ecrits, decimal(arc.instance, &mut chiffres))?;
+            ecrits = pousser(sortie, ecrits, b" d=")?;
+            ecrits = pousser(sortie, ecrits, arc.sealer)?;
+            ecrits = pousser(sortie, ecrits, b")")?;
+        }
     }
     if let Some((resultat, domaine)) = authentication.dmarc {
         // `dmarc=permerror` seul dit qu'un `From:` n'a livré aucun domaine et que
@@ -315,6 +392,11 @@ fn composer(
             sortie,
             ecrits,
             (b"dmarc", resultat.name(), resultat == DmarcResult::Pass),
+            if authentication.arc.is_some_and(|arc| arc.dmarc_override) {
+                b" (arc override)"
+            } else {
+                b""
+            },
             &[("header.from", domaine)],
         )?;
     }
@@ -335,6 +417,7 @@ fn resultat_de(
     sortie: &mut [u8],
     ecrits: usize,
     resultat: (&[u8], &str, bool),
+    commentaire: &[u8],
     proprietes: &[(&str, &[u8])],
 ) -> Result<usize, Error> {
     let (methode, mot, passe) = resultat;
@@ -349,6 +432,7 @@ fn resultat_de(
     ecrits = pousser(sortie, ecrits, methode)?;
     ecrits = pousser(sortie, ecrits, b"=")?;
     ecrits = pousser(sortie, ecrits, mot.as_bytes())?;
+    ecrits = pousser(sortie, ecrits, commentaire)?;
     for (nom, valeur) in proprietes.iter().filter(|_| entieres) {
         ecrits = pousser(sortie, ecrits, b" ")?;
         ecrits = pousser(sortie, ecrits, nom.as_bytes())?;
@@ -473,6 +557,21 @@ fn points_bien_places(valeur: &[u8]) -> bool {
     valeur
         .split(|octet| *octet == b'.')
         .all(|etiquette| !etiquette.is_empty())
+}
+
+/// Un octet en décimal, sans zéro de tête.
+fn decimal(nombre: u8, chiffres: &mut [u8; 3]) -> &[u8] {
+    *chiffres = [
+        b'0'.wrapping_add(nombre / 100),
+        b'0'.wrapping_add(nombre / 10 % 10),
+        b'0'.wrapping_add(nombre % 10),
+    ];
+    let debut = match nombre {
+        100.. => 0,
+        10.. => 1,
+        _ => 2,
+    };
+    chiffres.get(debut..).unwrap_or_default()
 }
 
 /// Recopie `morceau`, et rend le nouveau compte.

@@ -152,6 +152,7 @@ fuzz_ams_spf_eval spf-eval
 fuzz_ams_spf_header spf-header
 fuzz_ams_dns dns
 fuzz_ams_dkim dkim
+fuzz_ams_arc arc
 fuzz_ams_dmarc dmarc
 fuzz_ams_dmarc_report dmarc-report
 TABLE

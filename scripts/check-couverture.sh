@@ -58,6 +58,7 @@ CRATES_SANS_IO=(
     ams-guard
     ams-queue
     ams-dkim
+    ams-arc
     ams-push
     ams-attest
     ams-spf

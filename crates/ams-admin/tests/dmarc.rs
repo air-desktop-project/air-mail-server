@@ -134,6 +134,7 @@ fn configuration(repertoire: &Path, clef: &str) -> Configuration {
         dmarc: ams_config::Dmarc {
             public_suffix_list: String::from("/usr/share/publicsuffix/public_suffix_list.dat"),
             quarantine_folder: String::from("Junk"),
+            arc_trusted_sealers: Vec::new(),
             ..ams_config::Dmarc::default()
         },
         dkim: ams_config::Dkim::default(),
@@ -226,4 +227,54 @@ fn une_configuration_qui_n_evalue_pas_dmarc_le_dit() {
     let sortie = regler(&chemin, "enforce");
     assert!(sortie.status.success(), "{sortie:?}");
     assert!(String::from_utf8_lossy(&sortie.stdout).contains("ATTENTION"));
+}
+
+// ── `config set --arc-trusted-sealers` ──────────────────────────────────────
+
+/// Lance `config set --arc-trusted-sealers`, entrée standard fermée.
+fn regler_arc(chemin: &Path, liste: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_air-mail-admin"))
+        .args(["config", "set"])
+        .arg(chemin)
+        .args(["--arc-trusted-sealers", liste])
+        .stdin(Stdio::null())
+        .output()
+        .expect("lancement")
+}
+
+/// **LA LISTE DES SCELLEURS CHANGE, ET RIEN D'AUTRE** : les secrets
+/// traversent, et la liste vide n'en croit plus aucun.
+#[test]
+fn la_liste_des_scelleurs_arc_ne_change_qu_elle() {
+    let atelier = atelier("config-set-arc");
+    let mut attendu = configuration(&atelier.0, CLEF);
+    let chemin = ecrire(&atelier.0, &attendu);
+
+    let sortie = regler_arc(&chemin, "Google.com, outlook.com,google.com,");
+    assert!(sortie.status.success(), "{sortie:?}");
+    let dit = String::from_utf8_lossy(&sortie.stdout);
+    assert!(dit.contains("aucun -> google.com, outlook.com"), "{dit}");
+    assert!(!dit.contains("mot-de-passe-du-relais"), "{dit}");
+    let relu = ams_config::decode(&std::fs::read(&chemin).expect("relu")).expect("décodable");
+    attendu.dmarc.arc_trusted_sealers =
+        vec![String::from("google.com"), String::from("outlook.com")];
+    assert_eq!(relu, attendu, "tout le reste doit traverser tel quel");
+
+    let sortie = regler_arc(&chemin, "");
+    assert!(sortie.status.success(), "{sortie:?}");
+    let relu = ams_config::decode(&std::fs::read(&chemin).expect("relu")).expect("décodable");
+    assert!(relu.dmarc.arc_trusted_sealers.is_empty());
+}
+
+/// Un suffixe n'est pas un scelleur, et rien n'est posé.
+#[test]
+fn un_scelleur_irrecevable_ne_touche_a_rien() {
+    let atelier = atelier("config-set-arc-refus");
+    let config = configuration(&atelier.0, CLEF);
+    let chemin = ecrire(&atelier.0, &config);
+    let avant = std::fs::read(&chemin).expect("lu");
+    let sortie = regler_arc(&chemin, "google.com,com");
+    assert_eq!(sortie.status.code(), Some(2), "{sortie:?}");
+    assert!(String::from_utf8_lossy(&sortie.stderr).contains("scelleur ARC"));
+    assert_eq!(std::fs::read(&chemin).expect("lu"), avant);
 }

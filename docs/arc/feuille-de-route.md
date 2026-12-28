@@ -323,6 +323,16 @@ sacrifier le courrier réexpédié.
 > phase 3 n'existe pas. Le relevé mensuel (`ams-releve-arc`) compte
 > `arc_et_fail` ; c'est ce chiffre qui dira s'il faut la faire.
 
+> **Mise à jour (phases 1 à 3, proposées).** La phrase « sera refusée tant que
+> la phase 3 n'existe pas » est le motif du chantier : avec `enforce` appliqué,
+> ce refus n'est plus hypothétique. Les phases 1 à 3 sont construites ensemble,
+> sans attendre que le chiffre `arc_et_fail` décide : la crate `ams-arc`, le
+> `arc=` d'`Authentication-Results`, la case `arc` du registre, et le
+> rattrapage pour les seuls scelleurs nommés par `--arc-trusted-sealer` —
+> liste **vide par défaut**, qui ne change alors aucune décision. Ce qui est
+> fait, ce qui ne l'est pas et ce qui reste à trancher :
+> [`specification.md`](specification.md).
+
 ---
 
 ## Phase 4 — sceller en réexpédition — **probablement jamais**

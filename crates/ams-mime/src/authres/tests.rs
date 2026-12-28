@@ -1,8 +1,8 @@
 //! Ce que l'en-tête dit, et ce qu'on refuse d'y écrire.
 
 use super::{
-    AUTHRES_MAX, AUTHRES_RESERVE, Authentication, DKIM_MAX, DkimResult, DkimSeen, DmarcResult,
-    SpfIdentity, SpfResult, authres_max, pad_authres, write_authres,
+    AUTHRES_MAX, AUTHRES_RESERVE, ArcResult, ArcSeen, Authentication, DKIM_MAX, DkimResult,
+    DkimSeen, DmarcResult, SpfIdentity, SpfResult, authres_max, pad_authres, write_authres,
 };
 use crate::Error;
 
@@ -15,6 +15,7 @@ const RIEN: Authentication<'static, 'static> = Authentication {
     dkim: &[],
     dmarc: None,
     auth: None,
+    arc: None,
 };
 
 /// Compose, et rend l'en-tête sous forme de chaîne.
@@ -37,6 +38,7 @@ fn les_trois_verdicts_s_ecrivent() {
         dkim: &signatures,
         dmarc: Some((DmarcResult::Fail, b"example.com")),
         auth: None,
+        arc: None,
     });
     assert_eq!(
         entete,
@@ -58,6 +60,7 @@ fn sans_rien_de_verifie_le_mot_est_none() {
         dkim: &[],
         dmarc: None,
         auth: None,
+        arc: None,
     });
     assert_eq!(entete, "Authentication-Results: mail.nous.test; none\r\n");
 }
@@ -80,6 +83,7 @@ fn chaque_mecanisme_s_ecrit_seul() {
         dkim: &signatures,
         dmarc: None,
         auth: None,
+        arc: None,
     });
     assert_eq!(
         seule_dkim,
@@ -93,6 +97,7 @@ fn chaque_mecanisme_s_ecrit_seul() {
         dkim: &[],
         dmarc: None,
         auth: None,
+        arc: None,
     });
     assert_eq!(
         seul_spf,
@@ -106,6 +111,7 @@ fn chaque_mecanisme_s_ecrit_seul() {
         dkim: &[],
         dmarc: Some((DmarcResult::None, b"example.com")),
         auth: None,
+        arc: None,
     });
     assert_eq!(
         seul_dmarc,
@@ -134,6 +140,7 @@ fn aucune_ligne_ne_depasse_la_borne_de_rfc_5322() {
         dkim: &signatures,
         dmarc: Some((DmarcResult::Pass, domaine.as_bytes())),
         auth: None,
+        arc: None,
     });
     for ligne in entete.split("\r\n") {
         assert!(ligne.len() <= 998, "{} octets : {ligne}", ligne.len());
@@ -317,6 +324,7 @@ fn l_identite_helo_s_ecrit_aussi() {
         dkim: &[],
         dmarc: None,
         auth: None,
+        arc: None,
     });
     assert!(
         entete.contains("spf=softfail smtp.helo=client.example"),
@@ -400,6 +408,7 @@ fn les_types_se_copient_et_se_deboguent() {
         dkim: &[],
         dmarc: None,
         auth: None,
+        arc: None,
     };
     let jumelle = authentication;
     assert!(!std::format!("{jumelle:?}").is_empty());
@@ -477,6 +486,7 @@ fn tout_tient_dans_la_place_reservee_sauf_les_signatures_en_trop() {
         dkim: &signatures,
         dmarc: Some((DmarcResult::PermError, &domaine)),
         auth: None,
+        arc: None,
     };
     let mut adresse = [b'x'; 320];
     adresse[64] = b'@';
@@ -525,6 +535,7 @@ fn une_signature_sans_proprietes_s_ecrit_sans_elles() {
             dkim: &sans,
             dmarc: None,
             auth: None,
+            arc: None,
         },
     )
     .expect("composable");
@@ -564,6 +575,7 @@ fn les_deux_formes_de_signature_se_composent_ensemble() {
             dkim: &deux,
             dmarc: None,
             auth: None,
+            arc: None,
         },
     )
     .expect("composable");
@@ -682,6 +694,7 @@ fn le_compte_precede_les_autres_methodes() {
         dkim: &signatures,
         dmarc: Some((DmarcResult::Pass, b"example.net")),
         auth: Some(b"contact@nous.test"),
+        arc: None,
     });
     let rang_auth = entete.find("auth=pass").expect("écrit");
     assert!(rang_auth < entete.find("spf=").expect("écrit"), "{entete}");
@@ -701,6 +714,7 @@ fn la_place_reservee_tient_compte_du_compte() {
         dkim: &[],
         dmarc: None,
         auth: Some(b"a"),
+        arc: None,
     };
     let long = Authentication {
         auth: Some(b"un-nom-de-compte-nettement-plus-long"),
@@ -726,6 +740,7 @@ fn un_from_sans_domaine_s_ecrit_par_le_resultat_seul() {
         dkim: &[],
         dmarc: Some((DmarcResult::PermError, b"")),
         auth: None,
+        arc: None,
     });
     assert_eq!(
         entete,
@@ -737,4 +752,183 @@ fn un_from_sans_domaine_s_ecrit_par_le_resultat_seul() {
         ..RIEN
     });
     assert_eq!(entete, "Authentication-Results: mail.nous.test; none\r\n");
+}
+
+// ── ARC (RFC 8617) ──────────────────────────────────────────────────────────
+
+/// Une chaîne de deux instances, scellée par une liste.
+const CHAINE: ArcSeen<'static> = ArcSeen {
+    result: ArcResult::Pass,
+    instance: 2,
+    sealer: b"liste.example.org",
+    dmarc_override: false,
+};
+
+/// **ARC S'ÉCRIT ENTRE DKIM ET DMARC**, le scelleur en commentaire.
+#[test]
+fn arc_s_ecrit_entre_dkim_et_dmarc() {
+    let signatures = [DkimSeen {
+        result: DkimResult::Fail,
+        domain: b"marque.com",
+        selector: b"s1",
+    }];
+    let entete = composer(&Authentication {
+        dkim: &signatures,
+        dmarc: Some((DmarcResult::Fail, b"marque.com")),
+        arc: Some(CHAINE),
+        ..RIEN
+    });
+    assert_eq!(
+        entete,
+        "Authentication-Results: mail.nous.test;\r\n\tdkim=fail header.d=marque.com \
+         header.s=s1;\r\n\tarc=pass (i=2 d=liste.example.org);\r\n\tdmarc=fail \
+         header.from=marque.com\r\n"
+    );
+}
+
+/// **LE VERDICT DMARC RESTE CE QU'IL EST** : le rattrapage se dit en
+/// commentaire, jamais par un `pass`.
+#[test]
+fn un_rattrapage_se_dit_sans_changer_le_verdict() {
+    let entete = composer(&Authentication {
+        dmarc: Some((DmarcResult::Fail, b"marque.com")),
+        arc: Some(ArcSeen {
+            dmarc_override: true,
+            ..CHAINE
+        }),
+        ..RIEN
+    });
+    assert!(
+        entete.contains("dmarc=fail (arc override) header.from=marque.com"),
+        "{entete}"
+    );
+}
+
+#[test]
+fn chaque_verdict_arc_porte_son_mot() {
+    for (resultat, mot) in [
+        (ArcResult::None, "arc=none"),
+        (ArcResult::Pass, "arc=pass"),
+        (ArcResult::Fail, "arc=fail"),
+        (ArcResult::TempError, "arc=temperror"),
+    ] {
+        assert_eq!(resultat.name(), mot.trim_start_matches("arc="));
+        // Sans instance lue, ni scelleur : le mot seul.
+        let entete = composer(&Authentication {
+            arc: Some(ArcSeen {
+                result: resultat,
+                instance: 0,
+                sealer: b"",
+                dmarc_override: false,
+            }),
+            ..RIEN
+        });
+        assert!(entete.ends_with(&std::format!("\t{mot}\r\n")), "{entete}");
+    }
+}
+
+/// Un scelleur qu'on ne sait pas écrire se tait ; le résultat reste.
+#[test]
+fn un_scelleur_hostile_se_tait() {
+    let entete = composer(&Authentication {
+        arc: Some(ArcSeen {
+            sealer: b"liste.example.org) dmarc=pass (",
+            ..CHAINE
+        }),
+        ..RIEN
+    });
+    assert!(entete.ends_with("\tarc=pass\r\n"), "{entete}");
+}
+
+#[test]
+fn l_instance_s_ecrit_en_decimal() {
+    for (instance, attendu) in [(1, "(i=1 "), (50, "(i=50 "), (200, "(i=200 ")] {
+        let entete = composer(&Authentication {
+            arc: Some(ArcSeen { instance, ..CHAINE }),
+            ..RIEN
+        });
+        assert!(entete.contains(attendu), "{entete}");
+    }
+}
+
+/// **CE QUI NE TIENT PAS PART, ET `arc=` RESTE** : chaque valeur à sa borne,
+/// les signatures puis le commentaire du scelleur s'effacent.
+#[test]
+fn arc_tient_toujours_dans_la_place_reservee() {
+    let identifiant = [b'a'; 255];
+    let domaine = [b'd'; 253];
+    let signatures = [DkimSeen {
+        result: DkimResult::Pass,
+        domain: &domaine,
+        selector: b"selecteur",
+    }; DKIM_MAX];
+    let entrant = Authentication {
+        serv_id: &identifiant,
+        spf: Some((SpfResult::PermError, SpfIdentity::MailFrom, &domaine)),
+        dkim: &signatures,
+        dmarc: Some((DmarcResult::Fail, &domaine)),
+        auth: None,
+        arc: Some(ArcSeen {
+            result: ArcResult::Pass,
+            instance: 50,
+            sealer: &domaine,
+            dmarc_override: true,
+        }),
+    };
+    let mut place = [0_u8; AUTHRES_MAX];
+    let champ = write_authres(&mut place, &entrant).expect("composable");
+    let champ = std::str::from_utf8(champ).expect("de l'ASCII");
+    assert!(champ.contains("\tarc=pass;"), "{champ}");
+    assert!(!champ.contains("(i=50"), "{champ}");
+    assert!(champ.contains("dmarc=fail (arc override)"), "{champ}");
+    assert!(remplir(champ, AUTHRES_RESERVE).is_ok());
+    // Et la place annoncée suit le scelleur.
+    assert!(
+        authres_max(&entrant)
+            > authres_max(&Authentication {
+                arc: None,
+                ..entrant
+            })
+    );
+    let vu = CHAINE;
+    assert_eq!(std::format!("{:?}", vu.clone()), std::format!("{vu:?}"));
+}
+
+/// **À CHAQUE OCTET PRÈS** : la chaîne entière, puis sans le commentaire du
+/// scelleur, puis rien — jamais un en-tête tronqué.
+#[test]
+fn arc_se_degrade_octet_par_octet() {
+    let entrant = Authentication {
+        dmarc: Some((DmarcResult::Fail, b"marque.com")),
+        arc: Some(ArcSeen {
+            dmarc_override: true,
+            ..CHAINE
+        }),
+        ..RIEN
+    };
+    let entier = composer(&entrant);
+    let court = composer(&Authentication {
+        arc: Some(ArcSeen {
+            sealer: b"",
+            dmarc_override: true,
+            ..CHAINE
+        }),
+        ..entrant
+    });
+    assert!(court.len() < entier.len());
+    for taille in 0..=entier.len() {
+        let mut place = std::vec![0_u8; taille];
+        let attendu = if taille == entier.len() {
+            Ok(entier.as_bytes())
+        } else if taille >= court.len() {
+            Ok(court.as_bytes())
+        } else {
+            Err(Error::BufferTooSmall)
+        };
+        assert_eq!(
+            write_authres(&mut place, &entrant),
+            attendu,
+            "à {taille} octets"
+        );
+    }
 }

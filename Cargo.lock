@@ -269,6 +269,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ams-arc"
+version = "0.2.86"
+dependencies = [
+ "ams-dkim",
+]
+
+[[package]]
 name = "ams-asl"
 version = "0.2.86"
 dependencies = [
@@ -369,6 +376,7 @@ dependencies = [
  "air-locator-key",
  "air-tls",
  "ams-api",
+ "ams-arc",
  "ams-asl",
  "ams-config",
  "ams-dkim",
