@@ -302,3 +302,97 @@ fn les_types_se_comparent_et_se_deboguent() {
         assert!(!trace.is_empty());
     }
 }
+
+/// **UN MESSAGE CHANGÉ PUIS EFFACÉ ENTRE DEUX RELÈVES EST DANS `vanished`**,
+/// et nulle part ailleurs — que le changement ait été vu par une comparaison
+/// intermédiaire ou non.
+#[test]
+fn un_message_change_puis_efface_est_dans_les_disparus() {
+    // Vu entre les deux : 2 est lu, une comparaison le voit, puis il disparaît.
+    let mut vu = trois();
+    assert!(vu.reconcile(UV, 0, &[(1, LU), (2, LU), (3, RIEN)]));
+    assert!(vu.reconcile(UV, 0, &[(1, LU), (3, RIEN)]));
+    // Jamais vu : les deux gestes tombent entre deux comparaisons.
+    let mut cache = trois();
+    assert!(cache.reconcile(UV, 0, &[(1, LU), (3, RIEN)]));
+    for journal in [vu, cache] {
+        let delta = journal.since(DEPART, 50, 50).expect("servi");
+        assert_eq!(delta.vanished, [2], "{delta:?}");
+        assert!(delta.changed.is_empty(), "{delta:?}");
+        assert_eq!(delta.modseq, journal.modseq);
+    }
+}
+
+/// **UN UID N'EST JAMAIS À LA FOIS CHANGÉ ET DISPARU** dans un même delta.
+///
+/// Un UID qu'on a vu disparaître et que le répertoire montre de nouveau — un
+/// fichier restauré, ou une comparaison faite sur une vue plus ancienne que la
+/// précédente — est présent : c'est son dernier état, et c'est le seul que le
+/// delta rend. Le rendre dans les deux ensembles laisserait le client choisir.
+#[test]
+fn un_uid_revenu_n_est_pas_aussi_disparu() {
+    let mut journal = trois();
+    assert!(journal.reconcile(UV, 0, &[(1, LU), (3, RIEN)]));
+    let entre = journal.modseq;
+    assert!(journal.reconcile(UV, 0, &[(1, LU), (2, LU), (3, RIEN)]));
+    for depuis in [DEPART, entre] {
+        let delta = journal.since(depuis, 50, 50).expect("servi");
+        assert_eq!(delta.changed, [2], "depuis {depuis} : {delta:?}");
+        assert!(delta.vanished.is_empty(), "depuis {depuis} : {delta:?}");
+    }
+    // Et l'inverse : revenu, puis reparti — il n'est que disparu.
+    assert!(journal.reconcile(UV, 0, &[(1, LU), (3, RIEN)]));
+    let delta = journal.since(DEPART, 50, 50).expect("servi");
+    assert!(delta.changed.is_empty(), "{delta:?}");
+    assert_eq!(delta.vanished, [2], "{delta:?}");
+    // Par pages d'un, chaque page dit la même chose de l'UID qu'elle porte.
+    let mut curseur = DEPART;
+    let mut vus = Vec::new();
+    loop {
+        let delta = journal.since(curseur, 1, 1).expect("servi");
+        vus.extend(delta.vanished.iter().copied());
+        assert!(delta.changed.is_empty(), "{delta:?}");
+        curseur = delta.modseq;
+        if !delta.more {
+            break;
+        }
+    }
+    assert_eq!(vus, [2]);
+}
+
+/// **UN JOURNAL D'AVANT LA 0.2.88**, relu du disque, peut porter un UID à la
+/// fois présent et disparu, ou disparu deux fois : le delta ne le rend qu'une
+/// fois, selon son dernier état.
+#[test]
+fn un_journal_ancien_ne_rend_chaque_uid_qu_une_fois() {
+    let journal = Journal {
+        uid_validity: UV,
+        modseq: DEPART + 4,
+        floor: DEPART,
+        messages: vec![Present {
+            uid: 2,
+            flags: LU,
+            modseq: DEPART + 3,
+        }],
+        vanished: vec![
+            Disparu {
+                uid: 2,
+                modseq: DEPART + 1,
+            },
+            Disparu {
+                uid: 4,
+                modseq: DEPART + 2,
+            },
+            Disparu {
+                uid: 4,
+                modseq: DEPART + 4,
+            },
+        ],
+    };
+    let delta = journal.since(DEPART, 50, 50).expect("servi");
+    assert_eq!(delta.changed, [2], "{delta:?}");
+    assert_eq!(delta.vanished, [4], "{delta:?}");
+    // Le départ retenu est le dernier : un curseur entre les deux le voit.
+    let delta = journal.since(DEPART + 2, 50, 50).expect("servi");
+    assert_eq!(delta.vanished, [4], "{delta:?}");
+}

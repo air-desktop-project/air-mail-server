@@ -439,14 +439,6 @@ impl BoiteImap {
 }
 
 impl BoiteImap {
-    /// Le répertoire de cette boîte — là où vit son journal des changements.
-    #[must_use]
-    pub fn racine(&self) -> &std::path::Path {
-        self.maildir.root()
-    }
-}
-
-impl BoiteImap {
     /// Le sujet et l'expéditeur du message de rang `sequence`, pour une liste.
     ///
     /// # POURQUOI CE N'EST NI `info`, NI `envelope`
@@ -1546,6 +1538,15 @@ impl BoitesImap {
     /// La boîte d'un compte : `INBOX`, ou un dossier qui existe déjà.
     fn maildir(&self, user: &[u8], name: &[u8]) -> Option<Arc<Maildir>> {
         self.magasin.maildir(user, name)
+    }
+
+    /// Le répertoire de la boîte que `name` désigne pour `user`, **sans la
+    /// relever** : c'est là que vit son journal des changements, et il faut le
+    /// connaître avant de prendre son verrou — la vue, elle, se prend après.
+    pub(crate) fn racine_de(&self, user: &[u8], name: &[u8]) -> Option<PathBuf> {
+        let cible = self.magasin.cible(user, name)?;
+        let maildir = self.maildir(&cible.titulaire, cible.nom)?;
+        Some(maildir.root().to_path_buf())
     }
 
     /// Oublie les boîtes ouvertes d'un compte à partir d'un nom, filles

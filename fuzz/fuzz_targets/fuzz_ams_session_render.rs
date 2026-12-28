@@ -87,8 +87,8 @@ fuzz_target!(|entree: Entree| {
         unseen: entree.unseen,
         uid_next: entree.uid_next,
         uid_validity: entree.uid_validity,
-        // Présent ou non selon l'entrée : les deux écritures passent ici.
-        highest_modseq: entree.suivant.map(u64::from),
+        // Toujours écrit depuis la 0.2.88 ; sa valeur vient de l'entrée.
+        highest_modseq: entree.suivant.map_or(0, u64::from),
     };
     let messages = [
         MessageRow {

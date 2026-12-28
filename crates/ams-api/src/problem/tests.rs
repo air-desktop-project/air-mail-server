@@ -22,7 +22,7 @@ use crate::error::Reason;
 /// Le `match` ci-dessous la rend exhaustive **à la compilation** : un motif de
 /// plus ne compile pas tant qu'on ne l'y a pas mis. C'est la même discipline
 /// que `Resource::scope`, et pour la même raison.
-fn toutes() -> [Reason; 39] {
+fn toutes() -> [Reason; 41] {
     // Ce `match` ne sert qu'à faire échouer la compilation si un motif
     // s'ajoute : sa valeur est jetée, sa VÉRIFICATION est tout l'objet.
     const fn _exhaustive(reason: Reason) -> u8 {
@@ -66,6 +66,8 @@ fn toutes() -> [Reason; 39] {
             Reason::HeaderTooLong => 36,
             Reason::UnreadableHeader => 37,
             Reason::AccountsUnavailable => 38,
+            Reason::ResponseTooLarge => 39,
+            Reason::RangeNotSatisfiable => 40,
         }
     }
     [
@@ -108,6 +110,8 @@ fn toutes() -> [Reason; 39] {
         Reason::HeaderTooLong,
         Reason::UnreadableHeader,
         Reason::AccountsUnavailable,
+        Reason::ResponseTooLarge,
+        Reason::RangeNotSatisfiable,
     ]
 }
 
@@ -318,6 +322,25 @@ fn un_corps_trop_long_se_dit_content_too_large() {
     let dit = document(Reason::BodyTooLarge);
     assert!(dit.contains("/problems/content-too-large"), "{dit}");
     assert!(dit.contains("\"status\":413"), "{dit}");
+}
+
+/// **UNE REPRÉSENTATION TROP LONGUE POUR UNE RÉPONSE DIT `413`** sous le
+/// type `content-too-large`, et sa phrase dit de demander par portées. Son
+/// `status` est celui de la ligne (§3.1 de RFC 9457).
+#[test]
+fn une_reponse_trop_longue_se_dit_413_et_dit_quoi_faire() {
+    let dit = document(Reason::ResponseTooLarge);
+    assert!(dit.contains("/problems/content-too-large"), "{dit}");
+    assert!(dit.contains("\"status\":413"), "{dit}");
+    assert!(dit.contains("Range"), "{dit}");
+}
+
+/// **UNE PORTÉE HORS DE LA REPRÉSENTATION DIT `416`, SOUS SON PROPRE TYPE.**
+#[test]
+fn une_portee_hors_bornes_se_dit_416() {
+    let dit = document(Reason::RangeNotSatisfiable);
+    assert!(dit.contains("/problems/range-not-satisfiable"), "{dit}");
+    assert!(dit.contains("\"status\":416"), "{dit}");
 }
 
 /// **UN MESSAGE AVEC PIÈCES JOINTES DIT `422`, ET OÙ ALLER.**

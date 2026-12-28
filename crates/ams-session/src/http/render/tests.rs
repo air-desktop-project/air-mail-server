@@ -72,7 +72,7 @@ fn boite() -> MailboxRow<'static> {
         unseen: 3,
         uid_next: 42,
         uid_validity: 1_700_000_000,
-        highest_modseq: None,
+        highest_modseq: 1_790_000_000_001,
     }
 }
 
@@ -127,7 +127,7 @@ fn la_liste_des_boites_se_rend() {
         texte(ecrit),
         concat!(
             r#"{"mailboxes":[{"name":"INBOX","messages":12,"unseen":3,"#,
-            r#""uidNext":42,"uidValidity":1700000000}]}"#
+            r#""uidNext":42,"uidValidity":1700000000,"highestModseq":1790000000001}]}"#
         )
     );
 }
@@ -147,7 +147,7 @@ fn une_boite_seule_se_rend() {
     let ecrit = write_mailbox(&boite(), &mut place).expect("écrivable");
     assert_eq!(
         texte(ecrit),
-        r#"{"name":"INBOX","messages":12,"unseen":3,"uidNext":42,"uidValidity":1700000000}"#
+        r#"{"name":"INBOX","messages":12,"unseen":3,"uidNext":42,"uidValidity":1700000000,"highestModseq":1790000000001}"#
     );
 }
 
@@ -450,7 +450,7 @@ fn chaque_tampon_insuffisant_se_dit() {
         ("mailbox-modseq", |place| {
             write_mailbox(
                 &MailboxRow {
-                    highest_modseq: Some(1_790_000_000_007),
+                    highest_modseq: u64::MAX,
                     ..boite()
                 },
                 place,
@@ -1451,34 +1451,39 @@ fn le_delta_s_ecrit() {
     );
 }
 
-/// **`highestModseq` S'ÉCRIT QUAND ON L'A, ET SEULEMENT ALORS** : la liste des
-/// boîtes ne réconcilie pas chacune, et ne le prétend pas.
+/// **`highestModseq` S'ÉCRIT DANS CHAQUE BOÎTE**, seule ou dans la liste
+/// (0.2.88) : c'est le point de départ des deltas, et un client ne doit pas
+/// avoir à demander les boîtes une à une pour le connaître.
 #[test]
-fn le_point_du_journal_ne_s_ecrit_que_quand_on_l_a() {
-    let avec = MailboxRow {
-        highest_modseq: Some(1_790_000_000_007),
+fn le_point_du_journal_s_ecrit_dans_chaque_boite() {
+    let une = MailboxRow {
+        highest_modseq: 1_790_000_000_007,
+        ..boite()
+    };
+    let autre = MailboxRow {
+        name: "Archives",
+        highest_modseq: 1_790_000_000_009,
         ..boite()
     };
     let mut place = [0_u8; PLACE];
-    let avec = String::from_utf8(
-        write_mailbox(&avec, &mut place)
+    let seule = String::from_utf8(write_mailbox(&une, &mut place).expect("écrivable").to_vec())
+        .expect("utf-8");
+    assert!(
+        seule.contains(r#""highestModseq":1790000000007"#),
+        "{seule}"
+    );
+    let mut place = [0_u8; PLACE];
+    let liste = String::from_utf8(
+        write_mailboxes(&[une, autre], &mut place)
             .expect("écrivable")
             .to_vec(),
     )
     .expect("utf-8");
-    assert!(avec.contains(r#""highestModseq":1790000000007"#), "{avec}");
-    let sans = MailboxRow {
-        highest_modseq: None,
-        ..boite()
-    };
-    let mut place = [0_u8; PLACE];
-    let sans = String::from_utf8(
-        write_mailbox(&sans, &mut place)
-            .expect("écrivable")
-            .to_vec(),
-    )
-    .expect("utf-8");
-    assert!(!sans.contains("highestModseq"), "{sans}");
+    assert_eq!(liste.matches("\"highestModseq\":").count(), 2, "{liste}");
+    assert!(
+        liste.contains(r#""highestModseq":1790000000009"#),
+        "{liste}"
+    );
 }
 
 /// **UNE DÉLÉGATION SE LIT ET S'ÉCRIT PAR LE NOM DE SES DROITS.**

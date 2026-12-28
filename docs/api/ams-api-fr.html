@@ -590,7 +590,8 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/mailboxes</span><span class="portee">mail:read</span></div>
   <pre><code>{ "mailboxes": [
     { "name": "INBOX", "messages": 716, "unseen": 12,
-      "uidNext": 1793, "uidValidity": 1756900000 }
+      "uidNext": 1793, "uidValidity": 1756900000,
+      "highestModseq": 1790000000142 }
 ] }</code></pre>
 </div>
 
@@ -599,7 +600,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
     <span class="verbe get">GET</span>
     <span class="chemin">/v1/mailboxes/{boite}</span><span class="portee">mail:read</span>
   </div>
-  <p><code>GET</code> rend l'état d'une boîte, sous la même forme qu'une entrée de la liste — <strong>plus <code>highestModseq</code></strong>, le point du journal des changements à partir duquel demander les deltas (voir <a href="#r-messages">…/changes</a>). La liste des boîtes ne le porte pas : il faudrait relire chacune.</p>
+  <p><code>GET</code> rend l'état d'une boîte, sous la même forme qu'une entrée de la liste — <strong>plus <code>highestModseq</code></strong>, le point du journal des changements à partir duquel demander les deltas (voir <a href="#r-messages">…/changes</a>). Depuis la 0.2.88, <strong>chaque entrée de la liste le porte aussi</strong> ; jusqu'en 0.2.87, il fallait demander chaque boîte une à une.</p>
   <p><code>PUT</code> crée la boîte et rend <code>204</code>. Il est <strong>idempotent</strong> (§9.3.4 de RFC 9110) : rejoué sur une boîte qui existe déjà, il ne faute pas — l'état demandé est celui qui est.</p>
   <div class="note danger">
     <span class="etiquette">Un DELETE de boîte est définitif</span>
@@ -649,14 +650,14 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   ],
   "vanished": [1201, 1203]
 }</code></pre>
-  <p><strong>La synchronisation incrémentale</strong> : ce qui a changé dans la boîte depuis le point <code>since</code>. <code>changed</code> porte les messages <strong>arrivés ou dont les drapeaux ont bougé</strong>, en entier — vous les distinguez en sachant ou non l'UID. <code>vanished</code> porte les UID disparus. <code>modseq</code> est le curseur à renvoyer en <code>since</code> la fois suivante ; <code>more: true</code> dit de le faire tout de suite. <code>limit</code> (1 à 50) borne le nombre de messages rendus.</p>
+  <p><strong>La synchronisation incrémentale</strong> : ce qui a changé dans la boîte depuis le point <code>since</code>. <code>changed</code> porte les messages <strong>arrivés ou dont les drapeaux ont bougé</strong>, en entier — vous les distinguez en sachant ou non l'UID. <code>vanished</code> porte les UID disparus. <strong>Un UID n'est jamais dans les deux ensembles d'un même delta</strong> : un message changé puis effacé n'est que dans <code>vanished</code>. <code>modseq</code> est le curseur à renvoyer en <code>since</code> la fois suivante ; <code>more: true</code> dit de le faire tout de suite. <code>limit</code> (1 à 50) borne le nombre de messages rendus.</p>
   <div class="note info">
     <span class="etiquette">Le parcours d'un client</span>
     <p>1. <code>GET /v1/mailboxes/{boite}</code> : prenez <code>highestModseq</code> <strong>avant</strong> de lire la boîte. 2. Lisez-la entière par <code>…/messages</code>. 3. Ensuite, et pour toujours : <code>…/changes?since=</code> le dernier <code>modseq</code> reçu. Un changement survenu pendant l'étape 2 revient à l'étape 3 — en double au pire, jamais perdu.</p>
   </div>
   <div class="note prudence">
     <span class="etiquette">410 : relisez tout</span>
-    <p>Un curseur que le journal ne sert plus — trop ancien (il ne retient que les dix mille dernières disparitions), ou venu d'un journal recréé — rend <code>410</code> (<code>/problems/gone</code>). Reprenez à l'étape 1. Sans <code>since</code>, la requête est refusée en <code>400</code>.</p>
+    <p>Un curseur que le journal ne sert plus — trop ancien (il ne retient que les dix mille dernières disparitions), ou venu d'un journal recréé — rend <code>410</code> (<code>/problems/gone</code>). Reprenez à l'étape 1. <code>since=0</code> est lu, et rend <code>410</code> : aucun journal ne part de zéro. Sans <code>since</code>, la requête est refusée en <code>400</code>.</p>
   </div>
   <p>Le journal <strong>se déduit de la boîte</strong> : ce que Thunderbird change en IMAP, ce que POP3 supprime, ce qui arrive par SMTP, tout s'y voit. Un changement défait entre deux synchronisations — lu, puis remis non lu — ne laisse pas de trace ; votre état final est juste quand même.</p>
 </div>
@@ -746,6 +747,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
 <div class="ressource">
   <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/mailboxes/{boite}/messages/{uid}/raw</span><span class="portee">mail:read</span></div>
   <p>Le message <strong>tel qu'il est arrivé</strong>, en <code>message/rfc822</code>. Ce n'est pas une représentation alternative de la ressource précédente : l'une est ce qui a été reçu, l'autre notre lecture. La question « qu'est-ce que le serveur a vraiment reçu ? » doit avoir une réponse stable, qui ne dépende pas d'un en-tête <code>Accept</code>.</p>
+  <p>Il se lit <strong>par portées</strong> (<code>Range</code>), comme une partie : <code>206</code> et <code>Content-Range</code>, 64 Kio au plus par réponse. Sans portée, un message qui ne tient pas dans une réponse rend <code>413</code> (<code>/problems/content-too-large</code>) ; une portée qui commence au-delà de la fin rend <code>416</code> (<code>/problems/range-not-satisfiable</code>), avec <code>Content-Range: bytes */&lt;taille&gt;</code>. <strong>Un message de zéro octet rend <code>200</code> et un corps vide</strong>, avec ou sans portée : aucune portée ne découpe zéro octet. Jusqu'en 0.2.87, il rendait <code>416</code>, et les documents de ces deux refus portaient <code>not-found</code> et <code>404</code> sous leur ligne <code>413</code> ou <code>416</code>.</p>
 </div>
 
 <div class="ressource">

@@ -32,6 +32,7 @@
 //! Cette crate ne lit aucun répertoire et ne connaît aucune heure : l'appelant
 //! lui donne ce que le disque montre, et le point de départ d'un journal neuf.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use capnp::message::ReaderOptions;
@@ -214,6 +215,19 @@ impl Journal {
                 }
             }
         }
+        // **UN UID REVENU N'EST PLUS DISPARU.** Un fichier restauré, ou une
+        // comparaison faite sur une vue plus ancienne que la précédente, montre
+        // de nouveau un UID que le journal avait vu partir. Son dernier état est
+        // « présent » ; garder aussi sa disparition le ferait rendre dans les
+        // deux ensembles d'un même delta, et le client n'aurait aucun moyen de
+        // savoir lequel croire. Un UID neuf dépasse toujours ceux qui sont
+        // partis : la passe n'a lieu que si l'un d'eux est revenu.
+        let plus_haut_parti = self.vanished.iter().map(|parti| parti.uid).max();
+        let revenu = |uid: u32| plus_haut_parti.is_some_and(|haut| uid <= haut);
+        if neufs.iter().any(|present| revenu(present.uid)) {
+            self.vanished
+                .retain(|parti| neufs.binary_search_by_key(&parti.uid, |p| p.uid).is_err());
+        }
         self.messages = neufs;
         self.borner();
         change
@@ -240,7 +254,7 @@ impl Journal {
             .filter(|present| present.modseq > since)
             .map(|present| (present.modseq, Some(present.uid), None))
             .chain(
-                self.vanished
+                self.derniers_departs()
                     .iter()
                     .filter(|disparu| disparu.modseq > since)
                     .map(|disparu| (disparu.modseq, None, Some(disparu.uid))),
@@ -268,6 +282,30 @@ impl Journal {
             dernier = modseq;
         }
         Ok(delta)
+    }
+
+    /// Les disparitions qui sont le DERNIER état de leur UID, avec leur point.
+    ///
+    /// Une disparition ne l'est pas si l'UID est présent de nouveau, ni s'il
+    /// est reparti plus tard. Un journal tenu par [`Journal::reconcile`] depuis
+    /// la 0.2.88 n'a jamais l'un ni l'autre ; un journal plus ancien, relu du
+    /// disque, peut les porter, et le delta ne doit rendre l'UID qu'une fois.
+    fn derniers_departs(&self) -> Vec<Disparu> {
+        let mut vus = BTreeSet::new();
+        let mut out: Vec<Disparu> = self
+            .vanished
+            .iter()
+            .rev()
+            .filter(|parti| vus.insert(parti.uid))
+            .filter(|parti| {
+                self.messages
+                    .binary_search_by_key(&parti.uid, |p| p.uid)
+                    .is_err()
+            })
+            .copied()
+            .collect();
+        out.reverse();
+        out
     }
 
     /// Le point suivant.

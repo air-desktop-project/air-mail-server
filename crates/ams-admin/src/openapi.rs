@@ -38,11 +38,14 @@
 //! opération, et le document d'erreur de RFC 9457 avec les motifs que `Reason`
 //! énumère.
 //!
-//! **IL NE DIT PAS LES SCHÉMAS DE CORPS, NI LES CODES DE SUCCÈS EXACTS.** Ceux-là
-//! vivent dans les gestionnaires — sept mille lignes d'`ams-server::api` — et non
-//! dans cette table ; les deviner ici produirait très exactement le mensonge que
-//! ce module existe pour éviter. Les succès sont déclarés par plage (`2XX`), et
-//! le document le dit de lui-même.
+//! **LES CORPS DES LECTURES D'UNE BOÎTE Y SONT** (0.2.88), lus sur
+//! `ams_api::SCHEMAS` et `ams_api::succes` : la liste des boîtes, une boîte, une
+//! page, un message, son contenu brut et le journal des changements, avec leurs
+//! codes de succès exacts. Les essais d'`ams-server` confrontent chaque
+//! document servi à ces schémas, fermés. **Les autres opérations gardent leur
+//! succès par plage (`2XX`)** : leurs corps vivent dans les gestionnaires, et
+//! les deviner ici produirait très exactement le mensonge que ce module existe
+//! pour éviter. Le document le dit de lui-même.
 
 use ams_api::{CATALOGUE, Entree, Query, Reason, Resource};
 use ams_proto_http::Method;
@@ -62,8 +65,10 @@ const VERBES: [Method; 7] = [
 ];
 
 /// Les codes de refus que le document référence sur chaque opération.
-const REFUS: [&str; 10] = [
-    "400", "401", "403", "404", "405", "409", "410", "413", "429", "500",
+///
+/// `416` ne l'est que sur les ressources qui servent des octets par portées.
+const REFUS: [&str; 11] = [
+    "400", "401", "403", "404", "405", "409", "410", "413", "416", "429", "500",
 ];
 
 /// Le document, en entier.
@@ -108,10 +113,14 @@ const DESCRIPTION: &str = concat!(
     "(`ams-api::catalogue`) : les chemins, les méthodes servies et la portée exigée ",
     "par opération ne peuvent donc pas s'écarter de ce qui est servi, et une barrière ",
     "de CI le vérifie à chaque changement.\n\n",
-    "CE QU'IL NE DÉCRIT PAS : les schémas de corps de requête et de réponse, et les ",
-    "codes de succès exacts. Ceux-là vivent dans les gestionnaires et non dans la ",
-    "table ; les déclarer ici sans les y lire serait les inventer. Les succès sont ",
-    "donc donnés par plage (2XX).\n\n",
+    "LES CORPS DE RÉPONSE DES LECTURES D'UNE BOÎTE sont décrits, avec leurs codes de ",
+    "succès exacts : la liste des boîtes, une boîte, une page de messages, un message, ",
+    "son contenu brut et le journal des changements. Leurs schémas sont fermés ",
+    "(`additionalProperties: false`), et les essais du serveur confrontent chaque ",
+    "document servi à eux.\n\n",
+    "CE QU'IL NE DÉCRIT PAS ENCORE : les corps de requête, et les corps de réponse des ",
+    "autres opérations. Ceux-là vivent dans les gestionnaires ; les déclarer ici sans ",
+    "les y lire serait les inventer. Leurs succès sont donc donnés par plage (2XX).\n\n",
     "Les refus, eux, sont exacts : `application/problem+json` (RFC 9457), et les types ",
     "énumérés sont ceux de l'énumération `Reason`.\n\n",
     "La version est dans le chemin, et elle est obligatoire : `/v1/…`.\n\n",
@@ -326,7 +335,7 @@ fn parametres_de_lecture(entree: &Entree, method: Method) -> Option<String> {
 fn parametre_exige(nom: &str) -> String {
     let mut schema = Objet::new(6);
     schema.texte("type", "integer");
-    schema.brut("minimum", "1");
+    schema.brut("minimum", minimum_de_la_requete(nom));
     let mut out = Objet::new(5);
     out.texte("name", nom);
     out.texte("in", "query");
@@ -442,16 +451,31 @@ fn reponses(resource: Resource<'_>, method: Method) -> String {
             succes.brut("headers", &entete_allow(7, Some(resource)));
             out.brut("204", &succes.fermer());
         }
-        _ => {
-            let mut succes = Objet::new(6);
-            succes.texte(
-                "description",
-                "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document.",
-            );
-            out.brut("2XX", &succes.fermer());
-        }
+        _ => match ams_api::succes(resource, method) {
+            Some(publie) => {
+                for (code, sens) in publie.codes {
+                    out.brut(&code.to_string(), &succes_publie(publie, *code, sens));
+                }
+            }
+            None => {
+                let mut succes = Objet::new(6);
+                succes.texte(
+                    "description",
+                    "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document.",
+                );
+                out.brut("2XX", &succes.fermer());
+            }
+        },
     }
+    // `416` n'est répondu que par ce qui sert des octets par portées.
+    let portees = matches!(
+        resource,
+        Resource::MessageRaw { .. } | Resource::MessagePart { .. }
+    );
     for code in REFUS {
+        if code == "416" && !portees {
+            continue;
+        }
         out.brut(
             code,
             "{\n          \"$ref\": \"#/components/responses/Probleme\"\n        }",
@@ -461,6 +485,39 @@ fn reponses(resource: Resource<'_>, method: Method) -> String {
         "default",
         "{\n          \"$ref\": \"#/components/responses/Probleme\"\n        }",
     );
+    out.fermer()
+}
+
+/// Un succès que `ams_api::succes` publie : son sens, son média et son schéma.
+fn succes_publie(publie: ams_api::Succes, code: u16, sens: &str) -> String {
+    let mut schema = Objet::new(9);
+    match publie.schema {
+        Some(nom) => schema.texte("$ref", &format!("#/components/schemas/{nom}")),
+        None => {
+            schema.texte("type", "string");
+            schema.texte("format", "binary");
+        }
+    }
+    let mut media = Objet::new(8);
+    media.brut("schema", &schema.fermer());
+    let mut contenu = Objet::new(7);
+    contenu.brut(publie.media, &media.fermer());
+    let mut out = Objet::new(6);
+    out.texte("description", sens);
+    if code == 206 {
+        let mut valeur = Objet::new(9);
+        valeur.texte("type", "string");
+        let mut entete = Objet::new(8);
+        entete.texte(
+            "description",
+            "`bytes <premier>-<dernier>/<taille entière>` (§14.4 de RFC 9110).",
+        );
+        entete.brut("schema", &valeur.fermer());
+        let mut entetes = Objet::new(7);
+        entetes.brut("Content-Range", &entete.fermer());
+        out.brut("headers", &entetes.fermer());
+    }
+    out.brut("content", &contenu.fermer());
     out.fermer()
 }
 
@@ -548,13 +605,27 @@ fn reference_quelque_part(nom: &str) -> bool {
 const fn decrire_la_requete(nom: &str) -> &'static str {
     match nom.as_bytes() {
         b"since" => {
-            "Les changements postérieurs à ce point du journal. Un curseur que le journal ne sert plus rend 410."
+            "Les changements postérieurs à ce point du journal : le `highestModseq` d'une boîte, ou le `modseq` d'un delta. Un point que le journal ne sert pas — trop ancien, venu d'ailleurs, ou 0, puisqu'aucun journal ne part de zéro — rend 410 : le client relit la boîte, puis reprend depuis son nouveau `highestModseq`."
         }
         b"before" => {
             "Les messages d'UID strictement inférieur : le curseur pour remonter dans le temps."
         }
         b"limit" => "Combien au plus. Zéro est refusé : ne rien demander n'est pas une requête.",
         _ => "",
+    }
+}
+
+/// La plus petite valeur que `ams_api::parse_query` admet pour ce paramètre.
+///
+/// **`since` ADMET ZÉRO**, et le document disait « minimum 1 » : la lecture
+/// l'accepte, et c'est le journal qui juge — aucun journal ne part de zéro (son
+/// point de départ est une heure en millisecondes), donc `since=0` rend `410`
+/// et le client relit la boîte. `limit=0` est refusé par la lecture ;
+/// `before=0` ne désigne aucun UID.
+const fn minimum_de_la_requete(nom: &str) -> &'static str {
+    match nom.as_bytes() {
+        b"since" => "0",
+        _ => "1",
     }
 }
 
@@ -576,7 +647,7 @@ fn parametres_de_requete() -> String {
         let mut schema = Objet::new(6);
         schema.texte("type", "integer");
         schema.texte("format", format_);
-        schema.brut("minimum", "1");
+        schema.brut("minimum", minimum_de_la_requete(nom));
         let mut parametre = Objet::new(5);
         parametre.texte("name", nom);
         parametre.texte("in", "query");
@@ -621,6 +692,77 @@ fn schemas() -> String {
 
     let mut out = Objet::new(3);
     out.brut("Probleme", &probleme.fermer());
+    for publie in ams_api::SCHEMAS {
+        out.brut(publie.nom, &schema_publie(&publie));
+    }
+    out.fermer()
+}
+
+/// Un schéma de `ams_api::SCHEMAS`, en JSON Schema : **fermé**.
+fn schema_publie(publie: &ams_api::Schema) -> String {
+    let mut proprietes = Objet::new(5);
+    let mut requis = Vec::new();
+    for champ in publie.champs {
+        proprietes.brut(champ.nom, &propriete(champ));
+        if champ.requis {
+            requis.push(champ.nom);
+        }
+    }
+    let mut out = Objet::new(4);
+    out.texte("type", "object");
+    out.texte("description", publie.description);
+    out.brut("required", &liste(&requis));
+    out.brut("additionalProperties", "false");
+    out.brut("properties", &proprietes.fermer());
+    out.fermer()
+}
+
+/// Un champ, en JSON Schema.
+fn propriete(champ: &ams_api::Champ) -> String {
+    use ams_api::Forme;
+    let reference = |nom: &str| format!("#/components/schemas/{nom}");
+    let mut out = Objet::new(6);
+    out.texte("description", champ.description);
+    let type_de = |nom: &str| match champ.nul {
+        true => format!("[\n              \"{nom}\",\n              \"null\"\n            ]"),
+        false => format!("\"{nom}\""),
+    };
+    let mut elements = Objet::new(7);
+    match champ.forme {
+        Forme::Entier => {
+            out.brut("type", &type_de("integer"));
+            out.brut("minimum", "0");
+        }
+        Forme::Texte => out.brut("type", &type_de("string")),
+        Forme::Booleen => out.brut("type", &type_de("boolean")),
+        Forme::Schema(nom) => {
+            let mut cible = Objet::new(8);
+            cible.texte("$ref", &reference(nom));
+            let mut variantes = vec![format!("              {}", cible.fermer())];
+            if champ.nul {
+                variantes.push(String::from(
+                    "              {\n                \"type\": \"null\"\n              }",
+                ));
+            }
+            out.brut(
+                "anyOf",
+                &format!("[\n{}\n            ]", variantes.join(",\n")),
+            );
+        }
+        Forme::Entiers | Forme::Textes | Forme::Liste(_) => {
+            out.brut("type", &type_de("array"));
+            match champ.forme {
+                Forme::Entiers => {
+                    elements.texte("type", "integer");
+                    elements.brut("minimum", "0");
+                }
+                Forme::Textes => elements.texte("type", "string"),
+                Forme::Liste(nom) => elements.texte("$ref", &reference(nom)),
+                Forme::Entier | Forme::Texte | Forme::Booleen | Forme::Schema(_) => {}
+            }
+            out.brut("items", &elements.fermer());
+        }
+    }
     out.fermer()
 }
 

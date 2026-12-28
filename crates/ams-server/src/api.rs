@@ -2184,9 +2184,15 @@ impl ApiMaildir {
             }
             textes.push(nom.to_string());
         }
+        // **CHAQUE BOÎTE PORTE SON POINT DU JOURNAL** (`highestModseq`) : c'est
+        // le curseur d'où un client demande ses deltas, et sans lui il lui
+        // fallait une requête de plus par boîte au premier sondage. Le prix est
+        // une réconciliation par boîte, la même que `GET` sur la boîte seule.
         for nom in &textes {
-            let Some(boite) = self.boites.open(compte.as_bytes(), nom.as_bytes()) else {
-                continue;
+            let (boite, journal) = match self.boite_et_journal(compte, nom) {
+                Ok(Some(tenu)) => tenu,
+                Ok(None) => continue,
+                Err(servi) => return servi(sortie),
             };
             lignes.push(MailboxRow {
                 name: nom,
@@ -2194,7 +2200,7 @@ impl ApiMaildir {
                 unseen: non_lus(&boite),
                 uid_next: boite.uid_next(),
                 uid_validity: boite.uid_validity(),
-                highest_modseq: None,
+                highest_modseq: journal.modseq,
             });
         }
         rendre(render::write_mailboxes(&lignes, sortie))
@@ -2202,13 +2208,11 @@ impl ApiMaildir {
 
     /// L'état d'une boîte.
     fn mailbox<'o>(&self, compte: &str, nom: &str, sortie: &'o mut [u8]) -> Served<'o> {
-        let Some(boite) = self.boites.open(compte.as_bytes(), nom.as_bytes()) else {
-            return absente(sortie);
-        };
         // **LE POINT DU JOURNAL, TENU MAINTENANT** : c'est le curseur qu'un
         // client prend avant sa lecture complète.
-        let journal = match self.journal_de(&boite) {
-            Ok(journal) => journal,
+        let (boite, journal) = match self.boite_et_journal(compte, nom) {
+            Ok(Some(tenu)) => tenu,
+            Ok(None) => return absente(sortie),
             Err(servi) => return servi(sortie),
         };
         let ligne = MailboxRow {
@@ -2217,25 +2221,40 @@ impl ApiMaildir {
             unseen: non_lus(&boite),
             uid_next: boite.uid_next(),
             uid_validity: boite.uid_validity(),
-            highest_modseq: Some(journal.modseq),
+            highest_modseq: journal.modseq,
         };
         rendre(render::write_mailbox(&ligne, sortie))
     }
 
-    /// Réconcilie le journal de cette boîte ouverte, et le rend — ou la réponse
-    /// à faire si le disque ne suit pas.
-    fn journal_de(
-        &self,
-        boite: &crate::imap::BoiteImap,
-    ) -> Result<ams_config::Journal, fn(&mut [u8]) -> Served<'_>> {
-        let vus: std::vec::Vec<(u32, u16)> = (1..=boite.exists())
-            .filter_map(|sequence| boite.info(sequence))
-            .map(|info| (info.uid, info.flags.bits()))
-            .collect();
-        crate::journal::reconcilier(boite.racine(), boite.uid_validity(), &vus).map_err(|cause| {
-            eprintln!("air-mail-server : journal des changements — {cause}");
-            indisponible as fn(&mut [u8]) -> Served<'_>
-        })
+    /// Ouvre cette boîte **sous le verrou de son journal**, réconcilie le
+    /// journal sur CETTE vue, et rend les deux — `None` si la boîte n'existe
+    /// pas, ou la réponse à faire si le disque ne suit pas.
+    ///
+    /// # LA VUE ET LE JOURNAL SONT LES MÊMES, ET DANS L'ORDRE
+    ///
+    /// Le delta se lit sur la vue rendue ici : tout UID que le journal dit
+    /// présent y est. Et deux requêtes concurrentes se suivent dans l'ordre de
+    /// leurs vues — voir `journal::reconcilier`.
+    fn boite_et_journal(&self, compte: &str, nom: &str) -> Result<Option<BoiteTenue>, Repli> {
+        let Some(racine) = self.boites.racine_de(compte.as_bytes(), nom.as_bytes()) else {
+            return Ok(None);
+        };
+        let ouvrir = || {
+            let boite = self.boites.open(compte.as_bytes(), nom.as_bytes())?;
+            let vus: std::vec::Vec<(u32, u16)> = (1..=boite.exists())
+                .filter_map(|sequence| boite.info(sequence))
+                .map(|info| (info.uid, info.flags.bits()))
+                .collect();
+            let uid_validity = boite.uid_validity();
+            Some((boite, (uid_validity, vus)))
+        };
+        match crate::journal::reconcilier(&racine, ouvrir) {
+            Ok(tenu) => Ok(tenu.map(|(journal, boite)| (boite, journal))),
+            Err(cause) => {
+                eprintln!("air-mail-server : journal des changements — {cause}");
+                Err(indisponible as Repli)
+            }
+        }
     }
 
     /// Ce qui a changé dans une boîte depuis `since` — **LA SYNCHRONISATION
@@ -2257,11 +2276,9 @@ impl ApiMaildir {
         let (Some(depuis), true) = (requete.since, limite <= PAGE_MAX) else {
             return probleme(ams_api::Reason::BadQuery, StatusCode::BAD_REQUEST, sortie);
         };
-        let Some(boite) = self.boites.open(compte.as_bytes(), nom.as_bytes()) else {
-            return absente(sortie);
-        };
-        let journal = match self.journal_de(&boite) {
-            Ok(journal) => journal,
+        let (boite, journal) = match self.boite_et_journal(compte, nom) {
+            Ok(Some(tenu)) => tenu,
+            Ok(None) => return absente(sortie),
             Err(servi) => return servi(sortie),
         };
         let Ok(delta) = journal.since(depuis, limite, DISPARUS_PAR_PAGE) else {
@@ -2271,19 +2288,31 @@ impl ApiMaildir {
         let rangs: std::vec::Vec<(u32, u32)> = (1..=boite.exists())
             .filter_map(|sequence| boite.info(sequence).map(|info| (info.uid, sequence)))
             .collect();
-        let resumes: std::vec::Vec<Resume> = delta
-            .changed
-            .iter()
-            .filter_map(|uid| {
-                let rang = rangs.binary_search_by_key(uid, |&(connu, _)| connu).ok()?;
-                let (_, sequence) = *rangs.get(rang)?;
-                Some(resumer(&boite, sequence, boite.info(sequence)?))
-            })
-            .collect();
+        // **AUCUN UID NE SE PERD ENTRE LES DEUX ENSEMBLES.** Le journal a été
+        // tenu sur cette vue-ci : un UID qu'il dit changé y est. S'il n'y était
+        // pas, il serait rendu disparu — jamais tu, ce qui laisserait le client
+        // croire présent un message qui ne l'est plus.
+        let mut disparus = delta.vanished.clone();
+        let mut resumes: std::vec::Vec<Resume> = std::vec::Vec::with_capacity(delta.changed.len());
+        for uid in &delta.changed {
+            let resume = rangs
+                .binary_search_by_key(uid, |&(connu, _)| connu)
+                .ok()
+                .and_then(|rang| rangs.get(rang))
+                .and_then(|&(_, sequence)| {
+                    boite
+                        .info(sequence)
+                        .map(|info| resumer(&boite, sequence, info))
+                });
+            match resume {
+                Some(resume) => resumes.push(resume),
+                None => disparus.push(*uid),
+            }
+        }
         let lignes: std::vec::Vec<MessageRow<'_>> = resumes.iter().map(ligne_de).collect();
         rendre(render::write_changes(
             &lignes,
-            &delta.vanished,
+            &disparus,
             boite.uid_validity(),
             delta.modseq,
             delta.more,
@@ -2898,6 +2927,12 @@ impl ApiMaildir {
         sortie: &'o mut [u8],
     ) -> Served<'o> {
         let fenetre = sortie.len().min(FENETRE_MAX);
+        // **UN MESSAGE VIDE SE REND ENTIER, MÊME DEMANDÉ PAR PORTÉE** (0.2.88).
+        // Aucune portée ne découpe zéro octet, et §15.5.17 en ferait un `416` :
+        // un client qui lit toujours par portées n'aurait alors aucun moyen de
+        // lire ce message. §14.2 laisse le serveur ignorer `Range` ; on le fait
+        // ici, et l'on rend `200` sans corps — la représentation entière.
+        let portee = portee.filter(|_| complete > 0);
         let demandee = portee.map(|valeur| ams_proto_http::parse_range(valeur, complete));
 
         let (debut, combien, partiel) = match demandee {
@@ -4424,6 +4459,13 @@ fn source_de(texte: &str) -> Option<ams_guard::Source> {
     }
 }
 
+/// Une boîte ouverte sous le verrou de son journal, et le journal tenu sur
+/// cette vue.
+type BoiteTenue = (crate::imap::BoiteImap, ams_config::Journal);
+
+/// La réponse à faire quand le disque ne suit pas.
+type Repli = for<'o> fn(&'o mut [u8]) -> Served<'o>;
+
 /// Ce qu'un morceau de message peut faire, en octets.
 ///
 /// **C'EST NOTRE BORNE, PAS CELLE DU CLIENT** : il demande la portée qu'il veut,
@@ -4435,9 +4477,12 @@ const FENETRE_MAX: usize = 64 * 1024;
 ///
 /// **ELLE DIT LA TAILLE**, par un `Content-Range` sans portée : c'est ce qui
 /// permet au client de recommencer sans deviner.
+///
+/// **SON DOCUMENT DIT `416`** (0.2.88) : il portait `not-found` et `404` sous
+/// une ligne `416`, et un client qui confronte les deux le refusait.
 fn hors_bornes(complete: u64, sortie: &mut [u8]) -> Served<'_> {
     let servi = probleme(
-        ams_api::Reason::NoSuchResource,
+        ams_api::Reason::RangeNotSatisfiable,
         StatusCode::RANGE_NOT_SATISFIABLE,
         sortie,
     );
@@ -4495,10 +4540,12 @@ fn servir_decodee<'o>(
 
     // SANS PORTÉE, on recueille une fenêtre et un octet de plus : la taille dit
     // si tout tient, sans seconde passe.
+    // UNE PARTIE VIDE SE REND ENTIÈRE, comme un message vide (voir `ecouler`).
     let demandee = match portee {
         None => None,
         Some(valeur) => match decoder(0, 0) {
             Err(faute) => return refus_de_decodage(faute, corps),
+            Ok((_, 0)) => None,
             Ok((_, total)) => Some((ams_proto_http::parse_range(valeur, total), total)),
         },
     };
@@ -4567,8 +4614,10 @@ fn refus_de_decodage(faute: crate::imap::Decodage, sortie: &mut [u8]) -> Served<
 /// conforme (§15.3.7), et tronquer en silence serait mentir. `Accept-Ranges` dit
 /// au client par où passer.
 fn trop_grand(sortie: &mut [u8]) -> Served<'_> {
+    // **SON DOCUMENT DIT `413`** (0.2.88), comme sa ligne : il portait
+    // `not-found` et `404`.
     let servi = probleme(
-        ams_api::Reason::NoSuchResource,
+        ams_api::Reason::ResponseTooLarge,
         StatusCode::CONTENT_TOO_LARGE,
         sortie,
     );
@@ -7402,5 +7451,403 @@ mod ecritures {
         assert_eq!(status, StatusCode::OK);
         assert!(corps.contains("\"messages\""), "{corps}");
         assert!(corps.contains("présent"), "{corps}");
+    }
+
+    // ── LA LECTURE, TELLE QU'UN CLIENT DU MODE API LA FAIT (0.2.88) ─────────
+
+    /// Sert le message brut, avec ou sans portée.
+    fn brut(api: &ApiMaildir, uid: u64, portee: Option<&str>) -> PartieServie {
+        let mut place = std::vec![0_u8; 128 * 1024];
+        let servi = api.serve(
+            Resource::MessageRaw {
+                boite: "INBOX",
+                uid,
+            },
+            Method::Get,
+            "marie",
+            ams_loop_tokio::http::Appel {
+                body: b"",
+                query: ams_api::Query::default(),
+                range: portee.map(str::as_bytes),
+                content_range: None,
+                idempotency_key: None,
+                owner: None,
+                nonce: 0,
+                source: ams_guard::Source::V4([192, 0, 2, 1]),
+            },
+            &mut place,
+        );
+        (
+            servi.status,
+            servi.media.to_string(),
+            servi.disposition.map(str::to_string),
+            servi.body.to_vec(),
+            servi.range,
+        )
+    }
+
+    /// **UN MESSAGE DE ZÉRO OCTET SE LIT**, avec ou sans portée : `200`, un
+    /// corps vide, et aucun `Content-Range`. Aucune portée ne découpe zéro
+    /// octet, et un `416` laissait un client qui lit par portées sans moyen de
+    /// le lire.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_message_vide_se_lit_sans_416() {
+        let temporaire = Ephemere::neuf();
+        let (_, api) = api(&temporaire.0);
+        let uid = deposer(&temporaire, &api, b"");
+        for portee in [
+            None,
+            Some("bytes=0-65535"),
+            Some("bytes=0-0"),
+            Some("bytes=-1"),
+        ] {
+            let (status, media, _, corps, rendue) = brut(&api, uid, portee);
+            assert_eq!(status, StatusCode::OK, "{portee:?}");
+            assert_eq!(media, ams_api::MESSAGE_MEDIA_TYPE, "{portee:?}");
+            assert!(corps.is_empty(), "{portee:?}");
+            assert_eq!(rendue, None, "{portee:?}");
+        }
+    }
+
+    /// **LES REFUS DE `…/raw` PORTENT LEUR DOCUMENT** : `416` sous le type
+    /// `range-not-satisfiable`, `413` sous `content-too-large`, chacun avec le
+    /// `status` de sa ligne (§3.1 de RFC 9457). Ils portaient `not-found` et
+    /// `404`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn les_refus_de_portee_portent_leur_document() {
+        let temporaire = Ephemere::neuf();
+        let (_, api) = api(&temporaire.0);
+        let petit = deposer(&temporaire, &api, b"Subject: court\r\n\r\nabc\r\n");
+        let (status, media, _, corps, rendue) = brut(&api, petit, Some("bytes=999-"));
+        let corps = String::from_utf8_lossy(&corps).into_owned();
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{corps}");
+        assert_eq!(media, ams_api::PROBLEM_MEDIA_TYPE);
+        assert!(corps.contains("/problems/range-not-satisfiable"), "{corps}");
+        assert!(corps.contains("\"status\":416"), "{corps}");
+        assert_eq!(rendue.map(|p| (p.part, p.complete)), Some((None, 23)));
+
+        let mut grand = b"Subject: long\r\n\r\n".to_vec();
+        grand.resize(super::FENETRE_MAX + 10, b'x');
+        let grand = deposer(&temporaire, &api, &grand);
+        let (status, media, _, corps, _) = brut(&api, grand, None);
+        let corps = String::from_utf8_lossy(&corps).into_owned();
+        assert_eq!(status, StatusCode::CONTENT_TOO_LARGE, "{corps}");
+        assert_eq!(media, ams_api::PROBLEM_MEDIA_TYPE);
+        assert!(corps.contains("/problems/content-too-large"), "{corps}");
+        assert!(corps.contains("\"status\":413"), "{corps}");
+        // Par portées, il se lit.
+        let (status, _, _, corps, rendue) = brut(&api, grand, Some("bytes=0-99"));
+        assert_eq!((status, corps.len()), (StatusCode::PARTIAL_CONTENT, 100));
+        assert_eq!(
+            rendue.map(|p| p.complete),
+            Some(u64::try_from(super::FENETRE_MAX + 10).expect("tient"))
+        );
+    }
+
+    /// **CHAQUE BOÎTE DE LA LISTE PORTE SON `highestModseq`**, le même que
+    /// `GET` sur la boîte seule.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn la_liste_des_boites_porte_le_point_du_journal() {
+        let temporaire = Ephemere::neuf();
+        let (_, api) = api(&temporaire.0);
+        ranger(&api, "un");
+        let (status, _) = servir(
+            &api,
+            Resource::Mailbox { boite: "Archives" },
+            Method::Put,
+            b"",
+        );
+        assert!(status.value() < 300, "{status:?}");
+        let (status, liste) = servir(&api, Resource::Mailboxes, Method::Get, b"");
+        assert_eq!(status, StatusCode::OK, "{liste}");
+        assert_eq!(liste.matches("\"highestModseq\":").count(), 2, "{liste}");
+        let (_, seule) = servir(&api, Resource::Mailbox { boite: "INBOX" }, Method::Get, b"");
+        let point = nombre(&seule, "highestModseq").expect("un point");
+        assert!(
+            liste.contains(&std::format!("\"highestModseq\":{point}")),
+            "{liste} / {seule}"
+        );
+        // Et ce point sert de curseur.
+        let (status, corps) = changements(&api, point, None);
+        assert_eq!(status, StatusCode::OK, "{corps}");
+    }
+
+    /// **UN MESSAGE CHANGÉ PUIS EFFACÉ ENTRE DEUX RELÈVES EST DANS `vanished`**,
+    /// et pas dans `changed` — que le changement ait été vu entre les deux ou
+    /// non.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_message_change_puis_efface_est_dans_les_disparus() {
+        for vu_entre_les_deux in [false, true] {
+            let temporaire = Ephemere::neuf();
+            let (_, api) = api(&temporaire.0);
+            let garde = ranger(&api, "garde");
+            let parti = ranger(&api, "parti");
+            let (_, etat) = servir(&api, Resource::Mailbox { boite: "INBOX" }, Method::Get, b"");
+            let depart = nombre(&etat, "highestModseq").expect("un point");
+            let (status, _) = servir(
+                &api,
+                Resource::Message {
+                    boite: "INBOX",
+                    uid: parti,
+                },
+                Method::Patch,
+                br#"{"add":["\\Seen"]}"#,
+            );
+            assert_eq!(status, StatusCode::OK);
+            if vu_entre_les_deux {
+                let (_, corps) = changements(&api, depart, None);
+                assert_eq!(uids_de(&corps, "changed"), [parti], "{corps}");
+            }
+            let (status, _) = servir(
+                &api,
+                Resource::Message {
+                    boite: "INBOX",
+                    uid: parti,
+                },
+                Method::Delete,
+                b"",
+            );
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (status, corps) = changements(&api, depart, None);
+            assert_eq!(status, StatusCode::OK, "{corps}");
+            assert!(
+                uids_de(&corps, "changed").is_empty(),
+                "{vu_entre_les_deux} : {corps}"
+            );
+            assert_eq!(
+                uids_de(&corps, "vanished"),
+                [parti],
+                "{vu_entre_les_deux} : {corps}"
+            );
+            assert!(
+                !corps.contains(&std::format!("\"uid\":{garde},")),
+                "{corps}"
+            );
+        }
+    }
+
+    // ── LES CORPS SERVIS SUIVENT LE DOCUMENT PUBLIÉ ─────────────────────────
+
+    /// Confronte un document à un schéma de `ams_api::SCHEMAS`, **FERMÉ** :
+    /// un champ que le schéma ne nomme pas, un champ exigé qui manque, un type
+    /// qui ne correspond pas, un `null` là où il n'est pas permis — tout est une
+    /// faute.
+    fn conforme(document: &str, nom: &str) -> Result<(), String> {
+        let mut lecteur = ams_api::Reader::new(document.as_bytes());
+        let premier = lire(&mut lecteur)?;
+        objet(&mut lecteur, premier, nom)?;
+        match lecteur.read() {
+            Ok(None) => Ok(()),
+            autre => Err(std::format!("après le document : {autre:?}")),
+        }
+    }
+
+    fn lire<'a>(lecteur: &mut ams_api::Reader<'a>) -> Result<ams_api::Event<'a>, String> {
+        lecteur
+            .read()
+            .map_err(|faute| std::format!("{faute}"))?
+            .ok_or_else(|| String::from("le document s'arrête"))
+    }
+
+    fn objet<'a>(
+        lecteur: &mut ams_api::Reader<'a>,
+        ouverture: ams_api::Event<'a>,
+        nom: &str,
+    ) -> Result<(), String> {
+        let schema = ams_api::schema(nom).ok_or_else(|| std::format!("{nom} : inconnu"))?;
+        if ouverture != ams_api::Event::ObjectStart {
+            return Err(std::format!(
+                "{nom} : un objet était attendu, {ouverture:?}"
+            ));
+        }
+        let mut vus = std::vec::Vec::new();
+        loop {
+            match lire(lecteur)? {
+                ams_api::Event::ObjectEnd => break,
+                ams_api::Event::Key(clef) => {
+                    let clef = clef.as_plain().unwrap_or_default();
+                    let champ = schema
+                        .champs
+                        .iter()
+                        .find(|champ| champ.nom == clef)
+                        .ok_or_else(|| std::format!("{nom} : champ non publié « {clef} »"))?;
+                    vus.push(champ.nom);
+                    let suivant = lire(lecteur)?;
+                    valeur(lecteur, suivant, champ.forme, champ.nul)
+                        .map_err(|faute| std::format!("{nom}.{clef} : {faute}"))?;
+                }
+                autre => return Err(std::format!("{nom} : {autre:?}")),
+            }
+        }
+        for champ in schema.champs.iter().filter(|champ| champ.requis) {
+            if !vus.contains(&champ.nom) {
+                return Err(std::format!("{nom} : « {} » manque", champ.nom));
+            }
+        }
+        Ok(())
+    }
+
+    fn valeur<'a>(
+        lecteur: &mut ams_api::Reader<'a>,
+        lu: ams_api::Event<'a>,
+        forme: ams_api::Forme,
+        nul: bool,
+    ) -> Result<(), String> {
+        use ams_api::{Event, Forme};
+        if lu == Event::Null {
+            return match nul {
+                true => Ok(()),
+                false => Err(String::from("null n'est pas permis")),
+            };
+        }
+        let element = match forme {
+            Forme::Entier => {
+                return match lu {
+                    Event::Number(n) if n.as_u64().is_some() => Ok(()),
+                    autre => Err(std::format!("entier attendu, {autre:?}")),
+                };
+            }
+            Forme::Texte => {
+                return match lu {
+                    Event::Text(_) => Ok(()),
+                    autre => Err(std::format!("texte attendu, {autre:?}")),
+                };
+            }
+            Forme::Booleen => {
+                return match lu {
+                    Event::Bool(_) => Ok(()),
+                    autre => Err(std::format!("booléen attendu, {autre:?}")),
+                };
+            }
+            Forme::Schema(nom) => return objet(lecteur, lu, nom),
+            Forme::Entiers => Forme::Entier,
+            Forme::Textes => Forme::Texte,
+            Forme::Liste(nom) => Forme::Schema(nom),
+        };
+        if lu != Event::ArrayStart {
+            return Err(std::format!("tableau attendu, {lu:?}"));
+        }
+        loop {
+            let suivant = lire(lecteur)?;
+            if suivant == Event::ArrayEnd {
+                return Ok(());
+            }
+            valeur(lecteur, suivant, element, false)?;
+        }
+    }
+
+    /// **LE VÉRIFICATEUR EST FERMÉ** : sans cela, l'essai qui suit ne prouverait
+    /// rien.
+    #[test]
+    fn le_verificateur_refuse_ce_que_le_schema_ne_dit_pas() {
+        let bon = r#"{"name":"INBOX","messages":1,"unseen":0,"uidNext":2,"uidValidity":3,"highestModseq":4}"#;
+        assert_eq!(conforme(bon, "Boite"), Ok(()));
+        for mauvais in [
+            r#"{"name":"INBOX","messages":1,"unseen":0,"uidNext":2,"uidValidity":3,"highestModseq":4,"role":"inbox"}"#,
+            r#"{"name":"INBOX","messages":1,"unseen":0,"uidNext":2,"uidValidity":3}"#,
+            r#"{"name":null,"messages":1,"unseen":0,"uidNext":2,"uidValidity":3,"highestModseq":4}"#,
+            r#"{"name":"INBOX","messages":"1","unseen":0,"uidNext":2,"uidValidity":3,"highestModseq":4}"#,
+            r#"{"name":"INBOX","messages":-1,"unseen":0,"uidNext":2,"uidValidity":3,"highestModseq":4}"#,
+            r#"[]"#,
+        ] {
+            assert!(conforme(mauvais, "Boite").is_err(), "{mauvais}");
+        }
+        assert!(conforme(r#"{"mailboxes":{}}"#, "ListeDeBoites").is_err());
+        assert!(conforme(r#"{"mailboxes":[1]}"#, "ListeDeBoites").is_err());
+        assert!(
+            conforme(
+                r#"{"uidValidity":1,"modseq":2,"more":1,"changed":[],"vanished":[]}"#,
+                "Changements"
+            )
+            .is_err()
+        );
+        assert!(
+            conforme(
+                r#"{"uidValidity":1,"modseq":2,"more":false,"changed":[],"vanished":["x"]}"#,
+                "Changements"
+            )
+            .is_err()
+        );
+        assert!(conforme(r#"{"name":1,"email":"a@b"}"#, "Adresse").is_err());
+        assert!(conforme(r#"{} {}"#, "Adresse").is_err());
+    }
+
+    /// **CHAQUE LECTURE PUBLIÉE SERT CE QUE LE DOCUMENT OPENAPI DÉCRIT**, sur
+    /// une vraie boîte : liste, boîte, page, message (enveloppe et structure
+    /// remplies), journal des changements avec des changés ET des disparus.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn les_corps_servis_suivent_le_document_publie() {
+        let temporaire = Ephemere::neuf();
+        let (_, api) = api(&temporaire.0);
+        let simple = ranger(&api, "simple");
+        let (_, etat) = servir(&api, Resource::Mailbox { boite: "INBOX" }, Method::Get, b"");
+        assert_eq!(conforme(&etat, "Boite"), Ok(()), "{etat}");
+        let depart = nombre(&etat, "highestModseq").expect("un point");
+        let riche = deposer(
+            &temporaire,
+            &api,
+            b"Date: Sat, 29 Aug 2026 11:08:31 +0200\r\n\
+              From: =?utf-8?Q?Marie_Cur=C3=A9?= <marie@exemple.test>\r\n\
+              To: Jean <jean@exemple.test>, paul@exemple.test\r\n\
+              Cc: autre@exemple.test\r\n\
+              Message-ID: <un@exemple.test>\r\n\
+              In-Reply-To: <zero@exemple.test>\r\n\
+              References: <zero@exemple.test>\r\n\
+              Subject: parties\r\n\
+              Content-Type: multipart/mixed; boundary=a\r\n\r\n\
+              --a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbonjour\r\n\
+              --a\r\nContent-Type: application/pdf; name=\"x.pdf\"\r\n\
+              Content-Disposition: attachment; filename=\"x.pdf\"\r\n\
+              Content-ID: <cid@exemple.test>\r\n\
+              Content-Transfer-Encoding: base64\r\n\r\nAAECAwQFBgcICQ==\r\n\
+              --a--\r\n",
+        );
+        let (_, liste) = servir(&api, Resource::Mailboxes, Method::Get, b"");
+        assert_eq!(conforme(&liste, "ListeDeBoites"), Ok(()), "{liste}");
+        let (_, page) = servir(
+            &api,
+            Resource::Messages { boite: "INBOX" },
+            Method::Get,
+            b"",
+        );
+        assert_eq!(conforme(&page, "PageDeMessages"), Ok(()), "{page}");
+        for uid in [simple, riche] {
+            let (status, message) = servir(
+                &api,
+                Resource::Message {
+                    boite: "INBOX",
+                    uid,
+                },
+                Method::Get,
+                b"",
+            );
+            assert_eq!(status, StatusCode::OK, "{message}");
+            assert_eq!(conforme(&message, "MessageSeul"), Ok(()), "{message}");
+        }
+        let (status, _) = servir(
+            &api,
+            Resource::Message {
+                boite: "INBOX",
+                uid: simple,
+            },
+            Method::Delete,
+            b"",
+        );
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, delta) = changements(&api, depart, None);
+        assert_eq!(uids_de(&delta, "changed"), [riche], "{delta}");
+        assert_eq!(uids_de(&delta, "vanished"), [simple], "{delta}");
+        assert_eq!(conforme(&delta, "Changements"), Ok(()), "{delta}");
+        let (status, media, _, _, _) = brut(&api, riche, None);
+        assert_eq!(status, StatusCode::OK);
+        let publie = ams_api::succes(
+            Resource::MessageRaw {
+                boite: "INBOX",
+                uid: riche,
+            },
+            Method::Get,
+        )
+        .expect("publié");
+        assert_eq!(media, publie.media);
     }
 }
