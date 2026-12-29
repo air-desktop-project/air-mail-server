@@ -1,6 +1,6 @@
 # Le répondeur d'absence et le renvoi — ce qu'air-mail-server fait d'un message reçu, au nom d'un compte
 
-**Statut : PROPOSITION du 2026-12-29**, livrée en 0.2.89 selon les
+**Statut : RATIFIÉ le 2026-12-29** (questions QRR-1 à 18 ratifiées selon les recommandations ; proposition du 2026-12-29), livrée en 0.2.89 selon les
 recommandations du §11. Les points marqués **QRR-n** sont des choix à
 ratifier ; chacun porte une recommandation, et c'est elle que le code suit
 tant qu'elle n'est pas tranchée autrement.
