@@ -2416,7 +2416,10 @@ fn le_journal_d_audit_dit_les_sessions_et_les_refus() {
     let suites: Vec<_> = std::fs::read_dir(repertoire.join(".suites"))
         .expect("le journal des suites existe")
         .collect();
-    assert!(suites.is_empty(), "aucune suite n'a été donnée : {suites:?}");
+    assert!(
+        suites.is_empty(),
+        "aucune suite n'a été donnée : {suites:?}"
+    );
 }
 
 /// **UN APPAREIL TROP PRESSÉ LIT `429`, ET SE RECONNECTER NE LUI REND RIEN** (phase 6).
