@@ -200,6 +200,7 @@ dependencies = [
  "ams-proto-smtp",
  "ams-queue",
  "ams-sasl",
+ "ams-suites",
  "capnp",
  "sha2",
 ]

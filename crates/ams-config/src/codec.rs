@@ -848,6 +848,10 @@ pub enum Error {
     /// pourquoi.
     BadAccess(String, &'static str),
 
+    /// Le répondeur ou le renvoi de ce compte ne se construit pas, et voici
+    /// pourquoi.
+    BadFollowup(String, &'static str),
+
     /// Un champ dépasse la borne que ce magasin lui donne.
     ///
     /// Le nom est là **exprès** : « trop long » sans dire lequel oblige à
@@ -920,6 +924,9 @@ impl fmt::Display for Error {
             }
             Error::BadAccess(login, quoi) => {
                 write!(f, "adresses permises de `{login}` : {quoi}")
+            }
+            Error::BadFollowup(login, quoi) => {
+                write!(f, "répondeur ou renvoi de `{login}` : {quoi}")
             }
             Error::DuplicateAppPassword(id) => {
                 write!(

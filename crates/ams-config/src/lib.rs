@@ -129,6 +129,18 @@ mod ams_access_capnp {
     include!("ams_access_capnp.rs");
 }
 
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    missing_docs,
+    unused_qualifications,
+    reason = "code généré par capnpc-rust, hors de notre contrôle éditorial"
+)]
+mod ams_suites_capnp {
+    include!("ams_suites_capnp.rs");
+}
+
 mod ams_accounts_capnp {
     include!("ams_accounts_capnp.rs");
 }
@@ -191,6 +203,7 @@ mod journal;
 mod push;
 pub mod registre;
 mod scram;
+mod suites;
 
 pub use access::{
     ACCESS_NETWORKS_MAX, ACCESS_RULES_MAX, AccessMode, AccessRule, decode_access, encode_access,
@@ -215,3 +228,4 @@ pub use push::{
     endpoint_is_acceptable,
 };
 pub use scram::{decode_scram, encode_scram};
+pub use suites::{Souvenir, decode_memoire, decode_suites, encode_memoire, encode_suites};
