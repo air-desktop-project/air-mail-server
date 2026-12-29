@@ -3402,7 +3402,7 @@
         "tags": [
         "mail"
       ],
-        "description": "Exige un jeton dont la portée ouvre `mail:write`.",
+        "description": "Exige un jeton dont la portée ouvre `mail:write`. N'efface que ce qui porte déjà `\\Deleted`, comme `UID EXPUNGE` : le client pose la marque par un `PATCH`, puis efface. Sans la marque, l'effacement est refusé par 409 (`/problems/not-marked-deleted`) et RIEN n'est touché.",
         "parameters": [
         {
           "$ref": "#/components/parameters/uidValidity"
@@ -8780,6 +8780,7 @@
           "/problems/conflict",
           "/problems/gone",
           "/problems/uid-validity-changed",
+          "/problems/not-marked-deleted",
           "/problems/content-too-large",
           "/problems/range-not-satisfiable",
           "/problems/attachments-need-draft",

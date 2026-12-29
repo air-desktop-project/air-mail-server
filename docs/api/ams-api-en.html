@@ -423,6 +423,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
     <tr><td><code>404</code></td><td><code>/problems/not-found</code></td><td>The resource does not exist, <em>or</em> your token does not open the scope it requires</td></tr>
     <tr><td><code>405</code></td><td><code>/problems/method-not-allowed</code></td><td>The resource exists but not with this verb. Carries <code>allow</code></td></tr>
     <tr><td><code>409</code></td><td><code>/problems/uid-validity-changed</code></td><td>An action carried <code>uidValidity</code>, and the mailbox no longer has it — deleted then recreated under the same name. Nothing was touched: read the mailbox again (0.2.90)</td></tr>
+    <tr><td><code>409</code></td><td><code>/problems/not-marked-deleted</code></td><td>The message to remove does not carry <code>\Deleted</code>. Nothing was touched: set the mark with a <code>PATCH</code>, then remove (0.2.91)</td></tr>
     <tr><td><code>414</code></td><td><code>/problems/uri-too-long</code></td><td>More segments than the server retains</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/attestation-refused</code></td><td>A key's attestation — Android or App Attest — is not acceptable (enrolment, pairing)</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/rule-refused</code></td><td>A vacation responder or a forwarding rule out of bounds: reversed period, empty or too long text, interval outside 1 to 30 days, more than three destinations, a destination that is the account itself, <code>keepCopy</code> set to <code>false</code></td></tr>
@@ -726,7 +727,7 @@ content-type: message/rfc822</code></pre>
   <p><strong>A flag present on both sides is refused with <code>400</code></strong>, even when it is one among others — <code>{"add": ["\\Seen", "\\Flagged"], "remove": ["\\Seen"]}</code> is refused too. The request would contradict itself, and no ordering settles it: guessing would be worse than refusing. This rule is the one of 0.2.90.</p>
   <div class="note danger">
     <span class="etiquette">A message DELETE is permanent</span>
-    <p>It returns <code>204</code> and the message is gone. Server-side this single gesture is worth two: the message is first marked <code>\Deleted</code>, then removed — the store <strong>refuses to remove what does not carry the mark on disk</strong>, so that a stale belief never loses mail.</p>
+    <p>It returns <code>204</code> and the message is gone. <strong>Removing takes two gestures</strong>, like <code>UID EXPUNGE</code> in IMAP: first set <code>\Deleted</code> with a <code>PATCH</code>, read it back if you wish, then <code>DELETE</code>. A message that does not carry the mark is refused with <code>409</code> (<code>/problems/not-marked-deleted</code>) and <strong>nothing is touched</strong>: if another client removed the mark in the meantime, it meant to keep that message. The store, for its part, refuses to remove what does not carry the mark on disk (0.2.91; up to 0.2.90, <code>DELETE</code> set the mark itself).</p>
   </div>
   <div class="note prudence">
     <span class="etiquette"><code>?uidValidity=</code>: act on the mailbox you read</span>

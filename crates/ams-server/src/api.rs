@@ -3384,29 +3384,34 @@ impl ApiMaildir {
         let Some(rang) = Self::rang_de(&boite, uid) else {
             return absente(sortie);
         };
-        // ── MARQUER, PUIS EFFACER : LES DEUX GESTES D'IMAP, EN UN SEUL VERBE ─
+        // ── MARQUER, PUIS EFFACER : DEUX GESTES DU CLIENT, COMME EN IMAP ─────
         //
-        // `expunge` REFUSE d'effacer un message qui ne porte pas `\Deleted` sur
-        // le disque, et cette garde n'est pas une formalité : la session
-        // demande d'effacer ce que SON instantané croyait marqué, pris
-        // peut-être des heures plus tôt. Effacer sur cette croyance-là, c'est
-        // perdre du courrier que personne n'a demandé de perdre.
+        // `DELETE` n'efface QUE ce qui porte déjà `\Deleted`, comme
+        // `UID EXPUNGE` (§6.4.9 de RFC 9051) : le client pose la marque par un
+        // `PATCH`, la relit, puis efface (QACT-1, ratifiée le 29.12.2026). Un
+        // message sans la marque est refusé par `409`, et rien n'est touché :
+        // si un autre client l'a ôtée entre-temps, c'est qu'il voulait garder
+        // ce message.
         //
-        // Un `DELETE` REST est un geste unique pour le client ; il en vaut
-        // deux ici, et c'est à nous de les composer plutôt que de contourner la
-        // garde.
-        if boite
-            .store_flags(
-                rang,
-                ams_proto_imap::StoreMode::Add,
-                ams_proto_imap::Flags::DELETED,
-            )
-            .is_none()
+        // `expunge` refuse de son côté d'effacer un message qui ne porte pas
+        // la marque SUR LE DISQUE : la lecture ci-dessous dit au client ce
+        // qu'il en est, la garde du magasin tient si la marque tombe entre les
+        // deux.
+        let marque = ams_proto_imap::Flags::DELETED;
+        if !boite
+            .info(rang)
+            .is_some_and(|info| info.flags.contains(marque))
         {
-            return notre_faute();
+            return non_marque(sortie);
         }
         if !boite.expunge(rang) {
-            return notre_faute();
+            let toujours = boite
+                .info(rang)
+                .is_some_and(|info| info.flags.contains(marque));
+            return match toujours {
+                false => non_marque(sortie),
+                true => notre_faute(),
+            };
         }
         sans_contenu()
     }
@@ -4952,6 +4957,16 @@ fn generation_changee(sortie: &mut [u8]) -> Served<'_> {
     )
 }
 
+/// Un effacement refusé parce que le message ne porte pas `\Deleted` : `409`,
+/// et rien n'est touché.
+fn non_marque(sortie: &mut [u8]) -> Served<'_> {
+    probleme(
+        ams_api::Reason::NotMarkedDeleted,
+        ams_api::Reason::NotMarkedDeleted.status(),
+        sortie,
+    )
+}
+
 /// Un dépôt qu'on refuse.
 ///
 /// **UNE SEULE RÉPONSE POUR LES DESTINATAIRES** : celui qu'on ne sait pas lire,
@@ -6031,6 +6046,21 @@ mod ecritures {
             &mut place,
         );
         (status, String::from_utf8_lossy(body).into_owned())
+    }
+
+    /// Pose `\Deleted` sur un message d'`INBOX` : le premier des deux gestes
+    /// d'un effacement (QACT-1).
+    fn marquer(api: &ApiMaildir, uid: u64) {
+        let (status, rendu) = servir(
+            api,
+            Resource::Message {
+                boite: "INBOX",
+                uid,
+            },
+            Method::Patch,
+            br#"{"add":["\\Deleted"]}"#,
+        );
+        assert_eq!(status, StatusCode::OK, "{rendu}");
     }
 
     /// Range un message dans `INBOX` et rend son UID.
@@ -7239,6 +7269,7 @@ mod ecritures {
             br#"{"add":["\\Seen"]}"#,
         );
         assert_eq!(status, StatusCode::OK);
+        marquer(&api, premier);
         let (status, _) = servir(
             &api,
             Resource::Message {
@@ -7428,16 +7459,25 @@ mod ecritures {
         let temporaire = Ephemere::neuf();
         let (boites, api) = api(&temporaire.0);
         let uid = ranger(&api, "à jeter");
+        let message = Resource::Message {
+            boite: "INBOX",
+            uid,
+        };
 
-        let (status, _) = servir(
-            &api,
-            Resource::Message {
-                boite: "INBOX",
-                uid,
-            },
-            Method::Delete,
-            &[],
+        // **SANS LA MARQUE, RIEN N'EST EFFACÉ** (QACT-1) : `409` typé, et le
+        // message est toujours là.
+        let (status, rendu) = servir(&api, message, Method::Delete, &[]);
+        assert_eq!(status, StatusCode::CONFLICT, "{rendu}");
+        assert!(rendu.contains("/problems/not-marked-deleted"), "{rendu}");
+        assert_eq!(
+            boites.open(b"marie", b"INBOX").expect("ouvrable").exists(),
+            1,
+            "le message doit être resté"
         );
+
+        // Marqué, il s'efface.
+        marquer(&api, uid);
+        let (status, _) = servir(&api, message, Method::Delete, &[]);
         assert_eq!(status, StatusCode::NO_CONTENT);
         let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
         assert_eq!(boite.exists(), 0, "le message doit avoir disparu");
@@ -7745,6 +7785,7 @@ mod ecritures {
                 let (_, corps) = changements(&api, depart, None);
                 assert_eq!(uids_de(&corps, "changed"), [parti], "{corps}");
             }
+            marquer(&api, parti);
             let (status, _) = servir(
                 &api,
                 Resource::Message {
@@ -7971,6 +8012,7 @@ mod ecritures {
             assert_eq!(status, StatusCode::OK, "{message}");
             assert_eq!(conforme(&message, "MessageSeul"), Ok(()), "{message}");
         }
+        marquer(&api, simple);
         let (status, _) = servir(
             &api,
             Resource::Message {
@@ -8100,6 +8142,7 @@ mod ecritures {
             !rendu.contains("notRemoved"),
             "une copie ne retire rien : {rendu}"
         );
+        marquer(&api, uid);
         let (status, rendu) = servir_avec(&api, message, Method::Delete, b"", sous(juste));
         assert_eq!(status, StatusCode::NO_CONTENT, "{rendu}");
         assert_eq!(

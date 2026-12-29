@@ -163,6 +163,15 @@ pub enum Reason {
     /// déplacé ou effacé d'autres messages que ceux que le client voyait. Il
     /// relit la boîte, et désigne de nouveau.
     UidValidityChanged,
+    /// **Le message à effacer ne porte pas `\Deleted`** (0.2.91) : un `DELETE`
+    /// n'efface que ce qui a été marqué, comme `UID EXPUNGE` (§6.4.9 de
+    /// RFC 9051).
+    ///
+    /// `409` : la demande est bien formée, c'est l'état du message qui
+    /// l'empêche. **RIEN N'A ÉTÉ TOUCHÉ.** Effacer se fait en deux gestes —
+    /// poser `\Deleted` (`PATCH`), puis `DELETE` — pour qu'un client n'efface
+    /// jamais un message dont un autre a ôté la marque entre-temps.
+    NotMarkedDeleted,
     /// **Le corps de la requête dépasse ce que cette ressource reçoit** :
     /// 64 Kio pour un document JSON, 1 Mio pour un message.
     ///
@@ -312,6 +321,7 @@ impl Reason {
         match self {
             Self::AttachmentsNeedDraft => return "/problems/attachments-need-draft",
             Self::UidValidityChanged => return "/problems/uid-validity-changed",
+            Self::NotMarkedDeleted => return "/problems/not-marked-deleted",
             Self::IdempotencyKeyReused => return "/problems/idempotency-key-reused",
             Self::UnknownEncoding => return "/problems/unknown-encoding",
             Self::AttestationRefused => return "/problems/attestation-refused",
@@ -339,12 +349,12 @@ impl Reason {
         }
     }
 
-    /// Les quarante-quatre motifs, pour les ÉNUMÉRER.
+    /// Les quarante-cinq motifs, pour les ÉNUMÉRER.
     ///
     /// **C'EST UN TABLEAU, ET NON UN `match`** : il faut pouvoir les parcourir —
     /// le document OpenAPI énumère les types de refus, et un `match` ne se
     /// parcourt pas. Un essai exige qu'il les porte tous, une fois chacun.
-    pub const TOUS: [Self; 44] = [
+    pub const TOUS: [Self; 45] = [
         Self::BadPath,
         Self::PathTooLong,
         Self::NoSuchResource,
@@ -367,6 +377,7 @@ impl Reason {
         Self::BadQuery,
         Self::SyncExpired,
         Self::UidValidityChanged,
+        Self::NotMarkedDeleted,
         Self::BodyTooLarge,
         Self::ResponseTooLarge,
         Self::RangeNotSatisfiable,
@@ -432,7 +443,8 @@ impl Reason {
             | Self::DraftConflict
             | Self::IdempotencyInFlight
             | Self::NotADevice
-            | Self::UidValidityChanged => StatusCode::CONFLICT,
+            | Self::UidValidityChanged
+            | Self::NotMarkedDeleted => StatusCode::CONFLICT,
             Self::SyncExpired => StatusCode::GONE,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::BodyTooLarge | Self::ResponseTooLarge => StatusCode::CONTENT_TOO_LARGE,
@@ -486,6 +498,9 @@ impl Reason {
             Self::SyncExpired => "ce curseur n'est plus servi ; relisez la boîte entière",
             Self::UidValidityChanged => {
                 "la boîte a été recréée : ces UID ne désignent plus les mêmes messages ; relisez-la, rien n'a été touché"
+            }
+            Self::NotMarkedDeleted => {
+                "ce message ne porte pas \\Deleted : marquez-le d'abord, puis effacez ; rien n'a été touché"
             }
             Self::BodyTooLarge => "le corps de la requête est trop long pour cette ressource",
             Self::ResponseTooLarge => {

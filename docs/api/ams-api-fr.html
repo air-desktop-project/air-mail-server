@@ -425,6 +425,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
     <tr><td><code>404</code></td><td><code>/problems/not-found</code></td><td>La ressource n'existe pas, <em>ou</em> votre jeton n'ouvre pas la portée qu'elle exige</td></tr>
     <tr><td><code>405</code></td><td><code>/problems/method-not-allowed</code></td><td>La ressource existe mais pas avec ce verbe. Porte <code>allow</code></td></tr>
     <tr><td><code>409</code></td><td><code>/problems/uid-validity-changed</code></td><td>Une action portait <code>uidValidity</code>, et la boîte ne l'a plus — supprimée puis recréée sous le même nom. Rien n'a été touché : relisez la boîte (0.2.90)</td></tr>
+    <tr><td><code>409</code></td><td><code>/problems/not-marked-deleted</code></td><td>Le message à effacer ne porte pas <code>\Deleted</code>. Rien n'a été touché : posez la marque par un <code>PATCH</code>, puis effacez (0.2.91)</td></tr>
     <tr><td><code>414</code></td><td><code>/problems/uri-too-long</code></td><td>Plus de segments que le serveur n'en retient</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/attestation-refused</code></td><td>L'attestation d'une clef — Android ou App Attest — n'est pas recevable (enrôlement, appairage)</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/rule-refused</code></td><td>Un répondeur ou un renvoi hors de ses bornes : période inversée, texte vide ou trop long, intervalle hors de 1 à 30 jours, plus de trois destinations, une destination qui est le compte lui-même, <code>keepCopy</code> à <code>false</code></td></tr>
@@ -730,7 +731,7 @@ content-type: message/rfc822</code></pre>
   <p><strong>Un drapeau présent des deux côtés est refusé par <code>400</code></strong>, même s'il n'est qu'un parmi d'autres — <code>{"add": ["\\Seen", "\\Flagged"], "remove": ["\\Seen"]}</code> l'est aussi. La demande serait contradictoire, et aucun ordre ne la tranche : la deviner serait pire que la refuser. Cette règle est celle de la 0.2.90.</p>
   <div class="note danger">
     <span class="etiquette">Un DELETE de message est définitif</span>
-    <p>Il rend <code>204</code> et le message a disparu. Côté serveur, ce geste unique en vaut deux : le message est d'abord marqué <code>\Deleted</code>, puis effacé — le magasin <strong>refuse d'effacer ce qui ne porte pas la marque sur le disque</strong>, pour qu'une croyance périmée ne fasse jamais perdre du courrier.</p>
+    <p>Il rend <code>204</code> et le message a disparu. <strong>Effacer se fait en deux gestes</strong>, comme <code>UID EXPUNGE</code> en IMAP : posez d'abord <code>\Deleted</code> par un <code>PATCH</code>, relisez-le si vous le souhaitez, puis <code>DELETE</code>. Un message qui ne porte pas la marque est refusé par <code>409</code> (<code>/problems/not-marked-deleted</code>) et <strong>rien n'est touché</strong> : si un autre client l'a ôtée entre-temps, c'est qu'il voulait garder ce message. Le magasin refuse de son côté d'effacer ce qui ne porte pas la marque sur le disque (0.2.91 ; jusqu'à la 0.2.90, le <code>DELETE</code> posait la marque lui-même).</p>
   </div>
   <div class="note prudence">
     <span class="etiquette"><code>?uidValidity=</code> : agir sur la boîte qu'on a lue</span>

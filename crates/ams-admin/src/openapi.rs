@@ -379,7 +379,12 @@ fn operation(entree: &Entree, method: Method) -> String {
         "tags",
         &format!("[\n        \"{}\"\n      ]", etiquette(entree)),
     );
-    out.texte("description", &exigence(entree, method));
+    let mut description = exigence(entree, method);
+    if let Some(regle) = regle_de_l_operation(entree.exemplaire, method) {
+        description.push(' ');
+        description.push_str(regle);
+    }
+    out.texte("description", &description);
     if let Some(parametres) = parametres_de_l_operation(entree, method) {
         out.brut("parameters", &parametres);
     }
@@ -393,6 +398,17 @@ fn operation(entree: &Entree, method: Method) -> String {
     }
     out.brut("responses", &reponses(entree.exemplaire, method));
     out.fermer()
+}
+
+/// Ce qu'une opération exige de l'état de la ressource, quand ce n'est pas
+/// le jeton qui le dit.
+const fn regle_de_l_operation(resource: Resource<'_>, method: Method) -> Option<&'static str> {
+    match (resource, method) {
+        (Resource::Message { .. }, Method::Delete) => Some(
+            "N'efface que ce qui porte déjà `\\Deleted`, comme `UID EXPUNGE` : le client pose la marque par un `PATCH`, puis efface. Sans la marque, l'effacement est refusé par 409 (`/problems/not-marked-deleted`) et RIEN n'est touché.",
+        ),
+        _ => None,
+    }
 }
 
 /// Le corps de requête des actions sur les messages (0.2.90).
