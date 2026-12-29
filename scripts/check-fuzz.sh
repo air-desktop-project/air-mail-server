@@ -155,6 +155,7 @@ fuzz_ams_dkim dkim
 fuzz_ams_arc arc
 fuzz_ams_dmarc dmarc
 fuzz_ams_dmarc_report dmarc-report
+fuzz_ams_suites suites
 TABLE
 )
 

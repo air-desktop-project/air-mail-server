@@ -57,6 +57,7 @@ members = [
     "crates/ams-tls-systeme",
     "crates/ams-dkim",
     "crates/ams-arc",
+    "crates/ams-suites",
     "crates/ams-push",
     "crates/ams-attest",
     "crates/ams-spf",
@@ -116,6 +117,7 @@ repository = "https://github.com/air-desktop-project/air-mail-server"
 ams-config = { path = "crates/ams-config", version = "0.2.45" }
 ams-dkim = { path = "crates/ams-dkim", version = "0.2.45" }
 ams-arc = { path = "crates/ams-arc", version = "0.2.45" }
+ams-suites = { path = "crates/ams-suites", version = "0.2.89" }
 ams-push = { path = "crates/ams-push", version = "0.2.45" }
 ams-attest = { path = "crates/ams-attest", version = "0.2.45" }
 ams-mime = { path = "crates/ams-mime", version = "0.2.45" }

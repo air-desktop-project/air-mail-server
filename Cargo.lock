@@ -612,6 +612,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ams-suites"
+version = "0.2.89"
+dependencies = [
+ "ams-api",
+ "ams-mime",
+]
+
+[[package]]
 name = "ams-tls-systeme"
 version = "0.2.89"
 dependencies = [

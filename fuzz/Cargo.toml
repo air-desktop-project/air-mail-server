@@ -52,6 +52,9 @@ path = "../crates/ams-proto-http"
 [dependencies.ams-api]
 path = "../crates/ams-api"
 
+[dependencies.ams-suites]
+path = "../crates/ams-suites"
+
 [dependencies.ams-proto-quic]
 path = "../crates/ams-proto-quic"
 
@@ -631,6 +634,13 @@ bench = false
 [[bin]]
 name = "fuzz_ams_asl_fiche"
 path = "fuzz_targets/fuzz_ams_asl_fiche.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ams_suites"
+path = "fuzz_targets/fuzz_ams_suites.rs"
 test = false
 doc = false
 bench = false

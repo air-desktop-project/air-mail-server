@@ -284,6 +284,7 @@ des octets **et des actions**. Elles n'attendent jamais.
 | `ams-quic` | la machine de connexion QUIC : la grammaire rencontre les clés | **paquets, flux, contrôle de flux, pertes, états** |
 | `ams-h3` | le conducteur HTTP/3 : dans quel ordre les pièces parlent | **flux critiques, réglages, requêtes, `GOAWAY`** |
 | `ams-api` | l'API REST : ce qu'une requête désigne, et le droit qu'elle demande | **routage, portées, jetons scellés, JSON** |
+| `ams-suites` | le répondeur d'absence et le renvoi (RFC 3834, RFC 5230 pour le comportement) : règles, exclusions, composition | **décision, composition, JSON de l'API, journal des suites** |
 | `ams-admin-options` | la grammaire de la ligne de commande d'`air-mail-admin` | **options, valeurs refusées, cohérences entre options** |
 | `ams-asl` | ce que ce serveur annonce à un annuaire `air-service-locator`, et ce qu'il lit de sa réponse | **fiche d'identité, annonces composées, cadence du bail** |
 

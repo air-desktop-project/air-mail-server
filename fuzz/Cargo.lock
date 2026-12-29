@@ -137,6 +137,7 @@ dependencies = [
  "ams-sasl",
  "ams-session",
  "ams-spf",
+ "ams-suites",
  "ams-tlsrpt",
  "arbitrary",
  "libfuzzer-sys",
@@ -346,6 +347,14 @@ dependencies = [
 [[package]]
 name = "ams-spf"
 version = "0.2.89"
+
+[[package]]
+name = "ams-suites"
+version = "0.2.89"
+dependencies = [
+ "ams-api",
+ "ams-mime",
+]
 
 [[package]]
 name = "ams-tlsrpt"
