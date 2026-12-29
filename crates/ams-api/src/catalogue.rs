@@ -159,7 +159,7 @@ pub const CATALOGUE: &[Entree] = &[
             boite: "INBOX",
             uid: 1,
         },
-        resume: "Un message : enveloppe et structure. PATCH en json-patch+json pour ses drapeaux.",
+        resume: "Un message : enveloppe et structure. PATCH (application/json) pose et ôte ses drapeaux.",
     },
     Entree {
         gabarit: "/v1/mailboxes/{boite}/messages/{uid}/raw",

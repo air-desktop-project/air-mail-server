@@ -422,6 +422,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
     <tr><td><code>403</code></td><td><code>/problems/forbidden</code></td><td>The current password supplied during a secret change does not match; or, under <code>/problems/external-forwarding-closed</code>, forwarding to an address outside the hosted domains while the administration has not opened it</td></tr>
     <tr><td><code>404</code></td><td><code>/problems/not-found</code></td><td>The resource does not exist, <em>or</em> your token does not open the scope it requires</td></tr>
     <tr><td><code>405</code></td><td><code>/problems/method-not-allowed</code></td><td>The resource exists but not with this verb. Carries <code>allow</code></td></tr>
+    <tr><td><code>409</code></td><td><code>/problems/uid-validity-changed</code></td><td>An action carried <code>uidValidity</code>, and the mailbox no longer has it — deleted then recreated under the same name. Nothing was touched: read the mailbox again (0.2.90)</td></tr>
     <tr><td><code>414</code></td><td><code>/problems/uri-too-long</code></td><td>More segments than the server retains</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/attestation-refused</code></td><td>A key's attestation — Android or App Attest — is not acceptable (enrolment, pairing)</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/rule-refused</code></td><td>A vacation responder or a forwarding rule out of bounds: reversed period, empty or too long text, interval outside 1 to 30 days, more than three destinations, a destination that is the account itself, <code>keepCopy</code> set to <code>false</code></td></tr>
@@ -661,7 +662,10 @@ authorization: Bearer AQECAAAAAG…</code></pre>
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/mailboxes/{mailbox}/messages</span><span class="portee">mail:write</span></div>
-  <p><strong>Files</strong> a message into the mailbox — a draft, a sent copy, an import. The body is a <code>message/rfc822</code> message, and the <code>201</code> response carries the UID obtained: <code>{"uid": 1792}</code>.</p>
+  <p><strong>Files</strong> a message into the mailbox — a draft, a sent copy, an import. The body is a <strong>complete</strong> <code>message/rfc822</code> message, <strong>attachments included</strong> (1 MiB at most), and the <code>201</code> response carries the UID obtained: <code>{"uid": 1792}</code>.</p>
+  <pre><code>POST /v1/mailboxes/Drafts/messages?flags=%5CSeen,%5CDraft&amp;received=1787994511
+content-type: message/rfc822</code></pre>
+  <p>Since 0.2.90 the deposit keeps what IMAP's <code>APPEND</code> keeps: <code>flags</code> sets its flags, under their IMAP names separated by commas — the backslash is written <code>%5C</code>, <code>$</code> and the comma may be (<code>%24</code>, <code>%2C</code>); an unknown or repeated name returns <code>400</code>. <code>received</code> sets the arrival date, in seconds since the epoch (up to 9999-12-31). Without them, the message arrives with no flag, at the time of the deposit. Before 0.2.90, attachments went through a draft, and the deposit took neither flags nor date.</p>
   <div class="note info">
     <span class="etiquette">Filing is not sending</span>
     <p>Nothing is routed, nothing is signed, nobody else receives it. This is IMAP's <code>APPEND</code> (RFC 9051 §6.3.12). To <em>send</em>, see <a href="#r-submission">§5.5</a>. A message that cannot be parsed is refused rather than filed: a mailbox holding one would no longer be served over IMAP.</p>
@@ -716,28 +720,38 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   </div>
   <p>At most sixty-four parts are described. If the structure does not fit in the response — once the envelope has already been dropped —, it is <code>null</code> in turn.</p>
   <p>Flags are named as IMAP names them (RFC 9051 §2.3.2), not in lower case: <code>\Seen</code>, <code>\Answered</code>, <code>\Flagged</code>, <code>\Deleted</code>, <code>\Draft</code>, <code>$MDNSent</code>, <code>$Forwarded</code>, <code>$Junk</code>, <code>$NonJunk</code>, <code>$Phishing</code>. The set is closed: ten, and not one more.</p>
-  <p><code>PATCH</code> sets and clears flags, and returns the message <strong>as it has become</strong>:</p>
+  <p><code>PATCH</code> sets and clears flags, and returns the message <strong>as it has become</strong>. Its body is <code>application/json</code>:</p>
   <pre><code>{ "add": ["\\Seen"], "remove": ["\\Flagged"] }</code></pre>
-  <p>The same flag on both sides is refused with <code>400</code> — the request would contradict itself, and guessing would be worse than refusing.</p>
+  <p>This is neither a JSON Patch (RFC 6902) nor a JSON Merge Patch (RFC 7396): <code>application/json-patch+json</code> and <code>application/merge-patch+json</code> are refused with <code>400</code>, rather than read under semantics the server does not serve.</p>
+  <p><strong>A flag present on both sides is refused with <code>400</code></strong>, even when it is one among others — <code>{"add": ["\\Seen", "\\Flagged"], "remove": ["\\Seen"]}</code> is refused too. The request would contradict itself, and no ordering settles it: guessing would be worse than refusing. This rule is the one of 0.2.90.</p>
   <div class="note danger">
     <span class="etiquette">A message DELETE is permanent</span>
     <p>It returns <code>204</code> and the message is gone. Server-side this single gesture is worth two: the message is first marked <code>\Deleted</code>, then removed — the store <strong>refuses to remove what does not carry the mark on disk</strong>, so that a stale belief never loses mail.</p>
+  </div>
+  <div class="note prudence">
+    <span class="etiquette"><code>?uidValidity=</code>: act on the mailbox you read</span>
+    <p>A UID is only valid under its mailbox's <code>uidValidity</code>. <code>PATCH</code> and <code>DELETE</code> of a message, copy and move accept <code>?uidValidity=&lt;n&gt;</code>: the one under which you read the UIDs. If the mailbox no longer has it — deleted then recreated under the same name, its UIDs start over —, the action is refused with <code>409</code> (<code>/problems/uid-validity-changed</code>) and <strong>nothing is touched</strong>: no flag, no copy, no removal. Read the mailbox again. The comparison is made on the mailbox opened to act, not on an earlier read. Without the parameter, the action proceeds as before (0.2.90).</p>
   </div>
 </div>
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/mailboxes/{mailbox}/copy</span><span class="chemin">/v1/mailboxes/{mailbox}/move</span><span class="portee">mail:write</span></div>
-  <pre><code>POST /v1/mailboxes/INBOX/move
+  <pre><code>POST /v1/mailboxes/INBOX/move?uidValidity=1756900000
 { "to": "Archives", "uids": [1792, 1795, 1801] }
 
 → 200
 { "uidValidity": 7,
   "uids": [ { "from": 1792, "to": 57 }, { "from": 1795, "to": 58 } ],
-  "missing": [1801] }</code></pre>
+  "missing": [1801],
+  "notRemoved": [] }</code></pre>
   <p><strong>Copy or move messages</strong> to another mailbox of the same account, up to 256 per request — filing a selection must not cost one round trip per message. This is IMAP's <code>COPY</code> and <code>MOVE</code>: each message returned states its new UID in the destination (under its <code>uidValidity</code>), and a UID the source no longer holds is returned in <code>missing</code>, without failing the rest.</p>
   <div class="note">
     <span class="etiquette">All or nothing</span>
-    <p>If a copy fails, the successful ones are undone and the answer is <code>500</code>. A move removes the originals only once every copy is done. The destination must exist (<code>404</code> otherwise); moving a mailbox onto itself is refused (<code>400</code>). The destination name may be JSON-escaped (<code>"Envoy\u00e9s"</code>).</p>
+    <p>If a copy fails, the successful ones are undone and the answer is <code>500</code>. A move removes the originals only once every copy is done. The destination must exist (<code>404</code> otherwise); moving a mailbox onto itself is refused (<code>400</code>). The destination name may be JSON-escaped (<code>"Envoy\u00e9s"</code>). The response's <code>uidValidity</code> is the <strong>destination</strong>'s, under which the new UIDs hold; the one <code>?uidValidity=</code> checks is the <strong>source</strong>'s.</p>
+  </div>
+  <div class="note prudence">
+    <span class="etiquette"><code>notRemoved</code>: what a move did not remove</span>
+    <p>Once the copies are made, an original the source could not remove stays there. A move's response says so: <code>notRemoved</code> lists those source UIDs — the message is then <strong>in both places</strong>, and it is up to you whether to try removing it again. The list is always present on a move, empty when everything left; a copy does not carry it. The list appeared with 0.2.90.</p>
   </div>
 </div>
 
@@ -811,7 +825,7 @@ The message body.
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/drafts</span><span class="portee">submit:write</span></div>
-  <p><strong>A message with attachments goes through a draft</strong> — body first, attachments next. <code>/v1/submissions</code> and the mailbox deposit accept in one piece only the <em>body</em>: text, HTML, or both in <code>multipart/alternative</code>. Any other message — an attachment, an inline image — returns <code>422</code> (<code>/problems/attachments-need-draft</code>).</p>
+  <p><strong>A message with attachments goes through a draft</strong> — body first, attachments next. <code>/v1/submissions</code> accepts in one piece only the <em>body</em>: text, HTML, or both in <code>multipart/alternative</code>. Any other message — an attachment, an inline image — returns <code>422</code> (<code>/problems/attachments-need-draft</code>). The <a href="#r-messages">mailbox deposit</a>, which sends nothing, takes the complete message since 0.2.90.</p>
   <pre><code>1. POST   /v1/drafts                          message/rfc822, the body alone (≤ 1 MiB)
    → 201 { "id": "9f3c…", "expiresAt": 1790086400, "attachments": [] }
 

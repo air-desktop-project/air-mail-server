@@ -34,6 +34,7 @@ use ams_proto_http::Method;
 
 use crate::error::{Error, Reason};
 use crate::path::{Segments, decode};
+use crate::problem::{JSON_MEDIA_TYPE, MESSAGE_MEDIA_TYPE, OCTET_STREAM_MEDIA_TYPE};
 use crate::query::Query;
 use crate::scope::{Area, Rights, Scope};
 
@@ -611,6 +612,27 @@ impl Resource<'_> {
         }
     }
 
+    /// Le type de média que porte le corps d'une requête sur cette ressource.
+    ///
+    /// **D'UN SEUL ENDROIT** : la session le vérifie, le document OpenAPI le
+    /// publie, et les deux le lisent ici — deux sources finiraient par donner
+    /// deux réponses.
+    ///
+    /// Un message — une soumission, un dépôt, le corps d'un brouillon — est un
+    /// `message/rfc822` ; un morceau de pièce jointe, des octets ; tout le reste
+    /// est du JSON. **Et le `PATCH` d'un message aussi** : son corps,
+    /// `{"add": […], "remove": […]}`, n'est ni un JSON Patch (RFC 6902) ni un
+    /// JSON Merge Patch (RFC 7396), et l'annoncer sous l'un de leurs types
+    /// ferait appliquer au client une sémantique qu'on ne sert pas.
+    #[must_use]
+    pub const fn body_media(self) -> &'static str {
+        match self {
+            Self::Submissions | Self::Messages { .. } | Self::Drafts => MESSAGE_MEDIA_TYPE,
+            Self::DraftAttachment { .. } => OCTET_STREAM_MEDIA_TYPE,
+            _ => JSON_MEDIA_TYPE,
+        }
+    }
+
     /// Cette ressource sert-elle cette méthode ?
     #[must_use]
     pub fn serves(self, method: Method) -> bool {
@@ -633,24 +655,53 @@ impl Resource<'_> {
     /// paramètre à la fois — au lieu de la recopier. Une API documentée qui
     /// mentirait sur ses paramètres de requête est redevenue impossible.
     ///
-    /// **TROIS RESSOURCES EN PRENNENT, EN LECTURE SEULEMENT** : la liste des
-    /// messages (`before`, `limit`), le journal des changements (`since`,
-    /// EXIGÉ, et `limit`) et le journal d'audit (`limit`). Ailleurs, un paramètre est refusé plutôt qu'ignoré : un
-    /// client qui croit filtrer ce qui ne l'est pas ne s'en apercevrait jamais.
+    /// **TROIS RESSOURCES EN PRENNENT EN LECTURE** : la liste des messages
+    /// (`before`, `limit`), le journal des changements (`since`, EXIGÉ, et
+    /// `limit`) et le journal d'audit (`limit`).
+    ///
+    /// **ET LES ACTIONS EN PRENNENT UN** (0.2.90) : `uidValidity`, sur ce qui
+    /// désigne des messages par leur UID — le `PATCH` et le `DELETE` d'un
+    /// message, la copie et le déplacement. Le dépôt prend `flags` et
+    /// `received`, ce que l'`APPEND` d'IMAP porte à côté du message.
+    ///
+    /// Ailleurs, un paramètre est refusé plutôt qu'ignoré : un client qui croit
+    /// filtrer ce qui ne l'est pas ne s'en apercevrait jamais.
+    #[must_use]
     pub const fn requete_permise(self, verbe: Method, requete: &Query) -> bool {
         let lecture = matches!(verbe, Method::Get | Method::Head);
+        // Ce que seules les lectures prennent, et ce que seules les écritures
+        // prennent : les deux familles ne se mêlent sur aucune ressource.
+        let sans_lecture =
+            requete.before.is_none() && requete.limit.is_none() && requete.since.is_none();
+        let sans_depot = requete.received.is_none() && requete.flags.is_none();
+        let sans_ecriture = sans_depot && requete.uid_validity.is_none();
         match self {
-            Self::Messages { .. } => requete.is_empty() || (lecture && requete.since.is_none()),
+            Self::Messages { .. } if matches!(verbe, Method::Post) => {
+                sans_lecture && requete.uid_validity.is_none()
+            }
+            Self::Messages { .. } => {
+                requete.is_empty() || (lecture && requete.since.is_none() && sans_ecriture)
+            }
+            // **L'`UIDVALIDITY` SUR CE QUI AGIT PAR UID** : un `GET` n'en a pas
+            // besoin, la réponse porte la sienne.
+            Self::Message { .. } if matches!(verbe, Method::Patch | Method::Delete) => {
+                sans_lecture && sans_depot
+            }
+            Self::Copy { .. } | Self::Move { .. } => sans_lecture && sans_depot,
             // **`since` EST EXIGÉ** : une synchronisation incrémentale part de
             // quelque part. Sans lui, la réponse serait « tout » — ce que la liste
             // des messages rend déjà, et mieux.
-            Self::Changes { .. } => requete.since.is_some() && requete.before.is_none(),
+            Self::Changes { .. } => {
+                requete.since.is_some() && requete.before.is_none() && sans_ecriture
+            }
             // Le journal d'audit et celui des suites ne se lisent que par la fin :
             // `limit`, et rien d'autre.
             Self::OwnAudit
             | Self::AccountAudit { .. }
             | Self::OwnFollowups
-            | Self::AccountFollowups { .. } => requete.before.is_none() && requete.since.is_none(),
+            | Self::AccountFollowups { .. } => {
+                requete.before.is_none() && requete.since.is_none() && sans_ecriture
+            }
             _ => requete.is_empty(),
         }
     }

@@ -1074,6 +1074,9 @@ fn avec(nom: &str) -> crate::query::Query {
         "since" => requete.since = Some(1),
         "before" => requete.before = Some(1),
         "limit" => requete.limit = Some(1),
+        "uidValidity" => requete.uid_validity = Some(1),
+        "received" => requete.received = Some(1),
+        "flags" => requete.flags = Some(ams_proto_imap::Flags::SEEN),
         _ => panic!("paramètre inconnu : {nom}"),
     }
     requete
@@ -1111,6 +1114,14 @@ fn les_parametres_de_requete_admis() {
     let mut trois = avec("since");
     trois.before = Some(5);
     assert!(!changes.requete_permise(Method::Get, &trois));
+    for nom in ["uidValidity", "received", "flags"] {
+        let mut ecriture = avec("since");
+        let autre = avec(nom);
+        ecriture.uid_validity = autre.uid_validity;
+        ecriture.received = autre.received;
+        ecriture.flags = autre.flags;
+        assert!(!changes.requete_permise(Method::Get, &ecriture), "{nom}");
+    }
 
     // Les deux journaux d'audit et les deux des suites : `limit`, et rien
     // d'autre.
@@ -1124,6 +1135,55 @@ fn les_parametres_de_requete_admis() {
         assert!(audit.requete_permise(Method::Get, &avec("limit")));
         assert!(!audit.requete_permise(Method::Get, &avec("since")));
         assert!(!audit.requete_permise(Method::Get, &avec("before")));
+        assert!(!audit.requete_permise(Method::Get, &avec("uidValidity")));
+    }
+
+    // **LE DÉPÔT PREND `flags` ET `received`** (0.2.90), ensemble ou seuls ;
+    // jamais `uidValidity` — il ne désigne aucun UID —, jamais ce que les
+    // lectures prennent. Et une lecture de la liste ne les prend pas.
+    assert!(messages.requete_permise(Method::Post, &avec("flags")));
+    assert!(messages.requete_permise(Method::Post, &avec("received")));
+    let mut depot = avec("flags");
+    depot.received = Some(1_787_994_511);
+    assert!(messages.requete_permise(Method::Post, &depot));
+    for nom in ["uidValidity", "since", "limit"] {
+        assert!(!messages.requete_permise(Method::Post, &avec(nom)), "{nom}");
+    }
+    for nom in ["uidValidity", "received", "flags"] {
+        assert!(!messages.requete_permise(Method::Get, &avec(nom)), "{nom}");
+        let mut melange = avec("limit");
+        let autre = avec(nom);
+        melange.uid_validity = autre.uid_validity;
+        melange.received = autre.received;
+        melange.flags = autre.flags;
+        assert!(!messages.requete_permise(Method::Get, &melange), "{nom}");
+    }
+
+    // **`uidValidity` SUR CE QUI AGIT PAR UID**, et rien d'autre avec lui.
+    let message = Resource::Message {
+        boite: "INBOX",
+        uid: 7,
+    };
+    for verbe in [Method::Patch, Method::Delete] {
+        assert!(message.requete_permise(verbe, &vide));
+        assert!(message.requete_permise(verbe, &avec("uidValidity")));
+        for nom in ["since", "before", "limit", "received", "flags"] {
+            assert!(!message.requete_permise(verbe, &avec(nom)), "{nom}");
+        }
+    }
+    assert!(!message.requete_permise(Method::Get, &avec("uidValidity")));
+    for transfert in [
+        Resource::Copy { boite: "INBOX" },
+        Resource::Move { boite: "INBOX" },
+    ] {
+        assert!(transfert.requete_permise(Method::Post, &vide));
+        assert!(transfert.requete_permise(Method::Post, &avec("uidValidity")));
+        for nom in ["since", "before", "limit", "received", "flags"] {
+            assert!(
+                !transfert.requete_permise(Method::Post, &avec(nom)),
+                "{nom}"
+            );
+        }
     }
 
     // Partout ailleurs, aucun paramètre : il est refusé, pas ignoré.
@@ -1134,7 +1194,14 @@ fn les_parametres_de_requete_admis() {
         Resource::Bans,
     ] {
         assert!(ressource.requete_permise(Method::Get, &vide));
-        for nom in ["since", "before", "limit"] {
+        for nom in [
+            "since",
+            "before",
+            "limit",
+            "uidValidity",
+            "received",
+            "flags",
+        ] {
             assert!(
                 !ressource.requete_permise(Method::Get, &avec(nom)),
                 "{ressource:?} ne devrait pas accepter {nom}"
@@ -1297,4 +1364,34 @@ fn les_suites_ont_leurs_portees() {
     );
     assert!(ou(Method::Get, b"/v1/me/vacations").is_err());
     assert!(ou(Method::Get, b"/v1/accounts/marie/forwardings").is_err());
+}
+
+/// **LE TYPE D'UN CORPS SE LIT SUR LA RESSOURCE**, d'un seul endroit : un
+/// message pour une soumission, un dépôt ou un brouillon, des octets pour un
+/// morceau de pièce jointe, du JSON partout ailleurs — `PATCH` d'un message
+/// compris, qui n'est ni un JSON Patch ni un JSON Merge Patch.
+#[test]
+fn le_type_du_corps_se_lit_sur_la_ressource() {
+    for message in [
+        Resource::Submissions,
+        Resource::Messages { boite: "INBOX" },
+        Resource::Drafts,
+    ] {
+        assert_eq!(message.body_media(), "message/rfc822", "{message:?}");
+    }
+    assert_eq!(
+        Resource::DraftAttachment { id: "br", piece: 1 }.body_media(),
+        "application/octet-stream"
+    );
+    for json in [
+        Resource::Message {
+            boite: "INBOX",
+            uid: 1,
+        },
+        Resource::Move { boite: "INBOX" },
+        Resource::Copy { boite: "INBOX" },
+        Resource::Search { boite: "INBOX" },
+    ] {
+        assert_eq!(json.body_media(), "application/json", "{json:?}");
+    }
 }

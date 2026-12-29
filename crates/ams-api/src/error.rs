@@ -153,6 +153,16 @@ pub enum Reason {
     /// le passé qu'elle ne sait plus rendre. Le client relit la boîte entière,
     /// prend le nouveau `highestModseq`, et reprend les deltas depuis lui.
     SyncExpired,
+    /// **La boîte n'a plus l'`UIDVALIDITY` sous laquelle le client a lu ses
+    /// UID** (0.2.90) : elle a été supprimée puis recréée sous le même nom, et
+    /// les UID qu'il désigne ne nomment plus les mêmes messages (§2.3.1.1 de
+    /// RFC 9051).
+    ///
+    /// `409` : la demande est bien formée, c'est l'état de la boîte qui
+    /// l'empêche. **RIEN N'A ÉTÉ TOUCHÉ** : agir sur ces UID aurait marqué,
+    /// déplacé ou effacé d'autres messages que ceux que le client voyait. Il
+    /// relit la boîte, et désigne de nouveau.
+    UidValidityChanged,
     /// **Le corps de la requête dépasse ce que cette ressource reçoit** :
     /// 64 Kio pour un document JSON, 1 Mio pour un message.
     ///
@@ -176,9 +186,10 @@ pub enum Reason {
     /// `404` sous une ligne `416`).
     RangeNotSatisfiable,
     /// **Le message porte plus que son corps** : une pièce jointe, une image
-    /// en ligne. Il ne se soumet pas — ni ne se dépose — d'un seul tenant : il
-    /// passe par un brouillon (`/v1/drafts`), corps d'abord, pièces jointes
-    /// ensuite.
+    /// en ligne. Il ne se soumet pas d'un seul tenant : il passe par un
+    /// brouillon (`/v1/drafts`), corps d'abord, pièces jointes ensuite. Le
+    /// dépôt dans une boîte, qui n'envoie rien, prend le message entier
+    /// depuis 0.2.90.
     ///
     /// `422` (§15.5.21 de RFC 9110) : le message est bien formé et compris, et
     /// c'est sa FORME qui demande un autre chemin.
@@ -300,6 +311,7 @@ impl Reason {
     pub const fn kind(self) -> &'static str {
         match self {
             Self::AttachmentsNeedDraft => return "/problems/attachments-need-draft",
+            Self::UidValidityChanged => return "/problems/uid-validity-changed",
             Self::IdempotencyKeyReused => return "/problems/idempotency-key-reused",
             Self::UnknownEncoding => return "/problems/unknown-encoding",
             Self::AttestationRefused => return "/problems/attestation-refused",
@@ -327,12 +339,12 @@ impl Reason {
         }
     }
 
-    /// Les quarante-trois motifs, pour les ÉNUMÉRER.
+    /// Les quarante-quatre motifs, pour les ÉNUMÉRER.
     ///
     /// **C'EST UN TABLEAU, ET NON UN `match`** : il faut pouvoir les parcourir —
     /// le document OpenAPI énumère les types de refus, et un `match` ne se
     /// parcourt pas. Un essai exige qu'il les porte tous, une fois chacun.
-    pub const TOUS: [Self; 43] = [
+    pub const TOUS: [Self; 44] = [
         Self::BadPath,
         Self::PathTooLong,
         Self::NoSuchResource,
@@ -354,6 +366,7 @@ impl Reason {
         Self::LimitReached,
         Self::BadQuery,
         Self::SyncExpired,
+        Self::UidValidityChanged,
         Self::BodyTooLarge,
         Self::ResponseTooLarge,
         Self::RangeNotSatisfiable,
@@ -418,7 +431,8 @@ impl Reason {
             | Self::LimitReached
             | Self::DraftConflict
             | Self::IdempotencyInFlight
-            | Self::NotADevice => StatusCode::CONFLICT,
+            | Self::NotADevice
+            | Self::UidValidityChanged => StatusCode::CONFLICT,
             Self::SyncExpired => StatusCode::GONE,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::BodyTooLarge | Self::ResponseTooLarge => StatusCode::CONTENT_TOO_LARGE,
@@ -470,6 +484,9 @@ impl Reason {
             Self::LimitReached => "ce compte a atteint sa limite ; révoquez-en un d'abord",
             Self::BadQuery => "la chaîne de requête est refusée",
             Self::SyncExpired => "ce curseur n'est plus servi ; relisez la boîte entière",
+            Self::UidValidityChanged => {
+                "la boîte a été recréée : ces UID ne désignent plus les mêmes messages ; relisez-la, rien n'a été touché"
+            }
             Self::BodyTooLarge => "le corps de la requête est trop long pour cette ressource",
             Self::ResponseTooLarge => {
                 "la représentation dépasse une réponse ; demandez-la par portées (Range)"

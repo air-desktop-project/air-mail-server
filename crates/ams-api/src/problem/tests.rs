@@ -22,7 +22,7 @@ use crate::error::Reason;
 /// Le `match` ci-dessous la rend exhaustive **à la compilation** : un motif de
 /// plus ne compile pas tant qu'on ne l'y a pas mis. C'est la même discipline
 /// que `Resource::scope`, et pour la même raison.
-fn toutes() -> [Reason; 43] {
+fn toutes() -> [Reason; 44] {
     // Ce `match` ne sert qu'à faire échouer la compilation si un motif
     // s'ajoute : sa valeur est jetée, sa VÉRIFICATION est tout l'objet.
     const fn _exhaustive(reason: Reason) -> u8 {
@@ -70,6 +70,7 @@ fn toutes() -> [Reason; 43] {
             Reason::RangeNotSatisfiable => 40,
             Reason::RuleRefused => 41,
             Reason::ExternalForwardingClosed => 42,
+            Reason::UidValidityChanged => 43,
         }
     }
     [
@@ -116,6 +117,7 @@ fn toutes() -> [Reason; 43] {
         Reason::RangeNotSatisfiable,
         Reason::RuleRefused,
         Reason::ExternalForwardingClosed,
+        Reason::UidValidityChanged,
     ]
 }
 

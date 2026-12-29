@@ -1083,6 +1083,7 @@ pub fn write_transfer<'o>(
     uid_validity: u32,
     faits: &[(u32, u32)],
     absents: &[u32],
+    non_retires: Option<&[u32]>,
     sortie: &'o mut [u8],
 ) -> Result<&'o [u8], Error> {
     let mut json = Json::new(sortie);
@@ -1103,6 +1104,17 @@ pub fn write_transfer<'o>(
         json.number(u64::from(*absent))?;
     }
     json.end_array()?;
+    // **UN DÉPLACEMENT DIT CE QU'IL N'A PAS RETIRÉ** (0.2.90) : la copie est
+    // faite, l'original est resté. Toujours présent sur un déplacement — vide
+    // quand tout est parti —, absent d'une copie, qui ne retire rien.
+    if let Some(non_retires) = non_retires {
+        json.key("notRemoved")?;
+        json.begin_array()?;
+        for uid in non_retires {
+            json.number(u64::from(*uid))?;
+        }
+        json.end_array()?;
+    }
     json.end_object()?;
     json.finish()
 }
@@ -2532,7 +2544,12 @@ pub fn read_flag_patch(corps: &[u8]) -> Result<FlagPatch, Error> {
     }
     // **POSER ET ÔTER LE MÊME DRAPEAU N'A PAS DE SENS**, et choisir lequel
     // l'emporte serait inventer une règle que le client ne connaît pas.
-    if patch.add.contains(patch.remove) && patch.remove != Flags::NONE {
+    //
+    // **UN SEUL DRAPEAU EN COMMUN SUFFIT À REFUSER** (0.2.90) :
+    // `{"add":["\\Seen","\\Flagged"],"remove":["\\Seen","$Junk"]}` se refuse
+    // comme `{"add":["\\Seen"],"remove":["\\Seen"]}`. C'est la règle que le
+    // manuel énonce, et celle que le client d'Air applique de son côté.
+    if patch.add.bits() & patch.remove.bits() != 0 {
         return Err(mauvais);
     }
     match patch.add == Flags::NONE && patch.remove == Flags::NONE {

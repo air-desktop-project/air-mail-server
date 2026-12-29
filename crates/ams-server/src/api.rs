@@ -3108,11 +3108,23 @@ impl ApiMaildir {
     /// Rien n'est routé, rien n'est signé, et personne d'autre ne le reçoit.
     ///
     /// C'est l'`APPEND` d'IMAP (§6.3.12 de RFC 9051), par la même porte.
+    ///
+    /// # LE MESSAGE ENTIER, SES DRAPEAUX ET SA DATE, COMME `APPEND`
+    ///
+    /// Depuis 0.2.90, le dépôt range le message **tel qu'il est donné**, pièces
+    /// jointes comprises, sous les drapeaux de `flags` et à la date d'arrivée de
+    /// `received`. Un import, une copie d'envoi ou un brouillon repris d'un
+    /// autre serveur garde ainsi ce que l'`APPEND` d'IMAP lui aurait gardé.
+    ///
+    /// La soumission, elle, garde sa règle — le corps seul, les pièces jointes
+    /// par un brouillon : elle REMET, et ce qu'elle remet se compose en
+    /// morceaux bornés. Ranger n'envoie rien à personne.
     fn ajouter_un_message<'o>(
         &self,
         compte: &str,
         nom: &str,
         corps: &[u8],
+        query: ams_api::Query,
         sortie: &'o mut [u8],
     ) -> Served<'o> {
         use ams_session::imap::Deposit as _;
@@ -3123,14 +3135,6 @@ impl ApiMaildir {
         if ams_mime::Message::parse(corps, &bornes).is_err() {
             return refus_de_depot(sortie);
         }
-        // Le dépôt suit la même règle que la soumission : le corps seul.
-        if !crate::forme::corps_seul(corps) {
-            return probleme(
-                ams_api::Reason::AttachmentsNeedDraft,
-                ams_api::Reason::AttachmentsNeedDraft.status(),
-                sortie,
-            );
-        }
         let Some(mut depot) = self.boites.append(compte.as_bytes(), nom.as_bytes()) else {
             return absente(sortie);
         };
@@ -3140,8 +3144,10 @@ impl ApiMaildir {
         }
         // **AUCUN DRAPEAU IMPOSÉ** : un message rangé n'est ni lu ni brouillon
         // tant que son propriétaire ne l'a pas dit. Le poser « vu » d'office
-        // ferait disparaître un import d'une liste de non-lus.
-        let Some(uid) = depot.commit(ams_proto_imap::Flags::NONE, None) else {
+        // ferait disparaître un import d'une liste de non-lus. Ce qu'il a DIT,
+        // en revanche, se pose : `flags` et `received`.
+        let drapeaux = query.flags.unwrap_or(ams_proto_imap::Flags::NONE);
+        let Some(uid) = depot.commit(drapeaux, query.received) else {
             return notre_faute();
         };
         cree(render::write_uid_cree(uid, sortie))
@@ -3178,6 +3184,26 @@ impl ApiMaildir {
         None
     }
 
+    /// La boîte a-t-elle changé de génération depuis que le client a lu ses
+    /// UID ?
+    ///
+    /// # UNE BOÎTE RECRÉÉE NE SE TOUCHE PAS SUR DES UID ANCIENS
+    ///
+    /// Un UID ne vaut que sous son `UIDVALIDITY` (§2.3.1.1 de RFC 9051). Une
+    /// boîte supprimée puis recréée sous le même nom recommence ses UID, et
+    /// l'UID 1792 que le client avait lu désigne désormais un autre message :
+    /// le marquer, le déplacer ou l'effacer agirait sur ce que personne n'a
+    /// demandé. Le client qui donne `uidValidity` obtient la garantie que
+    /// RIEN n'est touché si elle a changé — vérifiée sur la boîte ouverte pour
+    /// agir, et non sur une lecture antérieure qu'un autre aurait pu
+    /// précéder. Sans le paramètre, l'action se fait comme avant.
+    fn autre_generation<B: ams_session::imap::Mailbox>(
+        boite: &B,
+        uid_validity: Option<u32>,
+    ) -> bool {
+        uid_validity.is_some_and(|attendue| attendue != boite.uid_validity())
+    }
+
     /// Copie — ou déplace — des messages d'une boîte à une autre du même
     /// compte.
     ///
@@ -3201,6 +3227,7 @@ impl ApiMaildir {
         nom: &str,
         corps: &[u8],
         deplacer: bool,
+        uid_validity: Option<u32>,
         sortie: &'o mut [u8],
     ) -> Served<'o> {
         let mut place = [0_u8; ams_session::imap::MAILBOX_NAME_MAX];
@@ -3224,6 +3251,11 @@ impl ApiMaildir {
         let Some(mut boite) = self.boites.open(compte.as_bytes(), nom.as_bytes()) else {
             return absente(sortie);
         };
+        // **LES UID DE LA DEMANDE SONT CEUX DE LA SOURCE** : c'est la sienne
+        // qui doit être la même, avant la première copie.
+        if Self::autre_generation(&boite, uid_validity) {
+            return generation_changee(sortie);
+        }
 
         let mut faits: Vec<(u32, u32, u32)> = Vec::with_capacity(demande.uids().len());
         let mut absents: Vec<u32> = Vec::new();
@@ -3245,17 +3277,41 @@ impl ApiMaildir {
             };
             faits.push((*uid, rang, neuf));
         }
+        // ── CE QUI N'EST PAS RETIRÉ SE DIT ──────────────────────────────────
+        //
+        // La copie est faite, et défaite elle ne se rejouerait pas mieux : le
+        // message est déjà dans la destination. Un original que le magasin
+        // n'a pas pu retirer reste donc là où il était, et la réponse le dit
+        // dans `notRemoved` — le client sait qu'il a deux exemplaires, et
+        // lequel retirer. Un original qui a disparu entre-temps, lui, est
+        // retiré : `remove` le tient pour parti, et c'est ce qu'on voulait.
+        let mut non_retires: Vec<u32> = Vec::new();
         if deplacer {
-            let mut rangs: Vec<u32> = faits.iter().map(|(_, rang, _)| *rang).collect();
-            rangs.sort_unstable_by(|a, b| b.cmp(a));
-            for rang in rangs {
-                // Un original qui a disparu entre-temps n'est plus à retirer :
-                // la copie, elle, est faite, et c'est ce qu'on rend.
-                let _ = boite.remove(rang);
+            let mut rangs: Vec<(u32, u32)> =
+                faits.iter().map(|(uid, rang, _)| (*rang, *uid)).collect();
+            rangs.sort_unstable_by_key(|(rang, _)| core::cmp::Reverse(*rang));
+            for (rang, uid) in rangs {
+                if !boite.remove(rang) {
+                    non_retires.push(uid);
+                }
+            }
+            if !non_retires.is_empty() {
+                non_retires.sort_unstable();
+                eprintln!(
+                    "air-mail-server : déplacement — {} original(aux) copié(s) mais non \
+                     retiré(s) de la source, rendus dans `notRemoved`",
+                    non_retires.len()
+                );
             }
         }
         let paires: Vec<(u32, u32)> = faits.iter().map(|(uid, _, neuf)| (*uid, *neuf)).collect();
-        rendre(render::write_transfer(validite, &paires, &absents, sortie))
+        rendre(render::write_transfer(
+            validite,
+            &paires,
+            &absents,
+            deplacer.then_some(non_retires.as_slice()),
+            sortie,
+        ))
     }
 
     /// Pose et ôte des drapeaux sur un message.
@@ -3265,6 +3321,7 @@ impl ApiMaildir {
         nom: &str,
         uid: u64,
         corps: &[u8],
+        uid_validity: Option<u32>,
         sortie: &'o mut [u8],
     ) -> Served<'o> {
         // **LE CORPS SE LIT AVANT D'OUVRIR QUOI QUE CE SOIT** : un corps refusé
@@ -3275,12 +3332,16 @@ impl ApiMaildir {
         let Some(mut boite) = self.boites.open(compte.as_bytes(), nom.as_bytes()) else {
             return absente(sortie);
         };
+        if Self::autre_generation(&boite, uid_validity) {
+            return generation_changee(sortie);
+        }
         let Some(rang) = Self::rang_de(&boite, uid) else {
             return absente(sortie);
         };
-        // **AJOUTER PUIS RETIRER**, et l'ordre compte : `read_flag_patch` refuse
-        // déjà qu'un même drapeau figure des deux côtés, mais si cela changeait,
-        // le retrait doit l'emporter — c'est le sens le moins surprenant.
+        // **AJOUTER PUIS RETIRER** : `read_flag_patch` refuse qu'un même
+        // drapeau figure des deux côtés — un seul en commun suffit —, l'ordre
+        // ne décide donc de rien. Si la garde changeait, le retrait
+        // l'emporterait : c'est le sens le moins surprenant.
         if demande.add != ams_proto_imap::Flags::NONE
             && boite
                 .store_flags(rang, ams_proto_imap::StoreMode::Add, demande.add)
@@ -3311,11 +3372,15 @@ impl ApiMaildir {
         compte: &str,
         nom: &str,
         uid: u64,
+        uid_validity: Option<u32>,
         sortie: &'o mut [u8],
     ) -> Served<'o> {
         let Some(mut boite) = self.boites.open(compte.as_bytes(), nom.as_bytes()) else {
             return absente(sortie);
         };
+        if Self::autre_generation(&boite, uid_validity) {
+            return generation_changee(sortie);
+        }
         let Some(rang) = Self::rang_de(&boite, uid) else {
             return absente(sortie);
         };
@@ -3478,8 +3543,15 @@ impl Api for ApiMaildir {
                     sortie,
                 );
             };
-            let empreinte =
-                crate::idempotence::empreinte(&format!("{method:?} {resource:?}"), body);
+            // **LA CHAÎNE DE REQUÊTE FAIT PARTIE DE LA REQUÊTE** (0.2.90) : un
+            // dépôt sous d'autres drapeaux, ou à une autre date, n'est pas le
+            // même dépôt. Vide, elle laisse l'empreinte telle qu'avant, et les
+            // clés retenues avant la mise à jour se rejouent encore.
+            let ce_qui_est_demande = match query.is_empty() {
+                true => format!("{method:?} {resource:?}"),
+                false => format!("{method:?} {resource:?} {query:?}"),
+            };
+            let empreinte = crate::idempotence::empreinte(&ce_qui_est_demande, body);
             match registre.commencer(acteur, cle, &empreinte, crate::maintenant()) {
                 Ok(crate::idempotence::Debut::Neuve) => retenir = Some((registre, cle, empreinte)),
                 Ok(crate::idempotence::Debut::Rejouer {
@@ -3550,15 +3622,15 @@ impl Api for ApiMaildir {
             }
             Resource::Mailbox { boite } => self.mailbox(account, boite, sortie),
             Resource::Messages { boite } if matches!(method, Method::Post) => {
-                self.ajouter_un_message(account, boite, body, sortie)
+                self.ajouter_un_message(account, boite, body, query, sortie)
             }
             Resource::Messages { boite } => self.messages(account, boite, query, sortie),
             Resource::Changes { boite } => self.changements(account, boite, query, sortie),
             Resource::Message { boite, uid } if matches!(method, Method::Patch) => {
-                self.drapeaux(account, boite, uid, body, sortie)
+                self.drapeaux(account, boite, uid, body, query.uid_validity, sortie)
             }
             Resource::Message { boite, uid } if matches!(method, Method::Delete) => {
-                self.effacer_le_message(account, boite, uid, sortie)
+                self.effacer_le_message(account, boite, uid, query.uid_validity, sortie)
             }
             Resource::Message { boite, uid } => self.message(account, boite, uid, sortie),
             Resource::MessageRaw { boite, uid } => {
@@ -3568,7 +3640,9 @@ impl Api for ApiMaildir {
                 self.partie_de_message(account, boite, uid, partie, portee, sortie)
             }
             Resource::Search { boite } => self.search(account, boite, body, sortie),
-            Resource::Copy { boite } => self.transferer(account, boite, body, false, sortie),
+            Resource::Copy { boite } => {
+                self.transferer(account, boite, body, false, query.uid_validity, sortie)
+            }
             Resource::Drafts => self.creer_un_brouillon(account, body, sortie),
             Resource::Draft { id } if matches!(method, Method::Delete) => {
                 self.sur_un_brouillon(sortie, |brouillons, maintenant| {
@@ -3588,7 +3662,9 @@ impl Api for ApiMaildir {
             }
             Resource::DraftSend { id } => self.envoyer_le_brouillon(account, id, sortie),
             Resource::DraftStore { id } => self.ranger_le_brouillon(account, id, body, sortie),
-            Resource::Move { boite } => self.transferer(account, boite, body, true, sortie),
+            Resource::Move { boite } => {
+                self.transferer(account, boite, body, true, query.uid_validity, sortie)
+            }
             Resource::Submissions => self.submissions(account, body, sortie),
             // **L'ADMINISTRATION, EN LECTURE ET EN ÉCRITURE.** Le magasin est
             // modifiable pendant qu'on sert : voir `crate::comptes`.
@@ -4864,6 +4940,16 @@ fn probleme(raison: ams_api::Reason, statut: StatusCode, sortie: &mut [u8]) -> S
         },
         Err(_) => notre_faute(),
     }
+}
+
+/// Une action refusée parce que la boîte a été recréée : `409`, et rien n'est
+/// touché.
+fn generation_changee(sortie: &mut [u8]) -> Served<'_> {
+    probleme(
+        ams_api::Reason::UidValidityChanged,
+        ams_api::Reason::UidValidityChanged.status(),
+        sortie,
+    )
 }
 
 /// Un dépôt qu'on refuse.
@@ -6638,6 +6724,7 @@ mod ecritures {
                     before: avant.map(|uid: u64| u32::try_from(uid).expect("tient")),
                     limit: Some(2),
                     since: None,
+                    ..ams_api::Query::default()
                 },
             );
             assert_eq!(status, StatusCode::OK);
@@ -6759,6 +6846,7 @@ mod ecritures {
                 since: Some(since),
                 limit,
                 before: None,
+                ..ams_api::Query::default()
             },
         )
     }
@@ -7908,5 +7996,365 @@ mod ecritures {
         )
         .expect("publié");
         assert_eq!(media, publie.media);
+    }
+
+    // ── LES ACTIONS SOUS `uidValidity` (0.2.90) ─────────────────────────────
+
+    /// L'`UIDVALIDITY` de la boîte de réception de `marie`, lue au magasin.
+    fn validite(boites: &BoitesImap, boite: &[u8]) -> u32 {
+        boites
+            .open(b"marie", boite)
+            .expect("ouvrable")
+            .uid_validity()
+    }
+
+    /// Une requête qui ne porte que `uidValidity`.
+    fn sous(uid_validity: u32) -> ams_api::Query {
+        ams_api::Query {
+            uid_validity: Some(uid_validity),
+            ..ams_api::Query::default()
+        }
+    }
+
+    /// **UNE AUTRE `UIDVALIDITY` ET RIEN N'EST TOUCHÉ** : ni drapeau posé, ni
+    /// message effacé, ni copie, ni déplacement — `409` typé à chaque fois. La
+    /// bonne, elle, laisse agir comme sans le paramètre.
+    #[test]
+    fn une_action_sous_une_autre_uidvalidity_ne_touche_rien() {
+        let temporaire = Ephemere::neuf();
+        let (boites, api) = api(&temporaire.0);
+        let uid = ranger(&api, "sous garde");
+        let (status, _) = servir(
+            &api,
+            Resource::Mailbox { boite: "Archives" },
+            Method::Put,
+            b"",
+        );
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let juste = validite(&boites, b"INBOX");
+        let perimee = juste.wrapping_add(1).max(1);
+        let message = Resource::Message {
+            boite: "INBOX",
+            uid,
+        };
+        let transfert = std::format!(r#"{{"to":"Archives","uids":[{uid}]}}"#);
+
+        for (resource, method, corps) in [
+            (message, Method::Patch, &br#"{"add":["\\Seen"]}"#[..]),
+            (message, Method::Delete, b""),
+            (
+                Resource::Copy { boite: "INBOX" },
+                Method::Post,
+                transfert.as_bytes(),
+            ),
+            (
+                Resource::Move { boite: "INBOX" },
+                Method::Post,
+                transfert.as_bytes(),
+            ),
+        ] {
+            let (status, rendu) = servir_avec(&api, resource, method, corps, sous(perimee));
+            assert_eq!(status, StatusCode::CONFLICT, "{method:?} : {rendu}");
+            assert!(
+                rendu.contains("/problems/uid-validity-changed"),
+                "{method:?} : {rendu}"
+            );
+        }
+        // **LE MAGASIN, ET NON LA RÉPONSE** : le message est là, sans drapeau,
+        // et la destination est vide.
+        assert_eq!(
+            drapeaux_du_magasin(&boites, uid),
+            ams_proto_imap::Flags::NONE
+        );
+        assert_eq!(
+            boites
+                .open(b"marie", b"Archives")
+                .expect("ouvrable")
+                .exists(),
+            0,
+            "rien ne doit avoir été copié"
+        );
+
+        // Sous la bonne, chaque action se fait.
+        let (status, rendu) = servir_avec(
+            &api,
+            message,
+            Method::Patch,
+            br#"{"add":["\\Seen"]}"#,
+            sous(juste),
+        );
+        assert_eq!(status, StatusCode::OK, "{rendu}");
+        assert_eq!(
+            drapeaux_du_magasin(&boites, uid),
+            ams_proto_imap::Flags::SEEN
+        );
+        let (status, rendu) = servir_avec(
+            &api,
+            Resource::Copy { boite: "INBOX" },
+            Method::Post,
+            transfert.as_bytes(),
+            sous(juste),
+        );
+        assert_eq!(status, StatusCode::OK, "{rendu}");
+        assert!(
+            !rendu.contains("notRemoved"),
+            "une copie ne retire rien : {rendu}"
+        );
+        let (status, rendu) = servir_avec(&api, message, Method::Delete, b"", sous(juste));
+        assert_eq!(status, StatusCode::NO_CONTENT, "{rendu}");
+        assert_eq!(
+            boites.open(b"marie", b"INBOX").expect("ouvrable").exists(),
+            0
+        );
+    }
+
+    /// **UNE BOÎTE RECRÉÉE** : les UID lus avant sa suppression ne la touchent
+    /// plus, même quand un message neuf porte le même numéro.
+    #[test]
+    fn une_boite_recreee_refuse_les_uid_d_avant() {
+        let temporaire = Ephemere::neuf();
+        let (boites, api) = api(&temporaire.0);
+        let boite = Resource::Mailbox {
+            boite: "Classement",
+        };
+        servir(&api, boite, Method::Put, b"");
+        let lettre = b"From: a@ailleurs.test\r\nSubject: avant\r\n\r\nc\r\n";
+        let depot = Resource::Messages {
+            boite: "Classement",
+        };
+        let (status, _) = servir(&api, depot, Method::Post, lettre);
+        assert_eq!(status, StatusCode::CREATED);
+        let avant = validite(&boites, b"Classement");
+        // La génération suivante : supprimée, recréée, l'horloge a avancé.
+        servir(&api, boite, Method::Delete, b"");
+        let mut apres = avant;
+        for _ in 0..40 {
+            servir(&api, boite, Method::Put, b"");
+            apres = validite(&boites, b"Classement");
+            if apres != avant {
+                break;
+            }
+            servir(&api, boite, Method::Delete, b"");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if apres == avant {
+            eprintln!("IGNORÉ : la boîte recréée a gardé son UIDVALIDITY — rien n'est éprouvé.");
+            return;
+        }
+        let (status, rendu) = servir(&api, depot, Method::Post, lettre);
+        assert_eq!(status, StatusCode::CREATED, "{rendu}");
+        let neuf: u64 = rendu
+            .trim_start_matches("{\"uid\":")
+            .trim_end_matches('}')
+            .parse()
+            .expect("un UID");
+        let (status, rendu) = servir_avec(
+            &api,
+            Resource::Message {
+                boite: "Classement",
+                uid: neuf,
+            },
+            Method::Delete,
+            b"",
+            sous(avant),
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{rendu}");
+        assert_eq!(
+            boites
+                .open(b"marie", b"Classement")
+                .expect("ouvrable")
+                .exists(),
+            1,
+            "le message de la nouvelle génération est intact"
+        );
+    }
+
+    /// **UN DÉPLACEMENT DIT LES ORIGINAUX QU'IL N'A PAS RETIRÉS** : la source
+    /// refuse qu'on y efface, la copie est faite, l'original reste, et la
+    /// réponse le nomme dans `notRemoved` au lieu d'un succès plein.
+    #[test]
+    fn un_deplacement_partiel_le_dit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temporaire = Ephemere::neuf();
+        let (boites, api) = api(&temporaire.0);
+        let premier = ranger(&api, "un");
+        let second = ranger(&api, "deux");
+        servir(
+            &api,
+            Resource::Mailbox { boite: "Archives" },
+            Method::Put,
+            b"",
+        );
+        // Tout va bien : `notRemoved` est là, vide.
+        let corps = std::format!(r#"{{"to":"Archives","uids":[{premier}]}}"#);
+        let (status, rendu) = servir(
+            &api,
+            Resource::Move { boite: "INBOX" },
+            Method::Post,
+            corps.as_bytes(),
+        );
+        assert_eq!(status, StatusCode::OK, "{rendu}");
+        assert!(rendu.contains(r#""notRemoved":[]"#), "{rendu}");
+
+        // La source n'accepte plus qu'on y efface.
+        let sous_dossiers = ["new", "cur"].map(|nom| temporaire.0.join("marie").join(nom));
+        for dossier in &sous_dossiers {
+            std::fs::set_permissions(dossier, std::fs::Permissions::from_mode(0o555))
+                .expect("permissions");
+        }
+        let sonde = sous_dossiers[0].join("sonde");
+        if std::fs::write(&sonde, b"x").is_ok() {
+            let _ = std::fs::remove_file(&sonde);
+            for dossier in &sous_dossiers {
+                let _ = std::fs::set_permissions(dossier, std::fs::Permissions::from_mode(0o755));
+            }
+            eprintln!(
+                "IGNORÉ : les permissions ne retiennent rien ici (root ?) — rien n'est éprouvé."
+            );
+            return;
+        }
+        let corps = std::format!(r#"{{"to":"Archives","uids":[{second}]}}"#);
+        let (status, rendu) = servir(
+            &api,
+            Resource::Move { boite: "INBOX" },
+            Method::Post,
+            corps.as_bytes(),
+        );
+        for dossier in &sous_dossiers {
+            std::fs::set_permissions(dossier, std::fs::Permissions::from_mode(0o755))
+                .expect("permissions");
+        }
+        assert_eq!(status, StatusCode::OK, "{rendu}");
+        assert!(
+            rendu.contains(&std::format!(r#""notRemoved":[{second}]"#)),
+            "{rendu}"
+        );
+        assert!(
+            rendu.contains(&std::format!(r#""from":{second}"#)),
+            "la copie est faite : {rendu}"
+        );
+        assert_eq!(
+            boites.open(b"marie", b"INBOX").expect("ouvrable").exists(),
+            1,
+            "l'original est resté"
+        );
+        assert_eq!(
+            boites
+                .open(b"marie", b"Archives")
+                .expect("ouvrable")
+                .exists(),
+            2
+        );
+    }
+
+    // ── LE DÉPÔT COMPLET (0.2.90) ──────────────────────────────────────────
+
+    /// **UN DÉPÔT GARDE SES PIÈCES JOINTES, SES DRAPEAUX ET SA DATE**, comme
+    /// l'`APPEND` d'IMAP : relus au magasin, octet pour octet.
+    #[test]
+    fn un_depot_garde_pieces_jointes_drapeaux_et_date() {
+        let temporaire = Ephemere::neuf();
+        let (boites, api) = api(&temporaire.0);
+        let mixte: &[u8] = b"From: marie@exemple.test\r\nTo: marie@exemple.test\r\n\
+            Subject: avec piece\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nle corps\r\n\
+            --b\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=a.pdf\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n";
+        let query = ams_api::Query {
+            flags: Some(ams_proto_imap::Flags::SEEN.with(ams_proto_imap::Flags::DRAFT)),
+            received: Some(1_700_000_000),
+            ..ams_api::Query::default()
+        };
+        let (status, rendu) = servir_avec(
+            &api,
+            Resource::Messages { boite: "INBOX" },
+            Method::Post,
+            mixte,
+            query,
+        );
+        assert_eq!(status, StatusCode::CREATED, "{rendu}");
+        let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
+        let info = boite.info(1).expect("présent");
+        assert_eq!(
+            info.flags,
+            ams_proto_imap::Flags::SEEN.with(ams_proto_imap::Flags::DRAFT)
+        );
+        assert_eq!(info.internal_date, 1_700_000_000);
+        assert_eq!(info.size, u64::try_from(mixte.len()).expect("tient"));
+
+        // Sans paramètre, rien d'imposé : ni drapeau, ni date ancienne.
+        let uid = ranger(&api, "nu");
+        assert_eq!(
+            drapeaux_du_magasin(&boites, uid),
+            ams_proto_imap::Flags::NONE
+        );
+        // Et une date seule suffit à la poser, sans drapeau.
+        let (status, _) = servir_avec(
+            &api,
+            Resource::Messages { boite: "INBOX" },
+            Method::Post,
+            b"From: a@ailleurs.test\r\nSubject: date\r\n\r\nc\r\n",
+            ams_api::Query {
+                received: Some(86_400),
+                ..ams_api::Query::default()
+            },
+        );
+        assert_eq!(status, StatusCode::CREATED);
+        let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
+        let derniere = boite.info(boite.exists()).expect("présent");
+        assert_eq!(derniere.internal_date, 86_400);
+        assert_eq!(derniere.flags, ams_proto_imap::Flags::NONE);
+    }
+
+    /// **LA MÊME CLÉ, D'AUTRES DRAPEAUX : UNE AUTRE REQUÊTE.** La chaîne de
+    /// requête entre dans l'empreinte, et la clé réutilisée se refuse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn une_cle_d_idempotence_distingue_la_chaine_de_requete() {
+        let temporaire = Ephemere::neuf();
+        let (_boites, api) = api(&temporaire.0);
+        let api = api.avec_idempotence(Arc::new(crate::idempotence::Idempotence::new(
+            temporaire.0.join("idempotence"),
+        )));
+        let lettre = b"From: a@ailleurs.test\r\nSubject: cle\r\n\r\nc\r\n";
+        let deposer = |flags| {
+            let mut place = std::vec![0_u8; 64 * 1024];
+            let Served { status, .. } = api.serve(
+                Resource::Messages { boite: "INBOX" },
+                Method::Post,
+                "marie",
+                ams_loop_tokio::http::Appel {
+                    body: lettre,
+                    query: ams_api::Query {
+                        flags,
+                        ..ams_api::Query::default()
+                    },
+                    range: None,
+                    content_range: None,
+                    idempotency_key: Some(b"\"depot-1\""),
+                    owner: None,
+                    nonce: 0,
+                    source: ams_guard::Source::V4([192, 0, 2, 1]),
+                },
+                &mut place,
+            );
+            status
+        };
+        assert_eq!(
+            deposer(Some(ams_proto_imap::Flags::SEEN)),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            deposer(Some(ams_proto_imap::Flags::SEEN)),
+            StatusCode::CREATED,
+            "rejouée à l'identique"
+        );
+        assert_eq!(
+            deposer(Some(ams_proto_imap::Flags::FLAGGED)).value(),
+            422,
+            "même clé, autres drapeaux"
+        );
     }
 }

@@ -345,6 +345,22 @@ fn poser_et_oter_le_meme_drapeau_se_refuse() {
         read_flag_patch(br#"{"add":["\\Seen","$Junk"],"remove":["$Junk"]}"#).is_err(),
         "un seul en commun suffit"
     );
+    // **LE RECOUVREMENT PARTIEL AUSSI** (0.2.90) : les ôtés ne sont pas tous
+    // parmi les posés, et un seul en commun suffit quand même à refuser.
+    for corps in [
+        &br#"{"add":["\\Seen"],"remove":["\\Seen","$Junk"]}"#[..],
+        br#"{"add":["\\Seen","\\Flagged"],"remove":["\\Seen","$Junk"]}"#,
+        br#"{"remove":["$Junk","\\Draft"],"add":["\\Draft"]}"#,
+    ] {
+        assert_eq!(
+            read_flag_patch(corps).map_err(|e| e.reason()),
+            Err(Reason::BadJsonBody),
+            "{}",
+            std::string::String::from_utf8_lossy(corps)
+        );
+    }
+    // Sans rien en commun, les deux côtés passent ensemble.
+    assert!(read_flag_patch(br#"{"add":["\\Seen","$Junk"],"remove":["\\Flagged"]}"#).is_ok());
 }
 
 /// Une modification vide ne demande rien, et se refuse.
@@ -397,14 +413,19 @@ fn un_corps_qui_n_est_pas_une_modification_se_refuse() {
 #[test]
 fn chaque_tampon_insuffisant_se_dit() {
     type Ecrivain = fn(&mut [u8]) -> Result<&[u8], ams_api::Error>;
-    let ecrivains: [(&str, Ecrivain); 38] = [
+    let ecrivains: [(&str, Ecrivain); 39] = [
         ("draft", |place| write_draft("0a1b", 99, &[piece()], place)),
         ("draft-vide", |place| write_draft("0a1b", 99, &[], place)),
         ("attachment", |place| write_attachment(&piece(), place)),
         ("transfer", |place| {
-            write_transfer(7, &[(1, 57), (2, 58)], &[4], place)
+            write_transfer(7, &[(1, 57), (2, 58)], &[4], None, place)
         }),
-        ("transfer-vide", |place| write_transfer(7, &[], &[], place)),
+        ("transfer-vide", |place| {
+            write_transfer(7, &[], &[], None, place)
+        }),
+        ("deplacement", |place| {
+            write_transfer(7, &[(1, 57), (2, 58)], &[4], Some(&[2]), place)
+        }),
         ("mailboxes", |place| write_mailboxes(&[boite()], place)),
         ("mailbox", |place| write_mailbox(&boite(), place)),
         ("messages", |place| {
@@ -1605,10 +1626,29 @@ fn une_demande_de_transfert_mal_dite_se_refuse() {
 #[test]
 fn l_issue_d_un_transfert_s_ecrit() {
     let mut place = [0_u8; 256];
-    let ecrit = write_transfer(7, &[(1, 57), (2, 58)], &[4], &mut place).expect("écrit");
+    let ecrit = write_transfer(7, &[(1, 57), (2, 58)], &[4], None, &mut place).expect("écrit");
     assert_eq!(
         core::str::from_utf8(ecrit).expect("utf-8"),
         r#"{"uidValidity":7,"uids":[{"from":1,"to":57},{"from":2,"to":58}],"missing":[4]}"#
+    );
+}
+
+/// **UN DÉPLACEMENT DIT LES ORIGINAUX QU'IL N'A PAS RETIRÉS** (0.2.90) : la
+/// liste est toujours là — vide quand tout est parti —, et une copie ne la
+/// porte jamais.
+#[test]
+fn un_deplacement_dit_ce_qu_il_n_a_pas_retire() {
+    let mut place = [0_u8; 256];
+    let ecrit =
+        write_transfer(7, &[(1, 57), (2, 58)], &[4], Some(&[2]), &mut place).expect("écrit");
+    assert_eq!(
+        core::str::from_utf8(ecrit).expect("utf-8"),
+        r#"{"uidValidity":7,"uids":[{"from":1,"to":57},{"from":2,"to":58}],"missing":[4],"notRemoved":[2]}"#
+    );
+    let ecrit = write_transfer(7, &[(1, 57)], &[], Some(&[]), &mut place).expect("écrit");
+    assert_eq!(
+        core::str::from_utf8(ecrit).expect("utf-8"),
+        r#"{"uidValidity":7,"uids":[{"from":1,"to":57}],"missing":[],"notRemoved":[]}"#
     );
 }
 

@@ -5592,3 +5592,220 @@ fn un_repondeur_pose_par_l_api_repond_une_fois() {
     assert_eq!(code, "200", "{corps}");
     assert!(corps.contains("vacation.set"), "{corps}");
 }
+
+/// **LES ACTIONS, DE BOUT EN BOUT** (0.2.90) — contre le vrai serveur, par
+/// `curl` en HTTP/2 : un dépôt garde ses pièces jointes, ses drapeaux et sa
+/// date ; une action sous une autre `uidValidity` rend `409` et ne touche
+/// rien ; sous la bonne, elle agit, et un déplacement dit `notRemoved` ; le
+/// `PATCH` refuse le recouvrement et les types de JSON Patch.
+#[test]
+fn les_actions_tiennent_l_uidvalidity_et_le_depot_garde_tout() {
+    let atelier = atelier("actions");
+    let Some((cert, cle)) = paire(&atelier.0) else {
+        panic!("{SANS_OPENSSL}");
+    };
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("IGNORÉ : `curl` est absent — cet essai n'a RIEN éprouvé.");
+        return;
+    }
+    let empreinte =
+        ams_auth::hash_password(b"secret-initial", b"seize octets ici").expect("hachable");
+    let magasin = atelier.0.join("comptes.bin");
+    std::fs::write(
+        &magasin,
+        ams_config::encode_accounts(&[ams_auth::Account {
+            login: String::from("marie"),
+            hash: empreinte,
+            addresses: vec![String::from("marie@example.com")],
+        }])
+        .expect("encodable"),
+    )
+    .expect("le magasin s'écrit");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&magasin, std::fs::Permissions::from_mode(0o600))
+            .expect("permissions du magasin");
+    }
+    let port_smtp = port_libre();
+    let port_http = port_libre();
+    let chemin = configuration_complete(
+        &atelier,
+        port_smtp,
+        Tls {
+            certificate_chain_path: cert.display().to_string(),
+            private_key_path: cle.display().to_string(),
+        },
+        &magasin.display().to_string(),
+        "",
+        "",
+        &format!("127.0.0.1:{port_http}"),
+        "",
+        CLEF,
+    );
+    let serveur = lancer_avec_api(&chemin, port_smtp, port_http);
+    let base = format!("https://127.0.0.1:{port_http}");
+
+    let sortie = std::process::Command::new("curl")
+        .args(["-s", "-S", "--insecure", "--http2"])
+        .args(["-H", "Content-Type: application/json"])
+        .args(["-d", r#"{"login":"marie","password":"secret-initial"}"#])
+        .arg(format!("{base}/v1/tokens"))
+        .output()
+        .expect("curl s'exécute");
+    let corps = reponse_de_curl(&serveur, &sortie);
+    let jeton = corps
+        .split_once("\"token\":\"")
+        .and_then(|(_, reste)| reste.split_once('"'))
+        .map(|(jeton, _)| jeton.to_string())
+        .unwrap_or_else(|| panic!("un jeton dans {corps} — {}", serveur.journal()));
+
+    // Une requête, et rend (corps, code).
+    let appeler = |verbe: &str, chemin: &str, type_: &str, donnees: &[u8]| {
+        let fichier = atelier.0.join("envoi.bin");
+        std::fs::write(&fichier, donnees).expect("écrit");
+        let mut commande = std::process::Command::new("curl");
+        commande
+            .args(["-s", "-S", "--insecure", "--http2", "-X", verbe])
+            .args(["-H", &format!("Authorization: Bearer {jeton}")])
+            .args(["-w", "\n%{http_code}"]);
+        if !type_.is_empty() {
+            commande
+                .args(["-H", &format!("Content-Type: {type_}")])
+                .args(["--data-binary", &format!("@{}", fichier.display())]);
+        }
+        let sortie = commande
+            .arg(format!("{base}{chemin}"))
+            .output()
+            .expect("curl s'exécute");
+        let tout = reponse_de_curl(&serveur, &sortie);
+        let (corps, code) = tout.rsplit_once('\n').unwrap_or(("", ""));
+        (corps.to_string(), code.to_string())
+    };
+    let nombre = |corps: &str, clef: &str| -> u64 {
+        corps
+            .split_once(&format!("\"{clef}\":"))
+            .and_then(|(_, reste)| {
+                reste
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|chiffres| chiffres.parse().ok())
+            })
+            .unwrap_or_else(|| panic!("`{clef}` dans {corps}"))
+    };
+
+    // ── UN DÉPÔT GARDE PIÈCES JOINTES, DRAPEAUX ET DATE ────────────────────
+    let mixte = b"From: marie@example.com\r\nTo: marie@example.com\r\nSubject: import\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nle corps\r\n\
+        --b\r\nContent-Type: application/pdf\r\n\
+        Content-Disposition: attachment; filename=a.pdf\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n";
+    let (corps, code) = appeler(
+        "POST",
+        "/v1/mailboxes/INBOX/messages?flags=%5CSeen,%24Junk&received=1700000000",
+        "message/rfc822",
+        mixte,
+    );
+    assert_eq!(code, "201", "{corps} — {}", serveur.journal());
+    let uid = nombre(&corps, "uid");
+    let (corps, code) = appeler(
+        "GET",
+        &format!("/v1/mailboxes/INBOX/messages/{uid}"),
+        "",
+        b"",
+    );
+    assert_eq!(code, "200", "{corps}");
+    assert!(corps.contains(r#""received":1700000000"#), "{corps}");
+    assert!(
+        corps.contains(r"\\Seen") && corps.contains("$Junk"),
+        "{corps}"
+    );
+    assert!(corps.contains("a.pdf"), "la pièce jointe est là : {corps}");
+    let validite = nombre(&corps, "uidValidity");
+    let perimee = validite.wrapping_add(1).max(1);
+
+    // ── SOUS UNE AUTRE `uidValidity`, RIEN N'EST TOUCHÉ ────────────────────
+    let (_, code) = appeler("PUT", "/v1/mailboxes/Archives", "", b"");
+    assert!(code == "204" || code == "201", "{code}");
+    let transfert = format!(r#"{{"to":"Archives","uids":[{uid}]}}"#);
+    for (verbe, chemin, type_, donnees) in [
+        (
+            "PATCH",
+            format!("/v1/mailboxes/INBOX/messages/{uid}?uidValidity={perimee}"),
+            "application/json",
+            &br#"{"add":["\\Flagged"]}"#[..],
+        ),
+        (
+            "DELETE",
+            format!("/v1/mailboxes/INBOX/messages/{uid}?uidValidity={perimee}"),
+            "",
+            b"",
+        ),
+        (
+            "POST",
+            format!("/v1/mailboxes/INBOX/move?uidValidity={perimee}"),
+            "application/json",
+            transfert.as_bytes(),
+        ),
+    ] {
+        let (corps, code) = appeler(verbe, &chemin, type_, donnees);
+        assert_eq!(code, "409", "{verbe} : {corps}");
+        assert!(corps.contains("uid-validity-changed"), "{verbe} : {corps}");
+    }
+    let (corps, _) = appeler(
+        "GET",
+        &format!("/v1/mailboxes/INBOX/messages/{uid}"),
+        "",
+        b"",
+    );
+    assert!(!corps.contains(r"\\Flagged"), "{corps}");
+    let (corps, _) = appeler("GET", "/v1/mailboxes/Archives/messages", "", b"");
+    assert!(
+        !corps.contains("\"uid\":"),
+        "rien n'a été déplacé : {corps}"
+    );
+
+    // ── LE `PATCH` : DU JSON, SANS RECOUVREMENT ─────────────────────────────
+    let chemin = format!("/v1/mailboxes/INBOX/messages/{uid}?uidValidity={validite}");
+    let (corps, code) = appeler(
+        "PATCH",
+        &chemin,
+        "application/json",
+        br#"{"add":["\\Flagged"],"remove":["\\Flagged","$Junk"]}"#,
+    );
+    assert_eq!(code, "400", "un drapeau des deux côtés : {corps}");
+    let (corps, code) = appeler(
+        "PATCH",
+        &chemin,
+        "application/json-patch+json",
+        br#"{"add":["\\Flagged"]}"#,
+    );
+    assert_eq!(code, "400", "le type d'un JSON Patch : {corps}");
+    let (corps, code) = appeler(
+        "PATCH",
+        &chemin,
+        "application/json",
+        br#"{"add":["\\Flagged"],"remove":["$Junk"]}"#,
+    );
+    assert_eq!(code, "200", "{corps}");
+    assert!(
+        corps.contains(r"\\Flagged") && !corps.contains("$Junk"),
+        "{corps}"
+    );
+
+    // ── SOUS LA BONNE, LE DÉPLACEMENT SE FAIT ET LE DIT ────────────────────
+    let (corps, code) = appeler(
+        "POST",
+        &format!("/v1/mailboxes/INBOX/move?uidValidity={validite}"),
+        "application/json",
+        transfert.as_bytes(),
+    );
+    assert_eq!(code, "200", "{corps}");
+    assert!(corps.contains(r#""notRemoved":[]"#), "{corps}");
+    let (corps, _) = appeler("GET", "/v1/mailboxes/INBOX/messages", "", b"");
+    assert!(!corps.contains("\"uid\":"), "la source est vide : {corps}");
+}

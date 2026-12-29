@@ -424,6 +424,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
     <tr><td><code>403</code></td><td><code>/problems/forbidden</code></td><td>Le mot de passe actuel présenté lors d'un changement de secret ne correspond pas ; ou, sous <code>/problems/external-forwarding-closed</code>, un renvoi vers une adresse hors des domaines hébergés alors que l'administration ne l'a pas ouvert</td></tr>
     <tr><td><code>404</code></td><td><code>/problems/not-found</code></td><td>La ressource n'existe pas, <em>ou</em> votre jeton n'ouvre pas la portée qu'elle exige</td></tr>
     <tr><td><code>405</code></td><td><code>/problems/method-not-allowed</code></td><td>La ressource existe mais pas avec ce verbe. Porte <code>allow</code></td></tr>
+    <tr><td><code>409</code></td><td><code>/problems/uid-validity-changed</code></td><td>Une action portait <code>uidValidity</code>, et la boîte ne l'a plus — supprimée puis recréée sous le même nom. Rien n'a été touché : relisez la boîte (0.2.90)</td></tr>
     <tr><td><code>414</code></td><td><code>/problems/uri-too-long</code></td><td>Plus de segments que le serveur n'en retient</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/attestation-refused</code></td><td>L'attestation d'une clef — Android ou App Attest — n'est pas recevable (enrôlement, appairage)</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/rule-refused</code></td><td>Un répondeur ou un renvoi hors de ses bornes : période inversée, texte vide ou trop long, intervalle hors de 1 à 30 jours, plus de trois destinations, une destination qui est le compte lui-même, <code>keepCopy</code> à <code>false</code></td></tr>
@@ -665,7 +666,10 @@ authorization: Bearer AQECAAAAAG…</code></pre>
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/mailboxes/{boite}/messages</span><span class="portee">mail:write</span></div>
-  <p><strong>Range</strong> un message dans la boîte — un brouillon, une copie d'envoi, un import. Le corps est un message <code>message/rfc822</code>, et la réponse <code>201</code> porte l'UID obtenu : <code>{"uid": 1792}</code>.</p>
+  <p><strong>Range</strong> un message dans la boîte — un brouillon, une copie d'envoi, un import. Le corps est un message <code>message/rfc822</code> <strong>entier, pièces jointes comprises</strong> (1 Mio au plus), et la réponse <code>201</code> porte l'UID obtenu : <code>{"uid": 1792}</code>.</p>
+  <pre><code>POST /v1/mailboxes/Brouillons/messages?flags=%5CSeen,%5CDraft&amp;received=1787994511
+content-type: message/rfc822</code></pre>
+  <p>Depuis la 0.2.90, le dépôt garde ce que l'<code>APPEND</code> d'IMAP garde : <code>flags</code> pose ses drapeaux, sous leurs noms d'IMAP séparés par des virgules — la barre oblique inverse s'écrit <code>%5C</code>, <code>$</code> et la virgule peuvent l'être (<code>%24</code>, <code>%2C</code>) ; un nom inconnu ou répété rend <code>400</code>. <code>received</code> pose la date d'arrivée, en secondes depuis l'époque (jusqu'au 31.12.9999). Sans eux, le message arrive sans drapeau, à l'heure du dépôt. Avant la 0.2.90, le dépôt passait par un brouillon pour les pièces jointes, et ne prenait ni drapeaux ni date.</p>
   <div class="note info">
     <span class="etiquette">Ranger n'est pas envoyer</span>
     <p>Rien n'est routé, rien n'est signé, personne d'autre ne le reçoit. C'est l'<code>APPEND</code> d'IMAP (§6.3.12 de RFC 9051). Pour <em>envoyer</em>, voir <a href="#r-soumission">§5.5</a>. Un message qu'on ne sait pas relire est refusé plutôt que rangé : une boîte qui en porterait un ne serait plus servie par IMAP.</p>
@@ -720,28 +724,38 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   </div>
   <p>Au plus soixante-quatre parties sont décrites. Si la structure ne tient pas dans la réponse — une fois l'enveloppe déjà abandonnée —, elle vaut <code>null</code> à son tour.</p>
   <p>Les drapeaux sont nommés comme IMAP les nomme (§2.3.2 de RFC 9051), et non en minuscules : <code>\Seen</code>, <code>\Answered</code>, <code>\Flagged</code>, <code>\Deleted</code>, <code>\Draft</code>, <code>$MDNSent</code>, <code>$Forwarded</code>, <code>$Junk</code>, <code>$NonJunk</code>, <code>$Phishing</code>. L'ensemble est fermé : dix, et pas un de plus.</p>
-  <p><code>PATCH</code> pose et ôte des drapeaux, et rend le message <strong>tel qu'il est devenu</strong> :</p>
+  <p><code>PATCH</code> pose et ôte des drapeaux, et rend le message <strong>tel qu'il est devenu</strong>. Son corps est en <code>application/json</code> :</p>
   <pre><code>{ "add": ["\\Seen"], "remove": ["\\Flagged"] }</code></pre>
-  <p>Un même drapeau des deux côtés est refusé par <code>400</code> — la demande serait contradictoire, et la deviner serait pire que la refuser.</p>
+  <p>Ce n'est ni un JSON Patch (RFC 6902) ni un JSON Merge Patch (RFC 7396) : <code>application/json-patch+json</code> et <code>application/merge-patch+json</code> sont refusés par <code>400</code>, plutôt que lus sous une sémantique que le serveur ne sert pas.</p>
+  <p><strong>Un drapeau présent des deux côtés est refusé par <code>400</code></strong>, même s'il n'est qu'un parmi d'autres — <code>{"add": ["\\Seen", "\\Flagged"], "remove": ["\\Seen"]}</code> l'est aussi. La demande serait contradictoire, et aucun ordre ne la tranche : la deviner serait pire que la refuser. Cette règle est celle de la 0.2.90.</p>
   <div class="note danger">
     <span class="etiquette">Un DELETE de message est définitif</span>
     <p>Il rend <code>204</code> et le message a disparu. Côté serveur, ce geste unique en vaut deux : le message est d'abord marqué <code>\Deleted</code>, puis effacé — le magasin <strong>refuse d'effacer ce qui ne porte pas la marque sur le disque</strong>, pour qu'une croyance périmée ne fasse jamais perdre du courrier.</p>
+  </div>
+  <div class="note prudence">
+    <span class="etiquette"><code>?uidValidity=</code> : agir sur la boîte qu'on a lue</span>
+    <p>Un UID ne vaut que sous l'<code>uidValidity</code> de sa boîte. <code>PATCH</code> et <code>DELETE</code> d'un message, la copie et le déplacement acceptent <code>?uidValidity=&lt;n&gt;</code> : celle sous laquelle vous avez lu les UID. Si la boîte ne l'a plus — supprimée puis recréée sous le même nom, ses UID recommencent —, l'action est refusée par <code>409</code> (<code>/problems/uid-validity-changed</code>) et <strong>rien n'est touché</strong> : ni drapeau, ni copie, ni effacement. Relisez la boîte. La comparaison se fait sur la boîte ouverte pour agir, et non sur une lecture antérieure. Sans le paramètre, l'action se fait comme avant (0.2.90).</p>
   </div>
 </div>
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/mailboxes/{boite}/copy</span><span class="chemin">/v1/mailboxes/{boite}/move</span><span class="portee">mail:write</span></div>
-  <pre><code>POST /v1/mailboxes/INBOX/move
+  <pre><code>POST /v1/mailboxes/INBOX/move?uidValidity=1756900000
 { "to": "Archives", "uids": [1792, 1795, 1801] }
 
 → 200
 { "uidValidity": 7,
   "uids": [ { "from": 1792, "to": 57 }, { "from": 1795, "to": 58 } ],
-  "missing": [1801] }</code></pre>
+  "missing": [1801],
+  "notRemoved": [] }</code></pre>
   <p><strong>Copier ou déplacer des messages</strong> vers une autre boîte du même compte, jusqu'à 256 en une requête — ranger une sélection ne doit pas coûter un aller-retour par message. C'est le <code>COPY</code> et le <code>MOVE</code> d'IMAP : chaque message rendu dit son nouvel UID dans la destination (sous son <code>uidValidity</code>), et un UID que la source n'a plus est rendu dans <code>missing</code>, sans faire échouer le reste.</p>
   <div class="note">
     <span class="etiquette">Tout ou rien</span>
-    <p>Si une copie échoue, celles qui ont réussi sont défaites et la réponse est <code>500</code>. Un déplacement ne retire les originaux qu'une fois toutes les copies faites. La destination doit exister (<code>404</code> sinon) ; déplacer une boîte vers elle-même est refusé (<code>400</code>). Le nom de la destination peut être échappé en JSON (<code>"Envoy\u00e9s"</code>).</p>
+    <p>Si une copie échoue, celles qui ont réussi sont défaites et la réponse est <code>500</code>. Un déplacement ne retire les originaux qu'une fois toutes les copies faites. La destination doit exister (<code>404</code> sinon) ; déplacer une boîte vers elle-même est refusé (<code>400</code>). Le nom de la destination peut être échappé en JSON (<code>"Envoy\u00e9s"</code>). L'<code>uidValidity</code> de la réponse est celle de la <strong>destination</strong>, sous laquelle valent les nouveaux UID ; celle que <code>?uidValidity=</code> vérifie est celle de la <strong>source</strong>.</p>
+  </div>
+  <div class="note prudence">
+    <span class="etiquette"><code>notRemoved</code> : ce qu'un déplacement n'a pas retiré</span>
+    <p>Une fois les copies faites, un original que la source n'a pas pu retirer y reste. La réponse d'un déplacement le dit : <code>notRemoved</code> liste ces UID de la source — le message est alors <strong>aux deux endroits</strong>, et c'est à vous de décider s'il faut réessayer de l'effacer. La liste est toujours présente sur un déplacement, vide quand tout est parti ; une copie ne la porte pas. La liste est apparue avec la 0.2.90.</p>
   </div>
 </div>
 
@@ -815,7 +829,7 @@ Le corps du message.
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/drafts</span><span class="portee">submit:write</span></div>
-  <p><strong>Un message avec pièces jointes passe par un brouillon</strong> — le corps d'abord, les pièces jointes ensuite. <code>/v1/submissions</code> et le dépôt dans une boîte n'acceptent d'un seul tenant que le <em>corps</em> : du texte, du HTML, ou les deux en <code>multipart/alternative</code>. Tout autre message — une pièce jointe, une image en ligne — y rend <code>422</code> (<code>/problems/attachments-need-draft</code>).</p>
+  <p><strong>Un message avec pièces jointes passe par un brouillon</strong> — le corps d'abord, les pièces jointes ensuite. <code>/v1/submissions</code> n'accepte d'un seul tenant que le <em>corps</em> : du texte, du HTML, ou les deux en <code>multipart/alternative</code>. Tout autre message — une pièce jointe, une image en ligne — y rend <code>422</code> (<code>/problems/attachments-need-draft</code>). Le <a href="#r-messages">dépôt dans une boîte</a>, qui n'envoie rien, prend depuis la 0.2.90 le message entier.</p>
   <pre><code>1. POST   /v1/drafts                          message/rfc822, le corps seul (≤ 1 Mio)
    → 201 { "id": "9f3c…", "expiresAt": 1790086400, "attachments": [] }
 
