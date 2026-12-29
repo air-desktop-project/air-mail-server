@@ -124,6 +124,21 @@ pub const CATALOGUE: &[Entree] = &[
         resume: "Son journal d'audit. Il se lit, et c'est tout.",
     },
     Entree {
+        gabarit: "/v1/me/vacation",
+        exemplaire: Resource::OwnVacation,
+        resume: "Son répondeur d'absence : période, textes en une ou deux langues, une réponse par correspondant et par intervalle. Portée `submit`.",
+    },
+    Entree {
+        gabarit: "/v1/me/forwarding",
+        exemplaire: Resource::OwnForwarding,
+        resume: "Son renvoi : jusqu'à trois destinations, copie toujours gardée, messages sensibles jamais renvoyés. Vers l'extérieur seulement si l'administration l'a ouvert. Portée `submit`.",
+    },
+    Entree {
+        gabarit: "/v1/me/followups",
+        exemplaire: Resource::OwnFollowups,
+        resume: "Le journal de ses suites : chaque réponse et chaque renvoi, donnés ou écartés, et pourquoi.",
+    },
+    Entree {
         gabarit: "/v1/mailboxes",
         exemplaire: Resource::Mailboxes,
         resume: "Les boîtes du compte.",
@@ -268,6 +283,21 @@ pub const CATALOGUE: &[Entree] = &[
         gabarit: "/v1/accounts/{compte}/audit",
         exemplaire: Resource::AccountAudit { compte: "ada" },
         resume: "Le journal d'audit de ce compte.",
+    },
+    Entree {
+        gabarit: "/v1/accounts/{compte}/vacation",
+        exemplaire: Resource::AccountVacation { compte: "ada" },
+        resume: "Le répondeur d'absence de ce compte.",
+    },
+    Entree {
+        gabarit: "/v1/accounts/{compte}/forwarding",
+        exemplaire: Resource::AccountForwarding { compte: "ada" },
+        resume: "Le renvoi de ce compte. Seul chemin qui ouvre le renvoi vers l'extérieur (`externalAllowed`).",
+    },
+    Entree {
+        gabarit: "/v1/accounts/{compte}/followups",
+        exemplaire: Resource::AccountFollowups { compte: "ada" },
+        resume: "Le journal des suites de ce compte.",
     },
     Entree {
         gabarit: "/v1/domains",

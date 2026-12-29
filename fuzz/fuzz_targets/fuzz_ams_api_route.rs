@@ -340,6 +340,18 @@ fn segments_de(
             pousser("me");
             pousser("audit");
         }
+        Resource::OwnVacation => {
+            pousser("me");
+            pousser("vacation");
+        }
+        Resource::OwnForwarding => {
+            pousser("me");
+            pousser("forwarding");
+        }
+        Resource::OwnFollowups => {
+            pousser("me");
+            pousser("followups");
+        }
         Resource::AccountDevices { compte } => {
             pousser("accounts");
             pousser(compte);
@@ -355,6 +367,21 @@ fn segments_de(
             pousser("accounts");
             pousser(compte);
             pousser("audit");
+        }
+        Resource::AccountVacation { compte } => {
+            pousser("accounts");
+            pousser(compte);
+            pousser("vacation");
+        }
+        Resource::AccountForwarding { compte } => {
+            pousser("accounts");
+            pousser(compte);
+            pousser("forwarding");
+        }
+        Resource::AccountFollowups { compte } => {
+            pousser("accounts");
+            pousser(compte);
+            pousser("followups");
         }
         Resource::Delegates { compte } => {
             pousser("accounts");

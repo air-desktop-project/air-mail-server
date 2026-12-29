@@ -18,8 +18,9 @@
 //!
 //! Les lectures d'une boîte, celles qu'un client synchronise : la liste des
 //! boîtes, une boîte, une page de messages, un message, son contenu brut, et
-//! le journal des changements. Les autres opérations gardent leur succès par
-//! plage (`2XX`), et le document le dit.
+//! le journal des changements ; puis le répondeur d'absence, le renvoi et le
+//! journal des suites, qu'un client et un agent configurent. Les autres
+//! opérations gardent leur succès par plage (`2XX`), et le document le dit.
 
 use ams_proto_http::Method;
 
@@ -206,7 +207,7 @@ const MESSAGE: [Champ; 8] = {
 };
 
 /// Les schémas publiés, chacun une fois.
-pub const SCHEMAS: [Schema; 10] = [
+pub const SCHEMAS: [Schema; 14] = [
     Schema {
         nom: "ListeDeBoites",
         description: "Les boîtes du compte qu'une requête peut désigner.",
@@ -379,6 +380,157 @@ pub const SCHEMAS: [Schema; 10] = [
             facultatif!("parts", Forme::Liste("Partie"), "Ses filles."),
         ],
     },
+    Schema {
+        nom: "Repondeur",
+        description: "Le répondeur d'absence d'un compte. `GET` le rend même sans répondeur posé : les valeurs par défaut, `updatedAt` à `null`. `PUT` prend la même forme ; `active` et `updatedAt` y sont admis et ignorés.",
+        champs: &[
+            ferme!("enabled", Forme::Booleen, "L'interrupteur du titulaire."),
+            nullable!(
+                "start",
+                Forme::Entier,
+                "Le premier instant couvert, en secondes depuis l'époque ; `null` : depuis toujours.",
+            ),
+            nullable!(
+                "end",
+                Forme::Entier,
+                "Le premier instant qui ne l'est plus (exclu) ; `null` : sans fin. Doit suivre `start`.",
+            ),
+            nullable!(
+                "language",
+                Forme::Texte,
+                "L'étiquette de langue du premier texte (RFC 5646, au plus 35 octets).",
+            ),
+            nullable!(
+                "subject",
+                Forme::Texte,
+                "Le sujet, au plus 200 octets ; `null` : `Auto: ` suivi du sujet reçu.",
+            ),
+            nullable!(
+                "text",
+                Forme::Texte,
+                "Le texte, au plus 4 096 octets ; exigé quand `enabled`.",
+            ),
+            nullable!(
+                "secondLanguage",
+                Forme::Texte,
+                "L'étiquette de la seconde langue, facultative.",
+            ),
+            nullable!(
+                "secondSubject",
+                Forme::Texte,
+                "Le sujet dans la seconde langue ; les deux sujets s'écrivent `premier / second`.",
+            ),
+            nullable!(
+                "secondText",
+                Forme::Texte,
+                "Le texte dans la seconde langue ; il suit le premier après une ligne `--`.",
+            ),
+            ferme!(
+                "intervalDays",
+                Forme::Entier,
+                "Une réponse par correspondant et par tant de jours, de 1 à 30 ; 7 par défaut (RFC 5230 §4.1).",
+            ),
+            ferme!(
+                "onlyDirect",
+                Forme::Booleen,
+                "Ne répondre que si une adresse du compte est nommée dans `To`, `Cc` ou `Bcc` ; vrai par défaut.",
+            ),
+            ferme!(
+                "active",
+                Forme::Booleen,
+                "Calculé : `enabled`, et l'instant présent dans la période.",
+            ),
+            nullable!(
+                "updatedAt",
+                Forme::Entier,
+                "La dernière écriture, en secondes depuis l'époque ; `null` sans répondeur posé.",
+            ),
+        ],
+    },
+    Schema {
+        nom: "Renvoi",
+        description: "Le renvoi d'un compte. Les messages sensibles (codes, réinitialisations, alertes de connexion), ceux mis en quarantaine ou suspects, et les boucles ne sont jamais renvoyés. `PUT` prend la même forme ; `active` et `updatedAt` y sont admis et ignorés.",
+        champs: &[
+            ferme!("enabled", Forme::Booleen, "L'interrupteur du titulaire."),
+            nullable!(
+                "start",
+                Forme::Entier,
+                "Le premier instant couvert ; `null` : depuis toujours.",
+            ),
+            nullable!(
+                "end",
+                Forme::Entier,
+                "Le premier instant qui ne l'est plus (exclu) ; `null` : sans fin.",
+            ),
+            ferme!(
+                "destinations",
+                Forme::Textes,
+                "Où renvoyer : de 1 à 3 adresses quand `enabled`, sans doublon, aucune du compte lui-même.",
+            ),
+            ferme!(
+                "keepCopy",
+                Forme::Booleen,
+                "La boîte garde sa copie. Toujours vrai : `false` est refusé.",
+            ),
+            ferme!(
+                "excludeLists",
+                Forme::Booleen,
+                "Ne pas renvoyer les listes de diffusion ni les envois en masse ; vrai par défaut.",
+            ),
+            ferme!(
+                "externalAllowed",
+                Forme::Booleen,
+                "L'administration a ouvert le renvoi hors de ce serveur pour ce compte. Ne s'écrit que sous `/v1/accounts/{compte}/forwarding` ; ignoré ailleurs.",
+            ),
+            ferme!(
+                "active",
+                Forme::Booleen,
+                "Calculé : `enabled`, et l'instant présent dans la période.",
+            ),
+            nullable!(
+                "updatedAt",
+                Forme::Entier,
+                "La dernière écriture ; `null` sans renvoi posé.",
+            ),
+        ],
+    },
+    Schema {
+        nom: "JournalDesSuites",
+        description: "Les suites données ou écartées, des plus récentes aux plus anciennes.",
+        champs: &[ferme!("entries", Forme::Liste("Suite"), "Les entrées.")],
+    },
+    Schema {
+        nom: "Suite",
+        description: "Une réponse ou un renvoi, donné ou écarté. Ni le sujet ni le contenu n'y figurent.",
+        champs: &[
+            ferme!("at", Forme::Entier, "Quand, en secondes depuis l'époque."),
+            ferme!(
+                "event",
+                Forme::Texte,
+                "`vacation.replied`, `vacation.skipped`, `forwarding.forwarded` ou `forwarding.skipped`.",
+            ),
+            ferme!(
+                "correspondent",
+                Forme::Texte,
+                "Le chemin de retour du message reçu ; vide pour un chemin nul.",
+            ),
+            ferme!(
+                "to",
+                Forme::Textes,
+                "Vers qui la suite est partie, ou serait partie.",
+            ),
+            nullable!(
+                "reason",
+                Forme::Texte,
+                "Pourquoi elle a été écartée : un code stable de la spécification ; `null` si elle est partie.",
+            ),
+            nullable!(
+                "messageId",
+                Forme::Texte,
+                "Le `Message-ID` du message reçu, sans chevrons.",
+            ),
+        ],
+    },
 ];
 
 /// Le schéma de ce nom.
@@ -405,6 +557,11 @@ pub fn succes(resource: Resource<'_>, method: Method) -> Option<Succes> {
         Resource::Messages { .. } => Some(json("PageDeMessages")),
         Resource::Message { .. } => Some(json("MessageSeul")),
         Resource::Changes { .. } => Some(json("Changements")),
+        Resource::OwnVacation | Resource::AccountVacation { .. } => Some(json("Repondeur")),
+        Resource::OwnForwarding | Resource::AccountForwarding { .. } => Some(json("Renvoi")),
+        Resource::OwnFollowups | Resource::AccountFollowups { .. } => {
+            Some(json("JournalDesSuites"))
+        }
         Resource::MessageRaw { .. } => Some(Succes {
             codes: &[
                 (

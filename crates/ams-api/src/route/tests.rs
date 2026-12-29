@@ -29,7 +29,7 @@ fn ou(method: Method, chemin: &[u8]) -> Result<Resource<'static>, Reason> {
 /// Chaque ressource se désigne par son chemin.
 #[test]
 fn chaque_ressource_se_designe() {
-    let cas: [(Method, &[u8], Resource<'_>); 43] = [
+    let cas: [(Method, &[u8], Resource<'_>); 49] = [
         (
             Method::Delete,
             b"/v1/accounts/marie/devices",
@@ -45,6 +45,28 @@ fn chaque_ressource_se_designe() {
         ),
         (Method::Post, b"/v1/tokens", Resource::Tokens),
         (Method::Get, b"/v1/me/audit", Resource::OwnAudit),
+        (Method::Put, b"/v1/me/vacation", Resource::OwnVacation),
+        (
+            Method::Delete,
+            b"/v1/me/forwarding",
+            Resource::OwnForwarding,
+        ),
+        (Method::Get, b"/v1/me/followups", Resource::OwnFollowups),
+        (
+            Method::Put,
+            b"/v1/accounts/marie/vacation",
+            Resource::AccountVacation { compte: "marie" },
+        ),
+        (
+            Method::Get,
+            b"/v1/accounts/marie/forwarding",
+            Resource::AccountForwarding { compte: "marie" },
+        ),
+        (
+            Method::Get,
+            b"/v1/accounts/marie/followups",
+            Resource::AccountFollowups { compte: "marie" },
+        ),
         (
             Method::Get,
             b"/v1/accounts/marie/audit",
@@ -467,6 +489,12 @@ fn chaque_ressource_dit_ce_qu_elle_sert() {
         },
         Resource::OwnAudit,
         Resource::AccountAudit { compte: "c" },
+        Resource::OwnVacation,
+        Resource::OwnForwarding,
+        Resource::OwnFollowups,
+        Resource::AccountVacation { compte: "c" },
+        Resource::AccountForwarding { compte: "c" },
+        Resource::AccountFollowups { compte: "c" },
         Resource::Delegates { compte: "c" },
         Resource::Delegate {
             compte: "c",
@@ -1084,8 +1112,14 @@ fn les_parametres_de_requete_admis() {
     trois.before = Some(5);
     assert!(!changes.requete_permise(Method::Get, &trois));
 
-    // Les deux journaux d'audit : `limit`, et rien d'autre.
-    for audit in [Resource::OwnAudit, Resource::AccountAudit { compte: "ada" }] {
+    // Les deux journaux d'audit et les deux des suites : `limit`, et rien
+    // d'autre.
+    for audit in [
+        Resource::OwnAudit,
+        Resource::AccountAudit { compte: "ada" },
+        Resource::OwnFollowups,
+        Resource::AccountFollowups { compte: "ada" },
+    ] {
         assert!(audit.requete_permise(Method::Get, &vide));
         assert!(audit.requete_permise(Method::Get, &avec("limit")));
         assert!(!audit.requete_permise(Method::Get, &avec("since")));
@@ -1217,4 +1251,50 @@ fn allow_ne_coupe_jamais_un_nom() {
             );
         }
     }
+}
+
+/// **LE RÉPONDEUR ET LE RENVOI DEMANDENT LA PORTÉE DE LA SOUMISSION**, en
+/// lecture comme en écriture : ils font émettre le serveur au nom du compte.
+/// Le journal des suites se lit sous celle du courrier ; ceux d'autrui sous
+/// celle de l'administration.
+#[test]
+fn les_suites_ont_leurs_portees() {
+    for ressource in [Resource::OwnVacation, Resource::OwnForwarding] {
+        assert_eq!(
+            ressource.allowed(),
+            &[Method::Get, Method::Head, Method::Put, Method::Delete]
+        );
+        assert_eq!(
+            ressource.scope(Method::Get),
+            Some(Scope::one(Area::Submit, Rights::Read))
+        );
+        assert_eq!(
+            ressource.scope(Method::Put),
+            Some(Scope::one(Area::Submit, Rights::Write))
+        );
+    }
+    assert_eq!(
+        Resource::OwnFollowups.allowed(),
+        &[Method::Get, Method::Head]
+    );
+    assert_eq!(
+        Resource::OwnFollowups.scope(Method::Get),
+        Some(Scope::one(Area::Mail, Rights::Read))
+    );
+    for ressource in [
+        Resource::AccountVacation { compte: "c" },
+        Resource::AccountForwarding { compte: "c" },
+        Resource::AccountFollowups { compte: "c" },
+    ] {
+        assert_eq!(
+            ressource.scope(Method::Delete),
+            Some(Scope::one(Area::Admin, Rights::Write))
+        );
+    }
+    assert_eq!(
+        Resource::AccountFollowups { compte: "c" }.allowed(),
+        &[Method::Get, Method::Head]
+    );
+    assert!(ou(Method::Get, b"/v1/me/vacations").is_err());
+    assert!(ou(Method::Get, b"/v1/accounts/marie/forwardings").is_err());
 }
