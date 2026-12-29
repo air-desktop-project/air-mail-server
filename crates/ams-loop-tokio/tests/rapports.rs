@@ -66,6 +66,7 @@ fn observation(source: [u8; 4], destinations: &str) -> Observation {
             scope: SpfScope::MailFrom,
             result: SpfAuthResult::Pass,
         },
+        trusted_forwarder: None,
     }
 }
 
@@ -173,6 +174,36 @@ async fn ce_qui_se_ressemble_se_compte_ensemble() {
     assert_eq!(tout.matches("<record>").count(), 2);
     assert!(tout.contains("<count>3</count>"));
     assert!(tout.contains("<count>1</count>"));
+    let _ = std::fs::remove_dir_all(&dossier);
+}
+
+/// **UN RATTRAPAGE PAR ARC FAIT SA PROPRE LIGNE** : deux messages identiques
+/// en tout, sauf que l'un a été rattrapé par un scelleur cru, ne se comptent
+/// pas ensemble — le motif mentirait pour l'autre. Seule la ligne rattrapée
+/// porte `trusted_forwarder`.
+#[tokio::test]
+async fn un_rattrapage_par_arc_fait_sa_propre_ligne() {
+    let (spool, dossier) = journal("rattrapage", &[]).await;
+    spool.observer(observation([192, 0, 2, 1], ""));
+    for _ in 0..2 {
+        spool.observer(Observation {
+            trusted_forwarder: Some(std::string::String::from("liste.example.org")),
+            ..observation([192, 0, 2, 1], "")
+        });
+    }
+
+    let compte = spool.vider().await;
+    assert_eq!(compte.rows, 2, "rattrapé ou non, deux lignes");
+    let (tout, _) = lire_le_rapport(&dossier);
+    assert_eq!(tout.matches("<reason>").count(), 1, "{tout}");
+    assert!(
+        tout.contains("<count>2</count>"),
+        "les deux rattrapés ensemble : {tout}"
+    );
+    assert!(
+        tout.contains("<type>trusted_forwarder</type>\n          <comment>arc=pass d=liste.example.org</comment>"),
+        "{tout}"
+    );
     let _ = std::fs::remove_dir_all(&dossier);
 }
 

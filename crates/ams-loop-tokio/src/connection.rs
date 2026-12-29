@@ -1980,6 +1980,13 @@ where
                         .map(|identite| String::from_utf8_lossy(identite.domain).into_owned()),
                     signatures: vues,
                     spf_auth: vu_pour_le_compte,
+                    // **SEULEMENT QUAND ARC A FAIT PASSER OUTRE** : un scelleur
+                    // cru, une chaîne `pass`, et le `From:` qu'il atteste.
+                    // `rattrape` ne vaut jamais quand la liste est vide.
+                    trusted_forwarder: arc_vu
+                        .as_ref()
+                        .filter(|_| rattrape)
+                        .map(|arc| arc.sealer.clone()),
                 });
             }
         }

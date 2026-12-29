@@ -51,7 +51,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 use ams_dmarc::report::aggregate::{
-    DkimAuth, DkimAuthResult, Metadata, Published, Row, SpfAuth, SpfAuthResult, SpfScope, begin,
+    DkimAuth, DkimAuthResult, Metadata, OverrideReason, PolicyOverride, Published, Row, SpfAuth,
+    SpfAuthResult, SpfScope, begin,
 };
 use ams_dmarc::report::external::{
     VERIFICATION_NAME_MAX, authorizes, needs_verification, verification_name,
@@ -135,6 +136,14 @@ pub struct Observation {
     pub signatures: Vec<SignatureVue>,
     /// L'évaluation SPF.
     pub spf_auth: SpfVu,
+    /// Le scelleur ARC cru dont la chaîne a fait passer outre à la politique
+    /// (RFC 8617, Q-7 ratifiée le 28.12.2026), ou `None`.
+    ///
+    /// Le rapport l'écrit en motif `trusted_forwarder` (§7.2 de RFC 7489) :
+    /// le domaine y lit que son `fail` n'a été ni refusé ni mis de côté, et
+    /// par quel intermédiaire. **Toujours `None` tant que la liste des
+    /// scelleurs crus est vide** : rien ne peut alors être rattrapé.
+    pub trusted_forwarder: Option<String>,
 }
 
 /// Ce qu'une vidange a produit.
@@ -803,6 +812,12 @@ fn cle_de(observation: &Observation) -> String {
             signature.domain, signature.selector, signature.result
         ));
     }
+    // **UN MOTIF DE DÉROGATION DISTINGUE UNE LIGNE** : un message rattrapé
+    // par ARC et un message remis pour une autre raison ne se comptent pas
+    // ensemble, sans quoi le motif mentirait pour l'un des deux.
+    if let Some(scelleur) = &observation.trusted_forwarder {
+        cle.push_str(&format!("|arc:{scelleur}"));
+    }
     cle
 }
 
@@ -856,6 +871,12 @@ fn composer(
                 result: signature.result,
             })
             .collect();
+        // Le commentaire dit le mécanisme et l'intermédiaire, comme
+        // `Authentication-Results` les dit : `arc=pass d=<scelleur>`.
+        let commentaire = observation
+            .trusted_forwarder
+            .as_ref()
+            .map(|scelleur| format!("arc=pass d={scelleur}"));
         rapport.record(&Row {
             source_ip: observation.source,
             count: *compte,
@@ -871,6 +892,10 @@ fn composer(
                 scope: observation.spf_auth.scope,
                 result: observation.spf_auth.result,
             },
+            reason: commentaire.as_deref().map(|dit| OverrideReason {
+                kind: PolicyOverride::TrustedForwarder,
+                comment: Some(dit.as_bytes()),
+            }),
         })?;
     }
     Ok(rapport.finish()?.len())

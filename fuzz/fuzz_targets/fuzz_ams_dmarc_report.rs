@@ -31,7 +31,8 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
 use ams_dmarc::report::aggregate::{
-    DkimAuth, DkimAuthResult, Metadata, Published, Row, SpfAuth, SpfAuthResult, SpfScope, begin,
+    DkimAuth, DkimAuthResult, Metadata, OverrideReason, PolicyOverride, Published, Row, SpfAuth,
+    SpfAuthResult, SpfScope, begin,
 };
 use ams_dmarc::report::external::{
     VERIFICATION_NAME_MAX, authorizes, needs_verification, verification_name,
@@ -164,6 +165,12 @@ fuzz_target!(|entree: Entree<'_>| {
             scope: SpfScope::MailFrom,
             result: SpfAuthResult::None,
         },
+        // Le commentaire d'un motif s'échappe comme le reste : il reçoit des
+        // octets arbitraires, ceux du sélecteur.
+        reason: entree.selector.map(|commentaire| OverrideReason {
+            kind: PolicyOverride::TrustedForwarder,
+            comment: Some(commentaire),
+        }),
     };
     let mut tampon = [0_u8; 8192];
     let Ok(mut rapport) = begin(&mut tampon, &metadata, &published) else {

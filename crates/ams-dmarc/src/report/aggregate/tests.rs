@@ -3,7 +3,8 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{
-    DkimAuth, DkimAuthResult, Metadata, Published, Row, SpfAuth, SpfAuthResult, SpfScope, begin,
+    DkimAuth, DkimAuthResult, Metadata, OverrideReason, PolicyOverride, Published, Row, SpfAuth,
+    SpfAuthResult, SpfScope, begin,
 };
 use crate::alignment::Alignment;
 use crate::record::Policy;
@@ -50,6 +51,7 @@ fn ligne() -> Row<'static> {
             scope: SpfScope::MailFrom,
             result: SpfAuthResult::Pass,
         },
+        reason: None,
     }
 }
 
@@ -307,6 +309,10 @@ fn ligne_complete<'a>(signatures: &'a [DkimAuth<'a>]) -> Row<'a> {
         envelope_from: Some(b"rebond.example.com"),
         envelope_to: Some(b"boite@receveur.test"),
         dkim_auth: signatures,
+        reason: Some(OverrideReason {
+            kind: PolicyOverride::TrustedForwarder,
+            comment: Some(b"arc=pass d=liste.example.org"),
+        }),
         ..ligne()
     }
 }
@@ -379,4 +385,78 @@ fn ce_qui_se_compose_se_montre() {
     assert!(!std::format!("{:?}", SpfScope::MailFrom).is_empty());
     assert_eq!(SpfScope::MailFrom, SpfScope::MailFrom);
     assert_ne!(SpfScope::MailFrom, SpfScope::Helo);
+}
+
+/// **UN `fail` RATTRAPÉ PAR UN TRANSFERT DE CONFIANCE SE DIT** (§7.2,
+/// `PolicyOverrideReason`) : le motif suit les deux verdicts dans
+/// `policy_evaluated`, son commentaire s'échappe, et une ligne sans motif n'en
+/// écrit aucun.
+#[test]
+fn un_rattrapage_se_dit_dans_policy_evaluated() {
+    let mut tampon = [0_u8; 4096];
+    let une = Row {
+        disposition: Policy::None,
+        dkim: Verdict::Fail,
+        spf: Verdict::Fail,
+        reason: Some(OverrideReason {
+            kind: PolicyOverride::TrustedForwarder,
+            comment: Some(b"arc=pass d=liste.example.org <i=1>"),
+        }),
+        ..ligne()
+    };
+    let texte = composer(&mut tampon, &metadonnees(), &politique(), &[une]).expect("composable");
+    assert!(
+        texte.contains(
+            "        <spf>fail</spf>\n        <reason>\n          <type>trusted_forwarder</type>\n          <comment>arc=pass d=liste.example.org &lt;i=1&gt;</comment>\n        </reason>\n      </policy_evaluated>\n"
+        ),
+        "{texte}"
+    );
+
+    // Sans commentaire, le motif seul.
+    let sans = Row {
+        reason: Some(OverrideReason {
+            kind: PolicyOverride::LocalPolicy,
+            comment: None,
+        }),
+        ..ligne()
+    };
+    let texte = composer(&mut tampon, &metadonnees(), &politique(), &[sans]).expect("composable");
+    assert!(
+        texte.contains("<type>local_policy</type>\n        </reason>"),
+        "{texte}"
+    );
+    assert!(!texte.contains("<comment>"), "{texte}");
+
+    // Sans motif, rien.
+    let texte =
+        composer(&mut tampon, &metadonnees(), &politique(), &[ligne()]).expect("composable");
+    assert!(!texte.contains("<reason>"), "{texte}");
+
+    // Un commentaire hors de l'ASCII imprimable fait refuser, comme le reste.
+    let fautive = Row {
+        reason: Some(OverrideReason {
+            kind: PolicyOverride::Other,
+            comment: Some(b"d=\xffexemple"),
+        }),
+        ..ligne()
+    };
+    assert_eq!(
+        composer(&mut tampon, &metadonnees(), &politique(), &[fautive]),
+        Err(Error::NotPrintable)
+    );
+}
+
+/// **LES SIX MOTIFS DU SCHÉMA**, écrits comme l'annexe C les nomme.
+#[test]
+fn les_six_motifs_s_ecrivent_comme_le_schema() {
+    for (motif, mot) in [
+        (PolicyOverride::Forwarded, "forwarded"),
+        (PolicyOverride::SampledOut, "sampled_out"),
+        (PolicyOverride::TrustedForwarder, "trusted_forwarder"),
+        (PolicyOverride::MailingList, "mailing_list"),
+        (PolicyOverride::LocalPolicy, "local_policy"),
+        (PolicyOverride::Other, "other"),
+    ] {
+        assert_eq!(motif.name(), mot.as_bytes());
+    }
 }

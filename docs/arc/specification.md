@@ -137,6 +137,25 @@ Passer outre veut dire : **rien n'est refusé ni mis en quarantaine**, le messag
 est remis en boîte de réception. Le rapport DMARC agrégé dit `none`, parce que
 c'est ce qui a été fait.
 
+**Depuis la 0.2.91 (Q-7)**, la ligne du rapport agrégé porte en plus le motif
+de §7.2 de RFC 7489, dans `policy_evaluated`, après les deux verdicts :
+
+```xml
+<disposition>none</disposition>
+<dkim>fail</dkim>
+<spf>fail</spf>
+<reason>
+  <type>trusted_forwarder</type>
+  <comment>arc=pass d=liste.example.org</comment>
+</reason>
+```
+
+Le domaine y lit que son `fail` n'a été ni refusé ni mis de côté, et par quel
+intermédiaire. Un message rattrapé fait sa propre ligne : il ne se compte pas
+avec un message remis pour une autre raison. **Tant que la liste de confiance
+est vide, aucune ligne ne porte de motif** : rien ne peut être rattrapé, et
+les rapports sont octet pour octet ceux de la 0.2.90.
+
 ### La liste de confiance
 
 `air-mail-admin config write … --arc-trusted-sealer <domaine>`, répétable,
@@ -173,6 +192,9 @@ n'aurait pas été honorée de toute façon.
 - `oldest-pass` (§5.2 étape 5) : non calculé.
 - Le motif `trusted_forwarder` du rapport agrégé (RFC 7489 §7.2,
   `PolicyOverrideType`) : non écrit (Q-7).
+
+  > **Écrit depuis la 0.2.91** (Q-7, ratifiée le 28.12.2026) : voir §4. La
+  > ligne ci-dessus décrit la 0.2.87 à 0.2.90.
 
 ## 7. Questions à ratifier
 
