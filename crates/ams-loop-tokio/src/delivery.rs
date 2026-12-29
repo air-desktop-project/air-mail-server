@@ -31,6 +31,29 @@ pub enum Origin<'a> {
     Submission(&'a [u8]),
 }
 
+/// Ce que l'authentification a établi de l'expéditeur d'un message reçu,
+/// pour les suites qu'un compte peut y donner — son répondeur d'absence, son
+/// renvoi.
+///
+/// # DEUX FAITS, ET AUCUN INDICE
+///
+/// Rien de ce qui est ici ne vient d'un en-tête que l'expéditeur écrit : ce
+/// sont des verdicts de SPF, de DKIM et de DMARC, rendus par la boucle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// Le chemin de retour est authentifié : SPF `pass` sur l'identité
+    /// `MAIL FROM`, une signature DKIM `pass` de son domaine ou d'un parent,
+    /// ou une soumission authentifiée.
+    ///
+    /// **C'EST À LUI QU'UN RÉPONDEUR ÉCRIT** (RFC 3834 §4). Répondre à un
+    /// chemin que rien n'authentifie, c'est écrire à quelqu'un dont un tiers a
+    /// emprunté l'adresse.
+    pub authenticated_return_path: bool,
+    /// DMARC a condamné le message (`fail`), et aucune chaîne ARC de confiance
+    /// ne l'a rattrapé.
+    pub dmarc_spoofed: bool,
+}
+
 /// Ce qui reçoit un message.
 ///
 /// # Elle est appelée depuis la tâche de connexion, et ne doit pas s'attarder
@@ -99,6 +122,18 @@ pub trait Delivery {
     /// ce qu'elle y écrit d'autre.
     fn trace(&mut self, entete: &[u8]) {
         let _ = entete;
+    }
+
+    /// Ce que l'authentification a établi de l'expéditeur (0.2.89).
+    ///
+    /// Appelée **une fois par transaction**, juste avant [`Delivery::trace`],
+    /// quand les verdicts sont connus. Une transaction où rien n'a été vérifié
+    /// la reçoit aussi, avec ce qu'elle établit : rien.
+    ///
+    /// **LE DÉFAUT L'OUBLIE** : une remise qui ne donne aucune suite n'en a que
+    /// faire.
+    fn provenance(&mut self, provenance: Provenance) {
+        let _ = provenance;
     }
 
     /// L'adresse sous laquelle le déposant écrit, si elle est la SIENNE.

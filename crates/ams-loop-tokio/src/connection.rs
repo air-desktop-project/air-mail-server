@@ -1199,6 +1199,21 @@ fn maintenant() -> u64 {
         .map_or(0, |ecoule| ecoule.as_secs())
 }
 
+/// Ce domaine est-il celui-là, ou l'un de ses sous-domaines ?
+///
+/// Sans casse, et sur une frontière d'étiquette : `example.org` ne relève pas
+/// de `ample.org`.
+fn releve_de(domaine: &str, parent: &str) -> bool {
+    let domaine = domaine.trim_end_matches('.');
+    let parent = parent.trim_end_matches('.');
+    if parent.is_empty() || domaine.len() < parent.len() {
+        return false;
+    }
+    let coupure = domaine.len().saturating_sub(parent.len());
+    let (devant, fin) = domaine.split_at_checked(coupure).unwrap_or_default();
+    fin.eq_ignore_ascii_case(parent) && (devant.is_empty() || devant.ends_with('.'))
+}
+
 /// Le verdict SPF, dans les mots de RFC 8601.
 fn resultat_spf(verdict: SpfVerdict) -> ams_mime::SpfResult {
     match verdict {
@@ -2001,6 +2016,34 @@ where
                 vue.domain,
             ))
         });
+    // ── CE QUI EST ÉTABLI DE L'EXPÉDITEUR, POUR LES SUITES (0.2.89) ────────
+    //
+    // Le répondeur écrit au chemin de retour : il doit savoir si quelque chose
+    // l'authentifie. SPF `pass` sur `MAIL FROM` l'authentifie directement ;
+    // une signature DKIM `pass` l'authentifie si son domaine est celui du
+    // chemin, ou l'un de ses parents ; une soumission authentifiée l'est par
+    // construction.
+    let domaine_du_retour = identite
+        .as_ref()
+        .filter(|vue| matches!(vue.scope, SpfIdentity::MailFrom))
+        .map(|vue| String::from_utf8_lossy(vue.domain).to_ascii_lowercase());
+    let spf_du_retour = matches!(
+        spf_vu,
+        Some((
+            ams_mime::SpfResult::Pass,
+            ams_mime::SpfIdentity::MailFrom,
+            _
+        ))
+    );
+    let dkim_du_retour = domaine_du_retour.as_deref().is_some_and(|retour| {
+        dkim_vus.iter().any(|(resultat, domaine, _)| {
+            matches!(resultat, ams_mime::DkimResult::Pass) && releve_de(retour, domaine)
+        })
+    });
+    delivery.provenance(crate::delivery::Provenance {
+        authenticated_return_path: soumission || spf_du_retour || dkim_du_retour,
+        dmarc_spoofed: !rattrape && matches!(dmarc_vu, Some((ams_mime::DmarcResult::Fail, _))),
+    });
     let mut trace = [0_u8; AUTHRES_MAX];
     let mut authentification = String::new();
     if let Ok(entete) = ams_mime::write_authres(
@@ -2203,7 +2246,7 @@ pub(crate) fn trouver_crlf(tampon: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, Service, Summary, Timeouts, serve_connection};
+    use super::{Outcome, Service, Summary, Timeouts, releve_de, serve_connection};
     use crate::connection::{DkimTally, DmarcTally};
     use crate::{Delivery, DeliveryFailure, Error, SharedGuard};
     use ams_guard::{Source, Thresholds};
@@ -3038,5 +3081,18 @@ mod tests {
                 compte: crate::journal::Compte::default(),
             }
         );
+    }
+
+    /// Un domaine relève de lui-même et de ses parents, sur une frontière
+    /// d'étiquette, sans casse.
+    #[test]
+    fn un_domaine_releve_de_ses_parents() {
+        assert!(releve_de("example.org", "example.org"));
+        assert!(releve_de("mail.example.org", "Example.ORG"));
+        assert!(releve_de("mail.example.org.", "example.org"));
+        assert!(!releve_de("example.org", "ample.org"));
+        assert!(!releve_de("example.org", "mail.example.org"));
+        assert!(!releve_de("example.org", ""));
+        assert!(!releve_de("é.org", "x.org"));
     }
 }
