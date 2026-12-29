@@ -663,7 +663,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/mailboxes/{mailbox}/messages</span><span class="portee">mail:write</span></div>
-  <p><strong>Files</strong> a message into the mailbox — a draft, a sent copy, an import. The body is a <strong>complete</strong> <code>message/rfc822</code> message, <strong>attachments included</strong> (1 MiB at most), and the <code>201</code> response carries the UID obtained: <code>{"uid": 1792}</code>.</p>
+  <p><strong>Files</strong> a message into the mailbox — a draft, a sent copy, an import. The body is a <strong>complete</strong> <code>message/rfc822</code> message, <strong>attachments included</strong> (1 MiB at most), and the <code>201</code> response carries the UID obtained and the <code>uidValidity</code> under which it holds, like <code>APPENDUID</code> in IMAP: <code>{"uid": 1792, "uidValidity": 1756900000}</code>. A client that then acts under <code>?uidValidity=</code> does not need to read the mailbox again to learn it (0.2.91; up to 0.2.90, <code>{"uid"}</code> alone).</p>
   <pre><code>POST /v1/mailboxes/Drafts/messages?flags=%5CSeen,%5CDraft&amp;received=1787994511
 content-type: message/rfc822</code></pre>
   <p>Since 0.2.90 the deposit keeps what IMAP's <code>APPEND</code> keeps: <code>flags</code> sets its flags, under their IMAP names separated by commas — the backslash is written <code>%5C</code>, <code>$</code> and the comma may be (<code>%24</code>, <code>%2C</code>); an unknown or repeated name returns <code>400</code>. <code>received</code> sets the arrival date, in seconds since the epoch (up to 9999-12-31). Without them, the message arrives with no flag, at the time of the deposit. Before 0.2.90, attachments went through a draft, and the deposit took neither flags nor date.</p>
@@ -840,7 +840,7 @@ The message body.
 
 4. POST   /v1/drafts/{id}/send                → 200 { "delivered": 2 }
    or
-   POST   /v1/drafts/{id}/store               { "mailbox": "Drafts" }  → 201 { "uid": 57 }</code></pre>
+   POST   /v1/drafts/{id}/store               { "mailbox": "Drafts" }  → 201 { "uid": 57, "uidValidity": … }</code></pre>
   <div class="note">
     <span class="etiquette">Resumable chunks</span>
     <p>Each chunk is written to the server's disk; once they cover the attachment end to end, it is assembled into a single file. <strong>A chunk resent identically replaces its own</strong>: after a network cut, read the draft back (<code>GET /v1/drafts/{id}</code> says what was received) and resend what is missing. A chunk that overlaps another without matching it returns <code>409</code>, as does a send while an attachment is incomplete. Each attachment's size is judged when it is declared: if the composed message would exceed the message size, <code>413</code> before the first byte.</p>

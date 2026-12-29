@@ -207,7 +207,23 @@ const MESSAGE: [Champ; 8] = {
 };
 
 /// Les schémas publiés, chacun une fois.
-pub const SCHEMAS: [Schema; 14] = [
+pub const SCHEMAS: [Schema; 15] = [
+    Schema {
+        nom: "MessageRange",
+        description: "Un message qu'on vient de ranger : son UID, et l'`UIDVALIDITY` sous lequel il vaut (0.2.91).",
+        champs: &[
+            ferme!(
+                "uid",
+                Forme::Entier,
+                "Son UID dans la boîte (§2.3.1.1 de RFC 9051).",
+            ),
+            ferme!(
+                "uidValidity",
+                Forme::Entier,
+                "Sous quel `UIDVALIDITY` cet UID vaut, comme `APPENDUID` en IMAP.",
+            ),
+        ],
+    },
     Schema {
         nom: "ListeDeBoites",
         description: "Les boîtes du compte qu'une requête peut désigner.",
@@ -542,6 +558,20 @@ pub fn schema(nom: &str) -> Option<&'static Schema> {
 /// Ce que cette opération rend quand elle réussit, **si la table le publie**.
 #[must_use]
 pub fn succes(resource: Resource<'_>, method: Method) -> Option<Succes> {
+    // **LE DÉPÔT DIT CE QU'IL A RANGÉ**, et sous quelle génération (0.2.91).
+    if matches!(
+        (resource, method),
+        (Resource::Messages { .. }, Method::Post)
+    ) {
+        return Some(Succes {
+            codes: &[(
+                201,
+                "Le message est rangé : son UID et l'`uidValidity` de la boîte.",
+            )],
+            media: crate::JSON_MEDIA_TYPE,
+            schema: Some("MessageRange"),
+        });
+    }
     if !matches!(method, Method::Get) {
         return None;
     }

@@ -4918,7 +4918,9 @@ fn un_gros_message_arrive_entier_en_http2() {
     );
     let uid = corps
         .trim_start_matches("{\"uid\":")
-        .trim_end_matches('}')
+        .split(',')
+        .next()
+        .unwrap_or_default()
         .to_string();
     // On relit PAR TRANCHES : au-delà de 64 Kio, la relecture brute exige
     // `Range` (§14) — c'est voulu, et c'est ce que ferait un client.
@@ -5121,7 +5123,9 @@ fn un_message_avec_piece_jointe_passe_par_un_brouillon() {
     assert_eq!(code, "201", "{corps} — {}", serveur.journal());
     let uid = corps
         .trim_start_matches("{\"uid\":")
-        .trim_end_matches('}')
+        .split(',')
+        .next()
+        .unwrap_or_default()
         .to_string();
     let mut relu: Vec<u8> = Vec::new();
     loop {

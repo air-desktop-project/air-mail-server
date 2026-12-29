@@ -667,7 +667,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/mailboxes/{boite}/messages</span><span class="portee">mail:write</span></div>
-  <p><strong>Range</strong> un message dans la boîte — un brouillon, une copie d'envoi, un import. Le corps est un message <code>message/rfc822</code> <strong>entier, pièces jointes comprises</strong> (1 Mio au plus), et la réponse <code>201</code> porte l'UID obtenu : <code>{"uid": 1792}</code>.</p>
+  <p><strong>Range</strong> un message dans la boîte — un brouillon, une copie d'envoi, un import. Le corps est un message <code>message/rfc822</code> <strong>entier, pièces jointes comprises</strong> (1 Mio au plus), et la réponse <code>201</code> porte l'UID obtenu et l'<code>uidValidity</code> sous lequel il vaut, comme <code>APPENDUID</code> en IMAP : <code>{"uid": 1792, "uidValidity": 1756900000}</code>. Un client qui agit ensuite sous <code>?uidValidity=</code> n'a pas à relire la boîte pour l'apprendre (0.2.91 ; jusqu'à la 0.2.90, <code>{"uid"}</code> seul).</p>
   <pre><code>POST /v1/mailboxes/Brouillons/messages?flags=%5CSeen,%5CDraft&amp;received=1787994511
 content-type: message/rfc822</code></pre>
   <p>Depuis la 0.2.90, le dépôt garde ce que l'<code>APPEND</code> d'IMAP garde : <code>flags</code> pose ses drapeaux, sous leurs noms d'IMAP séparés par des virgules — la barre oblique inverse s'écrit <code>%5C</code>, <code>$</code> et la virgule peuvent l'être (<code>%24</code>, <code>%2C</code>) ; un nom inconnu ou répété rend <code>400</code>. <code>received</code> pose la date d'arrivée, en secondes depuis l'époque (jusqu'au 31.12.9999). Sans eux, le message arrive sans drapeau, à l'heure du dépôt. Avant la 0.2.90, le dépôt passait par un brouillon pour les pièces jointes, et ne prenait ni drapeaux ni date.</p>
@@ -844,7 +844,7 @@ Le corps du message.
 
 4. POST   /v1/drafts/{id}/send                → 200 { "delivered": 2 }
    ou
-   POST   /v1/drafts/{id}/store               { "mailbox": "Brouillons" }  → 201 { "uid": 57 }</code></pre>
+   POST   /v1/drafts/{id}/store               { "mailbox": "Brouillons" }  → 201 { "uid": 57, "uidValidity": … }</code></pre>
   <div class="note">
     <span class="etiquette">Des morceaux qu'on peut reprendre</span>
     <p>Chaque morceau s'écrit sur le disque du serveur ; quand ils couvrent la pièce de bout en bout, elle est rassemblée en un seul fichier. <strong>Un morceau renvoyé à l'identique remplace le sien</strong> : après une coupure, relisez le brouillon (<code>GET /v1/drafts/{id}</code> dit ce qui est reçu) et renvoyez ce qui manque. Un morceau qui en chevauche un autre sans l'égaler rend <code>409</code>, comme un envoi dont une pièce est incomplète. La taille de chaque pièce se juge à sa déclaration : si le message composé dépasserait la taille d'un message, <code>413</code> avant le premier octet.</p>

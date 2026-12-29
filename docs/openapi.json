@@ -3178,8 +3178,15 @@
             }
           },
         "responses": {
-          "2XX": {
-            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          "201": {
+            "description": "Le message est rangé : son UID et l'`uidValidity` de la boîte.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageRange"
+                }
+              }
+            }
           },
           "400": {
           "$ref": "#/components/responses/Probleme"
@@ -8817,6 +8824,27 @@
           501,
           503
         ]
+          }
+        }
+      },
+      "MessageRange": {
+        "type": "object",
+        "description": "Un message qu'on vient de ranger : son UID, et l'`UIDVALIDITY` sous lequel il vaut (0.2.91).",
+        "required": [
+          "uid",
+          "uidValidity"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "uid": {
+            "description": "Son UID dans la boîte (§2.3.1.1 de RFC 9051).",
+            "type": "integer",
+            "minimum": 0
+          },
+          "uidValidity": {
+            "description": "Sous quel `UIDVALIDITY` cet UID vaut, comme `APPENDUID` en IMAP.",
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

@@ -2755,6 +2755,9 @@ impl ApiMaildir {
             Ok(pret) => pret,
             Err(faute) => return faute_de_brouillon(faute, sortie),
         };
+        let Some(uid_validity) = self.generation(compte, boite) else {
+            return absente(sortie);
+        };
         let Some(mut depot) = self.boites.append(compte.as_bytes(), boite.as_bytes()) else {
             return absente(sortie);
         };
@@ -2769,7 +2772,7 @@ impl ApiMaildir {
             return notre_faute();
         };
         let _ = brouillons.supprimer(compte, id, maintenant);
-        cree(render::write_uid_cree(uid, sortie))
+        cree(render::write_uid_cree(uid, uid_validity, sortie))
     }
 
     /// Une remise comme celle de `/v1/submissions` : file, domaines, DKIM.
@@ -3135,6 +3138,15 @@ impl ApiMaildir {
         if ams_mime::Message::parse(corps, &bornes).is_err() {
             return refus_de_depot(sortie);
         }
+        // **LA GÉNÉRATION SE LIT AVANT LE DÉPÔT**, comme IMAP la dit dans
+        // `APPENDUID` : une fois le message rangé, plus rien ne doit pouvoir
+        // faire échouer la réponse — un client qui lirait une faute
+        // déposerait une seconde fois. Une boîte recréée entre les deux
+        // donnerait une génération périmée, que `?uidValidity=` refuse : le
+        // client relit, rien n'est touché.
+        let Some(uid_validity) = self.generation(compte, nom) else {
+            return absente(sortie);
+        };
         let Some(mut depot) = self.boites.append(compte.as_bytes(), nom.as_bytes()) else {
             return absente(sortie);
         };
@@ -3150,7 +3162,15 @@ impl ApiMaildir {
         let Some(uid) = depot.commit(drapeaux, query.received) else {
             return notre_faute();
         };
-        cree(render::write_uid_cree(uid, sortie))
+        cree(render::write_uid_cree(uid, uid_validity, sortie))
+    }
+
+    /// L'`UIDVALIDITY` d'une boîte, ou `None` si elle n'existe pas.
+    fn generation(&self, compte: &str, nom: &str) -> Option<u32> {
+        use ams_session::imap::Mailbox as _;
+        self.boites
+            .open(compte.as_bytes(), nom.as_bytes())
+            .map(|boite| boite.uid_validity())
     }
 
     /// Retrouve le rang d'un message d'après son UID.
@@ -6078,7 +6098,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{corps}");
         corps
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID")
     }
@@ -6106,6 +6128,34 @@ mod ecritures {
         let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
         assert_eq!(boite.exists(), 1, "le message doit être dans la boîte");
         assert_eq!(u64::from(boite.info(1).expect("présent").uid), uid);
+    }
+
+    /// **LE DÉPÔT DIT SOUS QUEL `uidValidity` SON UID VAUT** (0.2.91), comme
+    /// `APPENDUID` en IMAP : un client qui agit ensuite sous `?uidValidity=`
+    /// n'a pas à relire la boîte pour l'apprendre. Et le corps suit le schéma
+    /// publié.
+    #[test]
+    fn un_depot_rend_son_uid_et_l_uidvalidity_de_la_boite() {
+        let temporaire = Ephemere::neuf();
+        let (boites, api) = api(&temporaire.0);
+        let (status, corps) = servir(
+            &api,
+            Resource::Messages { boite: "INBOX" },
+            Method::Post,
+            b"From: marie@exemple.test\r\nSubject: range\r\n\r\nLe corps.\r\n",
+        );
+        assert_eq!(status, StatusCode::CREATED, "{corps}");
+        assert_eq!(conforme(&corps, "MessageRange"), Ok(()), "{corps}");
+        assert_eq!(
+            nombre(&corps, "uidValidity"),
+            Some(u64::from(validite(&boites, b"INBOX"))),
+            "{corps}"
+        );
+        let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
+        assert_eq!(
+            nombre(&corps, "uid"),
+            Some(u64::from(boite.info(1).expect("présent").uid))
+        );
     }
 
     /// **CE QU'ON NE SAIT PAS RELIRE NE SE RANGE PAS.** Une boîte qui porterait
@@ -6234,7 +6284,9 @@ mod ecritures {
             assert_eq!(status, StatusCode::CREATED, "{corps}");
             let uid: u32 = corps
                 .trim_start_matches("{\"uid\":")
-                .trim_end_matches('}')
+                .split(',')
+                .next()
+                .unwrap_or_default()
                 .parse()
                 .expect("un UID");
             uids.push(uid);
@@ -6901,7 +6953,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{corps}");
         let uid: u64 = corps
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID");
         for (methode, demande) in [
@@ -6968,7 +7022,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{corps}");
         let uid: u64 = corps
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID");
         let (status, corps) = servir(
@@ -8188,7 +8244,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{rendu}");
         let neuf: u64 = rendu
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID");
         let (status, rendu) = servir_avec(

@@ -2591,13 +2591,21 @@ mod tests;
 /// relire la boîte entière pour retrouver ce qu'il venait d'y mettre — et à le
 /// deviner, si deux messages sont arrivés entre-temps.
 ///
+/// # ET SOUS QUEL `UIDVALIDITY` IL VAUT (0.2.91)
+///
+/// Un UID seul ne désigne rien : il ne vaut que sous la génération de sa boîte
+/// (§2.3.1.1 de RFC 9051), comme `APPENDUID` le dit en IMAP (§6.3.12). Le
+/// client qui le retient pour agir ensuite — `?uidValidity=` — n'a pas à relire
+/// la boîte pour l'apprendre.
+///
 /// # Errors
 ///
 /// [`Reason::BufferTooSmall`] si `sortie` ne suffit pas.
-pub fn write_uid_cree(uid: u32, sortie: &mut [u8]) -> Result<&[u8], Error> {
+pub fn write_uid_cree(uid: u32, uid_validity: u32, sortie: &mut [u8]) -> Result<&[u8], Error> {
     let mut json = Json::new(sortie);
     json.begin_object()?;
     json.field_u64("uid", u64::from(uid))?;
+    json.field_u64("uidValidity", u64::from(uid_validity))?;
     json.end_object()?;
     json.finish()
 }
