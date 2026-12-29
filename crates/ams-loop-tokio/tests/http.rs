@@ -36,6 +36,17 @@ const PREAMBULE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Les heures que l'admission a reçues pour le compte `horloge`.
 static HEURES_VUES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
+/// Un mébioctet dont chaque octet dépend de son rang : un morceau perdu,
+/// doublé ou déplacé se voit à la comparaison.
+fn gros_corps() -> &'static [u8] {
+    static CORPS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        (0_u32..1 << 20)
+            .map(|rang| u8::try_from(rang.wrapping_mul(31) % 251).unwrap_or_default())
+            .collect()
+    });
+    CORPS.as_slice()
+}
+
 /// Ce que l'API d'essai sait servir.
 struct ApiEssai;
 
@@ -48,6 +59,17 @@ impl Api for ApiEssai {
         _appel: ams_loop_tokio::http::Appel<'_>,
         sortie: &'o mut [u8],
     ) -> Served<'o> {
+        // **LE COMPTE `gros` REÇOIT UN MÉBIOCTET**, quelle que soit la
+        // ressource : c'est ce qui éprouve une réponse seize fois plus grande
+        // que la fenêtre initiale d'HTTP/2.
+        if account == "gros" {
+            return Served {
+                status: StatusCode::OK,
+                media: "application/octet-stream",
+                body: gros_corps(),
+                ..Served::default()
+            };
+        }
         let mut json = ams_api::Json::new(sortie);
         let ecrit = (|| {
             json.begin_object()?;
@@ -121,7 +143,7 @@ impl Api for ApiEssai {
         password: &[u8],
         _source: ams_guard::Source,
     ) -> Option<(String, Scope)> {
-        (matches!(login, "marc" | "horloge") && password == b"secret").then(|| {
+        (matches!(login, "marc" | "horloge" | "gros") && password == b"secret").then(|| {
             let portee = Scope::one(Area::Mail, Rights::Read).with(Area::Observe, Rights::Read);
             (String::from(login), portee)
         })
@@ -1006,6 +1028,544 @@ async fn chaque_famille_de_reponse_porte_son_type_sur_le_fil() {
         "une réponse sans corps n'annonce pas de type : {:?}",
         vide.champs
     );
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
+
+// ── LES GRANDES RÉPONSES ET LE CONTRÔLE DE FLUX (0.2.91) ────────────────────
+//
+// Une réponse plus grande que la fenêtre initiale (65 535 octets, §6.9.2) ne
+// part entière que si le serveur lit les `WINDOW_UPDATE` du client pendant
+// qu'il l'émet. Les essais qui suivent éprouvent les trois manières qu'a un
+// client de rouvrir : au fil des cadres, tard et d'un coup, ou en ouvrant un
+// second flux et en annulant le premier pendant que la fenêtre est fermée.
+
+/// Le document OpenAPI que l'écoute sert : quelque trois cents kilooctets.
+const OPENAPI: &[u8] = include_bytes!("../../../docs/openapi.json");
+
+/// `REFUSED_STREAM` (§7).
+const REFUSED_STREAM: u32 = 0x7;
+
+/// Un `WINDOW_UPDATE` de `octets` pour le flux `id` (zéro : la connexion).
+fn credit(id: u32, octets: u32) -> Vec<u8> {
+    let mut cadre = entete(4, 0x08, 0x00, id);
+    cadre.extend_from_slice(&octets.to_be_bytes());
+    cadre
+}
+
+/// Ce qu'un client d'essai a vu passer sur une connexion.
+#[derive(Debug, Default)]
+struct Vu {
+    /// Le statut de la réponse du flux suivi.
+    statut: Option<u16>,
+    /// Son corps, `DATA` mis bout à bout.
+    corps: Vec<u8>,
+    /// `END_STREAM` est-il arrivé sur ce flux ?
+    fini: bool,
+    /// Les `RST_STREAM` reçus : flux et code.
+    annulations: Vec<(u32, u32)>,
+    /// Les acquittements de `PING` reçus.
+    pings: usize,
+}
+
+/// Ouvre une connexion TLS `h2` vers l'écoute d'essai.
+async fn connecter(
+    adresse: std::net::SocketAddr,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let connecteur = tokio_rustls::TlsConnector::from(client_tls(&[b"h2"]));
+    let brut = tokio::net::TcpStream::connect(adresse)
+        .await
+        .expect("connexion");
+    let nom = rustls::pki_types::ServerName::try_from("localhost").expect("un nom");
+    connecteur
+        .connect(nom, brut)
+        .await
+        .expect("poignée de main")
+}
+
+/// Lit des cadres en suivant le flux `id`, jusqu'à ce que `assez` dise oui ou
+/// que `delai` passe. Rend `true` si `assez` a dit oui.
+///
+/// Avec `rouvrir`, chaque `DATA` reçu rend aussitôt son crédit, à la
+/// connexion ET au flux : c'est ce que fait un client ordinaire qui consomme à
+/// mesure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "un banc d'essai : chaque argument est un réglage que l'essai choisit"
+)]
+async fn lire_jusqu_a<S>(
+    flux: &mut S,
+    tampon: &mut Vec<u8>,
+    decodeur: &mut ams_proto_h2::hpack::Decoder,
+    id: u32,
+    rouvrir: bool,
+    vu: &mut Vu,
+    assez: impl Fn(&Vu) -> bool,
+    delai: std::time::Duration,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let echeance = tokio::time::Instant::now()
+        .checked_add(delai)
+        .expect("une échéance représentable");
+    let mut morceau = [0_u8; 16_384];
+    loop {
+        while let Some(tete) = tampon.get(..9) {
+            let longueur = usize::from(tete[0])
+                .saturating_mul(65_536)
+                .saturating_add(usize::from(tete[1]).saturating_mul(256))
+                .saturating_add(usize::from(tete[2]));
+            let (sorte, drapeaux) = (tete[3], tete[4]);
+            let flux_du_cadre =
+                u32::from_be_bytes([tete[5], tete[6], tete[7], tete[8]]) & 0x7fff_ffff;
+            let fin = longueur.saturating_add(9);
+            if tampon.len() < fin {
+                break;
+            }
+            let charge: Vec<u8> = tampon.drain(..fin).skip(9).collect();
+            match sorte {
+                0x01 => {
+                    // TOUT bloc se décode : la table HPACK est celle de la
+                    // connexion.
+                    decodeur.begin_block();
+                    let mut lu = 0_usize;
+                    let mut place = [0_u8; 4096];
+                    while let Some(decode) = decodeur
+                        .next(charge.get(lu..).unwrap_or_default(), &mut place)
+                        .expect("un bloc HPACK lisible")
+                    {
+                        if flux_du_cadre == id && decode.field.name == b":status" {
+                            vu.statut = std::str::from_utf8(decode.field.value)
+                                .ok()
+                                .and_then(|texte| texte.parse().ok());
+                        }
+                        lu = lu.saturating_add(decode.read);
+                    }
+                    if flux_du_cadre == id && drapeaux & 0x01 != 0 {
+                        vu.fini = true;
+                    }
+                }
+                0x00 => {
+                    if flux_du_cadre == id {
+                        vu.corps.extend_from_slice(&charge);
+                        if drapeaux & 0x01 != 0 {
+                            vu.fini = true;
+                        }
+                    }
+                    if rouvrir && !charge.is_empty() {
+                        let n = u32::try_from(charge.len()).expect("un cadre court");
+                        let mut rendu = credit(0, n);
+                        if drapeaux & 0x01 == 0 {
+                            rendu.extend_from_slice(&credit(flux_du_cadre, n));
+                        }
+                        flux.write_all(&rendu).await.expect("écriture");
+                    }
+                }
+                0x03 => {
+                    let code = charge
+                        .get(..4)
+                        .map(|mot| u32::from_be_bytes([mot[0], mot[1], mot[2], mot[3]]))
+                        .unwrap_or_default();
+                    vu.annulations.push((flux_du_cadre, code));
+                }
+                0x06 if drapeaux & 0x01 != 0 => vu.pings = vu.pings.saturating_add(1),
+                // `SETTINGS`, `WINDOW_UPDATE`, `GOAWAY`… : rien à suivre ici.
+                _ => {}
+            }
+            if assez(vu) {
+                return true;
+            }
+        }
+        let reste = echeance.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Ok(lus)) = tokio::time::timeout(reste, flux.read(&mut morceau)).await else {
+            return false;
+        };
+        if lus == 0 {
+            return false;
+        }
+        tampon.extend_from_slice(&morceau[..lus]);
+    }
+}
+
+/// Ouvre une session pour `login` sur le flux `id`, et rend le jeton.
+async fn ouvrir_une_session<S>(
+    flux: &mut S,
+    tampon: &mut Vec<u8>,
+    decodeur: &mut ams_proto_h2::hpack::Decoder,
+    login: &str,
+    id: u32,
+) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let corps = format!(r#"{{"login":"{login}","password":"secret"}}"#);
+    flux.write_all(&requete(id, b"POST", b"/v1/tokens", None, corps.as_bytes()))
+        .await
+        .expect("écriture");
+    let emis = lire_une_reponse(flux, tampon, decodeur)
+        .await
+        .expect("une réponse");
+    assert_eq!(emis.statut, 201);
+    let texte = String::from_utf8(emis.corps).expect("de l'UTF-8");
+    let debut = texte.find(':').expect("un premier champ").saturating_add(2);
+    let fin = texte
+        .get(debut..)
+        .and_then(|reste| reste.find('"'))
+        .expect("une fin de chaîne")
+        .saturating_add(debut);
+    texte[debut..fin].to_string()
+}
+
+/// Le préambule et des réglages vides : la fenêtre initiale du protocole.
+fn preambule() -> Vec<u8> {
+    let mut sortie = Vec::from(PREAMBULE);
+    sortie.extend_from_slice(&entete(0, 0x04, 0x00, 0));
+    sortie
+}
+
+/// Monte une écoute avec un certificat neuf ; `None` si `openssl` manque.
+async fn monter(
+    nom: &str,
+) -> Option<(
+    std::path::PathBuf,
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let repertoire = std::env::temp_dir().join(format!("ams-http-{nom}-{}", std::process::id()));
+    std::fs::create_dir_all(&repertoire).expect("répertoire temporaire");
+    let Some((cert, cle)) = certificat_pem(&repertoire) else {
+        let _ = std::fs::remove_dir_all(&repertoire);
+        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer de certificat.");
+        return None;
+    };
+    let (adresse, arret, tache) = ecoute(&cert, &cle).await;
+    Some((repertoire, adresse, arret, tache))
+}
+
+/// Le délai au-delà duquel un essai conclut que rien ne viendra plus.
+const DELAI: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// **LE DOCUMENT OPENAPI PART ENTIER**, à un client qui garde la fenêtre
+/// initiale et rouvre à mesure qu'il lit — ce que fait `curl`.
+#[tokio::test]
+async fn le_document_openapi_part_entier_au_fil_des_credits() {
+    let Some((repertoire, adresse, arret, tache)) = monter("openapi-entier").await else {
+        return;
+    };
+    let mut flux = connecter(adresse).await;
+    let (mut tampon, mut decodeur) = (Vec::new(), ams_proto_h2::hpack::Decoder::new());
+    let mut sortie = preambule();
+    sortie.extend_from_slice(&requete(1, b"GET", b"/v1/openapi.json", None, &[]));
+    flux.write_all(&sortie).await.expect("écriture");
+
+    let mut vu = Vu::default();
+    let fini = lire_jusqu_a(
+        &mut flux,
+        &mut tampon,
+        &mut decodeur,
+        1,
+        true,
+        &mut vu,
+        |vu| vu.fini,
+        DELAI,
+    )
+    .await;
+    assert!(
+        fini,
+        "la réponse doit finir : {} octets reçus",
+        vu.corps.len()
+    );
+    assert_eq!(vu.statut, Some(200));
+    assert!(OPENAPI.len() > 4 * 65_535, "le document dépasse la fenêtre");
+    assert_eq!(vu.corps.len(), OPENAPI.len());
+    assert!(vu.corps == OPENAPI, "le document doit arriver intact");
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
+
+/// **UN MÉBIOCTET, À UN CLIENT QUI NE ROUVRE QUE TARD.**
+///
+/// Le serveur doit s'arrêter EXACTEMENT à la fenêtre initiale — ni un octet de
+/// plus, ce serait une faute de contrôle de flux, ni un de moins — puis
+/// reprendre quand le crédit arrive, et finir le corps intact.
+#[tokio::test]
+async fn un_mebioctet_attend_le_credit_puis_part_entier() {
+    let Some((repertoire, adresse, arret, tache)) = monter("mebioctet").await else {
+        return;
+    };
+    let mut flux = connecter(adresse).await;
+    let (mut tampon, mut decodeur) = (Vec::new(), ams_proto_h2::hpack::Decoder::new());
+    flux.write_all(&preambule()).await.expect("écriture");
+    let jeton = ouvrir_une_session(&mut flux, &mut tampon, &mut decodeur, "gros", 1).await;
+    flux.write_all(&requete(3, b"GET", b"/v1/health", Some(&jeton), &[]))
+        .await
+        .expect("écriture");
+
+    // La fenêtre de connexion a déjà servi au jeton : on la mesure, plutôt que
+    // de la supposer.
+    let mut vu = Vu::default();
+    let plein = lire_jusqu_a(
+        &mut flux,
+        &mut tampon,
+        &mut decodeur,
+        3,
+        false,
+        &mut vu,
+        |vu| vu.corps.len() >= 60_000,
+        DELAI,
+    )
+    .await;
+    assert!(plein, "la fenêtre initiale doit être servie");
+    // Rien ne doit venir au-delà de la fenêtre.
+    let deborde = lire_jusqu_a(
+        &mut flux,
+        &mut tampon,
+        &mut decodeur,
+        3,
+        false,
+        &mut vu,
+        |vu| vu.corps.len() > 65_535,
+        std::time::Duration::from_millis(500),
+    )
+    .await;
+    assert!(!deborde, "le serveur ne doit pas dépasser la fenêtre");
+    assert!(!vu.fini);
+    let avant = vu.corps.len();
+
+    // Le crédit, d'un coup, pour la connexion et le flux.
+    let mut rendu = credit(0, 4 << 20);
+    rendu.extend_from_slice(&credit(3, 4 << 20));
+    flux.write_all(&rendu).await.expect("écriture");
+    let fini = lire_jusqu_a(
+        &mut flux,
+        &mut tampon,
+        &mut decodeur,
+        3,
+        false,
+        &mut vu,
+        |vu| vu.fini,
+        DELAI,
+    )
+    .await;
+    assert!(
+        fini,
+        "la réponse doit finir : {} octets reçus",
+        vu.corps.len()
+    );
+    assert!(avant <= 65_535);
+    assert_eq!(vu.statut, Some(200));
+    assert!(vu.corps == gros_corps(), "le mébioctet doit arriver intact");
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
+
+/// **UN SECOND FLUX PENDANT UNE RÉPONSE BLOQUÉE EST REFUSÉ, ET LA RÉPONSE
+/// FINIT.**
+///
+/// Nos réglages n'admettent qu'un flux à la fois. Un client qui en ouvre un
+/// second pendant que le premier attend son crédit reçoit `REFUSED_STREAM`
+/// pour celui-là, un `PING` est acquitté pendant l'attente, et la première
+/// réponse finit intacte dès que la fenêtre rouvre. Le flux refusé, réémis
+/// ensuite, est servi : la connexion n'a rien perdu, table HPACK comprise.
+#[tokio::test]
+async fn un_second_flux_pendant_une_reponse_est_refuse_puis_servi() {
+    let Some((repertoire, adresse, arret, tache)) = monter("concurrents").await else {
+        return;
+    };
+    let mut flux = connecter(adresse).await;
+    let (mut tampon, mut decodeur) = (Vec::new(), ams_proto_h2::hpack::Decoder::new());
+    flux.write_all(&preambule()).await.expect("écriture");
+    let jeton = ouvrir_une_session(&mut flux, &mut tampon, &mut decodeur, "gros", 1).await;
+    flux.write_all(&requete(3, b"GET", b"/v1/health", Some(&jeton), &[]))
+        .await
+        .expect("écriture");
+    let mut vu = Vu::default();
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            3,
+            false,
+            &mut vu,
+            |vu| vu.corps.len() >= 60_000,
+            DELAI,
+        )
+        .await
+    );
+
+    // Un second flux, et un `PING`, pendant que la fenêtre est fermée.
+    let mut sortie = requete(5, b"GET", b"/v1/openapi.json", None, &[]);
+    sortie.extend_from_slice(&entete(8, 0x06, 0x00, 0));
+    sortie.extend_from_slice(b"mesure!!");
+    flux.write_all(&sortie).await.expect("écriture");
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            3,
+            false,
+            &mut vu,
+            |vu| vu.pings >= 1 && !vu.annulations.is_empty(),
+            DELAI,
+        )
+        .await,
+        "le PING doit être acquitté et le second flux refusé : {vu:?}"
+    );
+    assert_eq!(vu.annulations, [(5, REFUSED_STREAM)]);
+
+    // La première réponse finit, au fil des crédits.
+    let mut rendu = credit(0, 65_535);
+    rendu.extend_from_slice(&credit(3, 65_535));
+    flux.write_all(&rendu).await.expect("écriture");
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            3,
+            true,
+            &mut vu,
+            |vu| vu.fini,
+            DELAI,
+        )
+        .await,
+        "la première réponse doit finir : {} octets",
+        vu.corps.len()
+    );
+    assert!(vu.corps == gros_corps(), "le mébioctet doit arriver intact");
+
+    // Le flux refusé, réémis, est servi entier.
+    flux.write_all(&requete(7, b"GET", b"/v1/openapi.json", None, &[]))
+        .await
+        .expect("écriture");
+    let mut suivant = Vu::default();
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            7,
+            true,
+            &mut suivant,
+            |vu| vu.fini,
+            DELAI,
+        )
+        .await
+    );
+    assert_eq!(suivant.statut, Some(200));
+    assert!(suivant.corps == OPENAPI);
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
+
+/// **UN FLUX ANNULÉ PENDANT QU'IL ATTEND SON CRÉDIT LAISSE LA CONNEXION
+/// SERVIR.**
+#[tokio::test]
+async fn un_flux_annule_pendant_l_attente_laisse_la_connexion_servir() {
+    let Some((repertoire, adresse, arret, tache)) = monter("annule").await else {
+        return;
+    };
+    let mut flux = connecter(adresse).await;
+    let (mut tampon, mut decodeur) = (Vec::new(), ams_proto_h2::hpack::Decoder::new());
+    flux.write_all(&preambule()).await.expect("écriture");
+    let jeton = ouvrir_une_session(&mut flux, &mut tampon, &mut decodeur, "gros", 1).await;
+    flux.write_all(&requete(3, b"GET", b"/v1/health", Some(&jeton), &[]))
+        .await
+        .expect("écriture");
+    let mut vu = Vu::default();
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            3,
+            false,
+            &mut vu,
+            |vu| vu.corps.len() >= 60_000,
+            DELAI,
+        )
+        .await
+    );
+
+    // `RST_STREAM` (CANCEL), puis le crédit de connexion consommé par le flux
+    // annulé, puis une nouvelle requête.
+    let mut sortie = entete(4, 0x03, 0x00, 3);
+    sortie.extend_from_slice(&0x8_u32.to_be_bytes());
+    sortie.extend_from_slice(&credit(0, 4 << 20));
+    sortie.extend_from_slice(&requete(5, b"GET", b"/v1/openapi.json", None, &[]));
+    flux.write_all(&sortie).await.expect("écriture");
+    let mut suivant = Vu::default();
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            5,
+            true,
+            &mut suivant,
+            |vu| vu.fini,
+            DELAI,
+        )
+        .await,
+        "la requête suivante doit être servie : {} octets",
+        suivant.corps.len()
+    );
+    assert_eq!(suivant.statut, Some(200));
+    assert!(suivant.corps == OPENAPI);
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
+
+/// **UN VRAI CLIENT TIERS** : `curl --http2` lit le document OpenAPI entier.
+///
+/// Sauté si `curl` manque ou ne parle pas HTTP/2.
+#[tokio::test]
+async fn curl_lit_le_document_openapi_entier_en_http2() {
+    let parle_h2 = Command::new("curl")
+        .arg("--version")
+        .output()
+        .ok()
+        .is_some_and(|sortie| String::from_utf8_lossy(&sortie.stdout).contains("HTTP2"));
+    if !parle_h2 {
+        eprintln!("SAUTÉ : pas de `curl` qui parle HTTP/2.");
+        return;
+    }
+    let Some((repertoire, adresse, arret, tache)) = monter("curl").await else {
+        return;
+    };
+    let url = format!("https://localhost:{}/v1/openapi.json", adresse.port());
+    let resolu = format!("localhost:{}:127.0.0.1", adresse.port());
+    let sortie = tokio::task::spawn_blocking(move || {
+        Command::new("curl")
+            .args(["--http2", "-sS", "-k", "--max-time", "30", "--resolve"])
+            .arg(resolu)
+            .arg(url)
+            .output()
+    })
+    .await
+    .expect("la tâche")
+    .expect("curl lancé");
+    assert!(
+        sortie.status.success(),
+        "curl : {}",
+        String::from_utf8_lossy(&sortie.stderr)
+    );
+    assert_eq!(sortie.stdout.len(), OPENAPI.len());
+    assert!(sortie.stdout == OPENAPI, "le document doit arriver intact");
 
     let _ = arret.send(());
     let _ = tache.await;

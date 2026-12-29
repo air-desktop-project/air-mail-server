@@ -1268,6 +1268,82 @@ fn un_flux_qui_progresse_remet_le_compteur_a_zero() {
     }
 }
 
+/// **UNE GRANDE RÉPONSE NE SE FAIT PAS FERMER PAR SES PROPRES CRÉDITS.**
+///
+/// Un client ordinaire rend un `WINDOW_UPDATE` de connexion et un de flux pour
+/// chaque `DATA` qu'il lit. Ce sont des cadres de service : sans progrès compté
+/// à l'émission, une réponse de quelques mébioctets franchissait
+/// [`SERVICE_FRAMES_MAX`] et la connexion tombait en `ENHANCE_YOUR_CALM` en
+/// plein corps. Un cadre qui porte des données est un progrès ; un cadre vide,
+/// fenêtre fermée, n'en est pas un.
+#[test]
+fn les_credits_d_une_grande_reponse_ne_font_pas_une_inondation() {
+    let mut connexion = ouverte();
+    ouvrir(&mut connexion, 1);
+    let corps = [0x2a_u8; 1_000];
+    let mut sortie = [0_u8; 2_048];
+    let mut tampon = [0_u8; 64];
+    // Trois fois la borne, en crédits rendus cadre après cadre.
+    for _ in 0..SERVICE_FRAMES_MAX.saturating_mul(3) {
+        let (ecrits, pris) = connexion
+            .write_data(1, &corps, false, &mut sortie)
+            .expect("le flux est ouvert");
+        assert_eq!(pris, corps.len());
+        assert!(ecrits > pris);
+        let rendu = u32::try_from(pris).expect("court").to_be_bytes();
+        for flux in [0, 1] {
+            connexion
+                .receive(
+                    entete(FrameKind::WindowUpdate, 0, flux, CODE_LONGUEUR),
+                    &rendu,
+                    &mut [],
+                    &mut tampon,
+                )
+                .expect("un crédit qui suit des données n'est pas une inondation");
+        }
+    }
+    // Fenêtre fermée : rien ne part, et ce n'est pas un progrès.
+    let mut ferme = ouverte();
+    ouvrir(&mut ferme, 1);
+    let grand = [0_u8; 70_000];
+    let mut place = std::vec![0_u8; 80_000];
+    loop {
+        let (_, pris) = ferme
+            .write_data(1, &grand, false, &mut place)
+            .expect("ouvert");
+        if pris == 0 {
+            break;
+        }
+    }
+    for _ in 0..SERVICE_FRAMES_MAX {
+        assert_eq!(
+            ferme
+                .write_data(1, &grand, false, &mut place)
+                .expect("ouvert"),
+            (0, 0)
+        );
+        ferme
+            .receive(
+                entete(FrameKind::Ping, ACK, 0, PING_LONGUEUR),
+                &[0; PING_OCTETS],
+                &mut [],
+                &mut tampon,
+            )
+            .expect("sous la borne");
+    }
+    assert!(
+        ferme
+            .receive(
+                entete(FrameKind::Ping, ACK, 0, PING_LONGUEUR),
+                &[0; PING_OCTETS],
+                &mut [],
+                &mut tampon,
+            )
+            .is_err(),
+        "une émission bloquée ne remet pas le compteur à zéro"
+    );
+}
+
 /// **LE BUDGET DE *RAPID RESET*** (CVE-2023-44487) : chaque `HEADERS` suivi d'un
 /// `RST_STREAM` fait travailler le serveur sans jamais compter dans les flux
 /// simultanés. Seul un budget que les RÉPONSES rechargent l'arrête.
