@@ -425,6 +425,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
     <tr><td><code>404</code></td><td><code>/problems/not-found</code></td><td>La ressource n'existe pas, <em>ou</em> votre jeton n'ouvre pas la portée qu'elle exige</td></tr>
     <tr><td><code>405</code></td><td><code>/problems/method-not-allowed</code></td><td>La ressource existe mais pas avec ce verbe. Porte <code>allow</code></td></tr>
     <tr><td><code>409</code></td><td><code>/problems/uid-validity-changed</code></td><td>Une action portait <code>uidValidity</code>, et la boîte ne l'a plus — supprimée puis recréée sous le même nom. Rien n'a été touché : relisez la boîte (0.2.90)</td></tr>
+    <tr><td><code>409</code></td><td><code>/problems/not-marked-deleted</code></td><td>Le message à effacer ne porte pas <code>\Deleted</code>. Rien n'a été touché : posez la marque par un <code>PATCH</code>, puis effacez (0.2.91)</td></tr>
     <tr><td><code>414</code></td><td><code>/problems/uri-too-long</code></td><td>Plus de segments que le serveur n'en retient</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/attestation-refused</code></td><td>L'attestation d'une clef — Android ou App Attest — n'est pas recevable (enrôlement, appairage)</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/rule-refused</code></td><td>Un répondeur ou un renvoi hors de ses bornes : période inversée, texte vide ou trop long, intervalle hors de 1 à 30 jours, plus de trois destinations, une destination qui est le compte lui-même, <code>keepCopy</code> à <code>false</code></td></tr>
@@ -666,7 +667,7 @@ authorization: Bearer AQECAAAAAG…</code></pre>
 
 <div class="ressource">
   <div class="ligne"><span class="verbe post">POST</span><span class="chemin">/v1/mailboxes/{boite}/messages</span><span class="portee">mail:write</span></div>
-  <p><strong>Range</strong> un message dans la boîte — un brouillon, une copie d'envoi, un import. Le corps est un message <code>message/rfc822</code> <strong>entier, pièces jointes comprises</strong> (1 Mio au plus), et la réponse <code>201</code> porte l'UID obtenu : <code>{"uid": 1792}</code>.</p>
+  <p><strong>Range</strong> un message dans la boîte — un brouillon, une copie d'envoi, un import. Le corps est un message <code>message/rfc822</code> <strong>entier, pièces jointes comprises</strong> (1 Mio au plus), et la réponse <code>201</code> porte l'UID obtenu et l'<code>uidValidity</code> sous lequel il vaut, comme <code>APPENDUID</code> en IMAP : <code>{"uid": 1792, "uidValidity": 1756900000}</code>. Un client qui agit ensuite sous <code>?uidValidity=</code> n'a pas à relire la boîte pour l'apprendre (0.2.91 ; jusqu'à la 0.2.90, <code>{"uid"}</code> seul).</p>
   <pre><code>POST /v1/mailboxes/Brouillons/messages?flags=%5CSeen,%5CDraft&amp;received=1787994511
 content-type: message/rfc822</code></pre>
   <p>Depuis la 0.2.90, le dépôt garde ce que l'<code>APPEND</code> d'IMAP garde : <code>flags</code> pose ses drapeaux, sous leurs noms d'IMAP séparés par des virgules — la barre oblique inverse s'écrit <code>%5C</code>, <code>$</code> et la virgule peuvent l'être (<code>%24</code>, <code>%2C</code>) ; un nom inconnu ou répété rend <code>400</code>. <code>received</code> pose la date d'arrivée, en secondes depuis l'époque (jusqu'au 31.12.9999). Sans eux, le message arrive sans drapeau, à l'heure du dépôt. Avant la 0.2.90, le dépôt passait par un brouillon pour les pièces jointes, et ne prenait ni drapeaux ni date.</p>
@@ -730,7 +731,7 @@ content-type: message/rfc822</code></pre>
   <p><strong>Un drapeau présent des deux côtés est refusé par <code>400</code></strong>, même s'il n'est qu'un parmi d'autres — <code>{"add": ["\\Seen", "\\Flagged"], "remove": ["\\Seen"]}</code> l'est aussi. La demande serait contradictoire, et aucun ordre ne la tranche : la deviner serait pire que la refuser. Cette règle est celle de la 0.2.90.</p>
   <div class="note danger">
     <span class="etiquette">Un DELETE de message est définitif</span>
-    <p>Il rend <code>204</code> et le message a disparu. Côté serveur, ce geste unique en vaut deux : le message est d'abord marqué <code>\Deleted</code>, puis effacé — le magasin <strong>refuse d'effacer ce qui ne porte pas la marque sur le disque</strong>, pour qu'une croyance périmée ne fasse jamais perdre du courrier.</p>
+    <p>Il rend <code>204</code> et le message a disparu. <strong>Effacer se fait en deux gestes</strong>, comme <code>UID EXPUNGE</code> en IMAP : posez d'abord <code>\Deleted</code> par un <code>PATCH</code>, relisez-le si vous le souhaitez, puis <code>DELETE</code>. Un message qui ne porte pas la marque est refusé par <code>409</code> (<code>/problems/not-marked-deleted</code>) et <strong>rien n'est touché</strong> : si un autre client l'a ôtée entre-temps, c'est qu'il voulait garder ce message. Le magasin refuse de son côté d'effacer ce qui ne porte pas la marque sur le disque (0.2.91 ; jusqu'à la 0.2.90, le <code>DELETE</code> posait la marque lui-même).</p>
   </div>
   <div class="note prudence">
     <span class="etiquette"><code>?uidValidity=</code> : agir sur la boîte qu'on a lue</span>
@@ -843,7 +844,7 @@ Le corps du message.
 
 4. POST   /v1/drafts/{id}/send                → 200 { "delivered": 2 }
    ou
-   POST   /v1/drafts/{id}/store               { "mailbox": "Brouillons" }  → 201 { "uid": 57 }</code></pre>
+   POST   /v1/drafts/{id}/store               { "mailbox": "Brouillons" }  → 201 { "uid": 57, "uidValidity": … }</code></pre>
   <div class="note">
     <span class="etiquette">Des morceaux qu'on peut reprendre</span>
     <p>Chaque morceau s'écrit sur le disque du serveur ; quand ils couvrent la pièce de bout en bout, elle est rassemblée en un seul fichier. <strong>Un morceau renvoyé à l'identique remplace le sien</strong> : après une coupure, relisez le brouillon (<code>GET /v1/drafts/{id}</code> dit ce qui est reçu) et renvoyez ce qui manque. Un morceau qui en chevauche un autre sans l'égaler rend <code>409</code>, comme un envoi dont une pièce est incomplète. La taille de chaque pièce se juge à sa déclaration : si le message composé dépasserait la taille d'un message, <code>413</code> avant le premier octet.</p>

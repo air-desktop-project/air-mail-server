@@ -938,10 +938,16 @@ where
         // RFC 9110). Le rendre plus court ferait deviner la taille de ce qu'on
         // refusait de rendre — mais le rendre entier serait un envoi pour rien.
         let sans_corps = matches!(demande.tete.method(), Method::Head);
-        repondre(
+        let mut lu = Lu {
+            tampon: &mut lecture,
+            remplis: &mut remplis,
+            entetes: &mut entetes,
+        };
+        let suite = repondre(
             flux,
             &mut connexion,
             service,
+            (source, &mut lu),
             portee,
             demande.stream,
             status,
@@ -952,6 +958,9 @@ where
             &mut ecriture,
         )
         .await?;
+        if suite == Suite::Arreter {
+            return Ok(());
+        }
     }
 }
 
@@ -1093,7 +1102,13 @@ where
                 // tous les blocs suivants — le pair et nous ne liraient plus les
                 // mêmes en-têtes, sans qu'un seul cadre soit fautif.
                 match refused {
-                    Some(_) => tete_lue = None,
+                    Some(_) => {
+                        tete_lue = None;
+                        if let Err(faute) = decoder_et_jeter(connexion, service, entetes, octets) {
+                            service.guard.observe(source, GuardEvent::InvalidFrame);
+                            return fermer(flux, connexion, ecriture, service, faute.code()).await;
+                        }
+                    }
                     None => {
                         tete_lue = Some((stream, octets));
                         ouverte = Some((stream, 0));
@@ -1164,6 +1179,7 @@ async fn repondre<S>(
     flux: &mut S,
     connexion: &mut Connection,
     service: &HttpService<'_>,
+    (source, lu): (Source, &mut Lu<'_>),
     portee: (bool, Option<ContentRange>),
     stream: u32,
     status: StatusCode,
@@ -1172,9 +1188,9 @@ async fn repondre<S>(
     corps: &[u8],
     sans_corps: bool,
     ecriture: &mut [u8],
-) -> Result<(), Error>
+) -> Result<Suite, Error>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     let vide = corps.is_empty() || sans_corps;
     let mut champs: std::vec::Vec<(&[u8], &[u8])> = std::vec::Vec::with_capacity(CHAMPS_MAX);
@@ -1226,27 +1242,235 @@ where
     ecrire(flux, &sortie, service).await?;
     if vide {
         connexion.response_sent();
-        return Ok(());
+        return Ok(Suite::Continuer);
     }
 
-    // Le corps part par morceaux : la fenêtre du pair et la taille de cadre
-    // qu'il a annoncée décident, pas nous.
+    // ── LE CORPS PART AU RYTHME DES FENÊTRES DU PAIR ────────────────────────
+    //
+    // `write_data` prend ce que la taille de cadre, la place et LES DEUX
+    // fenêtres laissent passer, et le rend : c'est `pris`, et c'est lui — pas
+    // la longueur demandée — qui fait avancer le corps. Quand il ne passe plus
+    // rien, la fenêtre est fermée : on lit les cadres du pair jusqu'à ce que son
+    // `WINDOW_UPDATE` la rouvre (§6.9). Le corps restant est confié entier à
+    // chaque tour, avec `END_STREAM` : le drapeau ne part que sur le cadre qui
+    // en porte le dernier octet.
     let mut reste = corps;
-    while !reste.is_empty() {
-        let combien = reste
-            .len()
-            .min(usize::try_from(connexion.peer_settings().max_frame_size).unwrap_or(usize::MAX));
-        let (morceau, suite) = reste.split_at(combien);
-        let dernier = suite.is_empty();
-        let ecrits = connexion
-            .write_data(stream, morceau, dernier, ecriture)
+    loop {
+        let (ecrits, pris) = connexion
+            .write_data(stream, reste, true, ecriture)
             .map_err(|_| Error::Http)?;
-        let sortie = ecriture.get(..ecrits.0).unwrap_or_default().to_vec();
-        ecrire(flux, &sortie, service).await?;
-        reste = suite;
+        if ecrits > 0 {
+            let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
+            ecrire(flux, &sortie, service).await?;
+            reste = reste.get(pris..).unwrap_or_default();
+            if reste.is_empty() {
+                // `write_data` a écrit le dernier cadre, `END_STREAM` compris,
+                // et rendu le jeton d'annulation en concluant le flux.
+                return Ok(Suite::Continuer);
+            }
+            continue;
+        }
+        match attendre_le_credit(flux, connexion, service, source, lu, ecriture, stream).await? {
+            Attente::Credit => {}
+            // Le pair a annulé ce flux : la réponse s'arrête là, et la
+            // connexion continue. **PAS DE `response_sent`** : un flux annulé
+            // ne rend pas de jeton, c'est ce qui borne *Rapid Reset*.
+            Attente::Annule => return Ok(Suite::Continuer),
+            Attente::Fin => return Ok(Suite::Arreter),
+        }
     }
-    connexion.response_sent();
-    Ok(())
+}
+
+/// Ce que la connexion fait après une réponse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suite {
+    /// Lire la requête suivante.
+    Continuer,
+    /// Le pair est parti, ou a été congédié : la connexion s'arrête là.
+    Arreter,
+}
+
+/// Ce que l'attente d'un crédit a donné.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attente {
+    /// Les deux fenêtres sont rouvertes : l'émission reprend.
+    Credit,
+    /// Le pair a annulé le flux en cours.
+    Annule,
+    /// Le pair est parti, ou a commis une faute qui ferme la connexion.
+    Fin,
+}
+
+/// Ce que la lecture garde d'un tour à l'autre : le tampon des cadres reçus,
+/// ce qu'il en contient, et l'accumulateur des blocs d'en-têtes.
+struct Lu<'b> {
+    /// Les octets reçus et pas encore lus.
+    tampon: &'b mut [u8],
+    /// Combien d'octets de `tampon` sont remplis.
+    remplis: &'b mut usize,
+    /// L'accumulateur des blocs d'en-têtes.
+    entetes: &'b mut [u8],
+}
+
+/// Lit les cadres du pair jusqu'à ce que les fenêtres d'émission de la
+/// connexion ET du flux `stream` soient rouvertes.
+///
+/// # UNE RÉPONSE EN COURS N'EMPÊCHE PAS LE PAIR DE PARLER
+///
+/// Pendant qu'on attend son crédit, le pair peut envoyer ses réglages, un
+/// `PING`, annuler le flux, s'en aller — ou ouvrir un second flux, que nos
+/// réglages (un flux à la fois) font refuser par `REFUSED_STREAM`. Chacun de
+/// ces cadres passe par [`Connection::receive`], comme entre deux requêtes, et
+/// ce qu'il faut y répondre part aussitôt.
+///
+/// # LA DURÉE EST BORNÉE
+///
+/// Chaque lecture attend au plus le délai d'une commande : un pair qui ne
+/// rouvre jamais sa fenêtre ne retient pas la connexion indéfiniment.
+async fn attendre_le_credit<S>(
+    flux: &mut S,
+    connexion: &mut Connection,
+    service: &HttpService<'_>,
+    source: Source,
+    lu: &mut Lu<'_>,
+    ecriture: &mut [u8],
+    stream: u32,
+) -> Result<Attente, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Ce qui est écrit doit être PARTI avant qu'on attende le pair : un crédit
+    // ne vient que pour des octets qu'il a reçus.
+    tokio::time::timeout(service.timeouts.data, flux.flush())
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(Error::Io)?;
+    loop {
+        let ouvert = connexion.send_window().available() > 0
+            && connexion
+                .streams()
+                .send_window(stream)
+                .is_some_and(|fenetre| fenetre.available() > 0);
+        if ouvert {
+            return Ok(Attente::Credit);
+        }
+        let besoin = FrameReader::poll(
+            lu.tampon.get(..*lu.remplis).unwrap_or_default(),
+            connexion.settings().max_frame_size,
+        );
+        let entete = match besoin {
+            Ok(Need::Complete(entete)) => entete,
+            Ok(Need::More) => {
+                let avant = *lu.remplis;
+                *lu.remplis = remplir(flux, lu.tampon, *lu.remplis, service).await?;
+                if *lu.remplis == avant {
+                    return Ok(Attente::Fin);
+                }
+                continue;
+            }
+            Err(faute) => {
+                service.guard.observe(source, GuardEvent::InvalidFrame);
+                return congedier(flux, connexion, ecriture, service, faute.code()).await;
+            }
+        };
+        let total = entete.total();
+        let charge = lu
+            .tampon
+            .get(FRAME_HEADER_OCTETS..total)
+            .unwrap_or_default()
+            .to_vec();
+        let (evenement, ecrits) = match connexion.receive(entete, &charge, lu.entetes, ecriture) {
+            Ok(rendu) => rendu,
+            Err(faute) => {
+                service.guard.observe(source, GuardEvent::InvalidFrame);
+                return congedier(flux, connexion, ecriture, service, faute.code()).await;
+            }
+        };
+        if ecrits > 0 {
+            let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
+            ecrire(flux, &sortie, service).await?;
+        }
+        let mut rendue = None;
+        match evenement {
+            // Un `WINDOW_UPDATE`, des réglages, un `PING`, un départ annoncé
+            // (§6.8 : on finit ce qui est commencé) : le haut de la boucle dira
+            // si les fenêtres sont rouvertes.
+            Event::Nothing | Event::Data { .. } | Event::GoAway { .. } => {}
+            Event::Head {
+                stream: autre,
+                octets,
+                refused,
+                ..
+            } => {
+                if decoder_et_jeter(connexion, service, lu.entetes, octets).is_err() {
+                    service.guard.observe(source, GuardEvent::InvalidFrame);
+                    return congedier(
+                        flux,
+                        connexion,
+                        ecriture,
+                        service,
+                        ErrorCode::CompressionError,
+                    )
+                    .await;
+                }
+                if refused.is_none() {
+                    // Nos réglages ne laissent qu'un flux ouvert, et c'est celui
+                    // qu'on sert : un second ne passe pas `open`. Si cela
+                    // arrivait quand même, on le refuse ici — il resterait
+                    // sinon ouvert pour personne.
+                    let ecrits = connexion
+                        .write_reset(autre, ErrorCode::RefusedStream, ecriture)
+                        .map_err(|_| Error::Http)?;
+                    let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
+                    ecrire(flux, &sortie, service).await?;
+                }
+            }
+            Event::Reset { stream: annule, .. } if annule == stream => {
+                rendue = Some(Attente::Annule);
+            }
+            Event::Reset { .. } => {}
+        }
+        consommer(lu.tampon, lu.remplis, total);
+        if let Some(rendue) = rendue {
+            return Ok(rendue);
+        }
+    }
+}
+
+/// Dit au pair pourquoi l'on s'en va, pendant une réponse.
+async fn congedier<S>(
+    flux: &mut S,
+    connexion: &mut Connection,
+    ecriture: &mut [u8],
+    service: &HttpService<'_>,
+    code: ErrorCode,
+) -> Result<Attente, Error>
+where
+    S: AsyncWrite + Unpin,
+{
+    fermer::<S, ()>(flux, connexion, ecriture, service, code)
+        .await
+        .map(|_| Attente::Fin)
+}
+
+/// Décode un bloc d'en-têtes qu'on ne servira pas, et le jette.
+///
+/// La table dynamique HPACK est commune à la connexion : sauter le décodage
+/// d'un bloc refusé la décalerait pour tous les blocs suivants. Une requête
+/// malformée n'est pas une faute ici — le flux est déjà refusé ; une faute de
+/// COMPRESSION, elle, condamne la connexion, et se rend.
+fn decoder_et_jeter(
+    connexion: &mut Connection,
+    service: &HttpService<'_>,
+    entetes: &[u8],
+    octets: usize,
+) -> Result<(), ams_proto_h2::Error> {
+    let bloc = entetes.get(..octets).unwrap_or_default().to_vec();
+    let mut place = std::vec![0_u8; ENTETES_OCTETS];
+    match connexion.read_head(&bloc, &mut place, &service.limits) {
+        Err(faute) if faute.is_fatal() => Err(faute),
+        _ => Ok(()),
+    }
 }
 
 /// Ajoute un morceau de corps, et rend la nouvelle longueur.

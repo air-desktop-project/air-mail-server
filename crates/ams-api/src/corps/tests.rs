@@ -119,6 +119,10 @@ fn les_douze_lectures_ont_leur_succes() {
             }
         }
         for autre in [Method::Head, Method::Post, Method::Patch, Method::Delete] {
+            // Le dépôt a le sien : voir l'essai d'après.
+            if matches!(ressource, Resource::Messages { .. }) && autre == Method::Post {
+                continue;
+            }
             assert!(
                 succes(ressource, autre).is_none(),
                 "{ressource:?} {autre:?}"
@@ -127,6 +131,27 @@ fn les_douze_lectures_ont_leur_succes() {
     }
     assert!(succes(Resource::Search { boite }, Method::Get).is_none());
     assert!(succes(Resource::Tokens, Method::Get).is_none());
+}
+
+/// **LE DÉPÔT PUBLIE SON `201`** : l'UID rangé et l'`uidValidity` de la boîte.
+#[test]
+fn le_depot_publie_ce_qu_il_a_range() {
+    let dit = succes(Resource::Messages { boite: "INBOX" }, Method::Post).expect("publié");
+    assert_eq!(dit.schema, Some("MessageRange"));
+    assert_eq!(dit.media, crate::JSON_MEDIA_TYPE);
+    assert_eq!(
+        dit.codes.iter().map(|c| c.0).collect::<std::vec::Vec<_>>(),
+        [201]
+    );
+    let range = schema("MessageRange").expect("publié");
+    assert_eq!(
+        range
+            .champs
+            .iter()
+            .map(|c| c.nom)
+            .collect::<std::vec::Vec<_>>(),
+        ["uid", "uidValidity"]
+    );
 }
 
 #[test]

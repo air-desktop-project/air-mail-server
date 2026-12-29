@@ -24,15 +24,17 @@
 //! 4. un ARC cassé (le corps change après le sceau) : refusé ;
 //! 5. un scelleur cru qui ne dit pas le `From:` authentifié : refusé ;
 //! 6. les clés du scelleur en panne : ajourné s'il est cru, refusé sinon ;
-//! 7. `p=quarantine` : un ARC cru évite aussi la quarantaine.
+//! 7. `p=quarantine` : un ARC cru évite aussi la quarantaine ;
+//! 8. le rapport agrégé dit `trusted_forwarder` quand ARC a rattrapé, et rien
+//!    de plus quand la liste des scelleurs crus est vide.
 
 mod commun;
 
 use ams_config::registre::{IssueTransaction, Resultat, Transaction};
 use ams_guard::Thresholds;
 use ams_loop_tokio::{
-    Delivery, DeliveryFailure, DkimChecker, DmarcChecker, Resolver, SenderChecker, Service,
-    SharedGuard, Timeouts, serve_connection,
+    Delivery, DeliveryFailure, DkimChecker, DmarcChecker, ReportSpool, Resolver, SenderChecker,
+    Service, SharedGuard, Timeouts, serve_connection,
 };
 use ams_proto_smtp::Limits;
 use ams_session::{Config, SenderPolicy};
@@ -237,6 +239,17 @@ async fn transaction(
     spf: SocketAddr,
     corps: &str,
 ) -> Issue {
+    transaction_rapportee(dmarc, dkim, spf, corps, None).await
+}
+
+/// La même, en tenant le journal des rapports agrégés.
+async fn transaction_rapportee(
+    dmarc: DmarcChecker,
+    dkim: DkimChecker,
+    spf: SocketAddr,
+    corps: &str,
+    rapports: Option<Arc<ReportSpool>>,
+) -> Issue {
     let ecouteur = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
     let adresse = ecouteur.local_addr().expect("adresse");
     let serveur = tokio::spawn(async move {
@@ -253,7 +266,7 @@ async fn transaction(
             spf: Some(SenderChecker::new(vec![spf], Duration::from_secs(2)).expect("SPF")),
             dkim: Some(dkim),
             dmarc: Some(dmarc),
-            reports: None,
+            reports: rapports,
         };
         let mut temoin = Temoin::default();
         serve_connection(&mut flux, &service, NotreDomaine, &mut temoin, PAIR)
@@ -501,4 +514,83 @@ async fn un_arc_cru_evite_aussi_la_quarantaine() {
     let constat = issue.constat();
     assert!(constat.arc.as_ref().expect("ARC").rattrapage);
     assert!(!constat.dmarc.as_ref().expect("DMARC").ecartee);
+}
+
+// ── 8. LE RAPPORT AGRÉGÉ DIT LE RATTRAPAGE (Q-7) ────────────────────────────
+
+/// Joue le message scellé sous `p=reject` avec un `rua=`, et rend la réponse
+/// et le rapport agrégé déposé.
+async fn jouer_et_rapporter(crus: &[&str], nom: &str) -> (String, String) {
+    use std::io::Read as _;
+
+    let table: Vec<(&'static str, &'static str)> = dns()
+        .iter()
+        .map(|&(cle, valeur)| match cle {
+            "_dmarc.marque.com" => (cle, "v=DMARC1; p=reject; rua=mailto:dmarc@marque.com"),
+            _ => (cle, valeur),
+        })
+        .collect();
+    let resolveur = resolveur_par_nom(Box::leak(table.into_boxed_slice())).await;
+    let dossier =
+        std::env::temp_dir().join(std::format!("ams-arc-rapport-{nom}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dossier);
+    let rapports = Arc::new(ReportSpool::new(
+        String::from("mail.example.com"),
+        String::from("dmarc@example.com"),
+        dossier.clone(),
+        Resolver::new(vec![resolveur], Duration::from_secs(2)).expect("résolveur"),
+    ));
+    let scelle = sceller(&champs("marque.com"), CONSTATE);
+    let issue = transaction_rapportee(
+        dmarc(resolveur, crus),
+        dkim(resolveur),
+        resolveur,
+        &message(&scelle, CORPS),
+        Some(Arc::clone(&rapports)),
+    )
+    .await;
+    assert_eq!(rapports.vider().await.reports, 1, "un rapport déposé");
+    let mut xml = String::new();
+    for entree in std::fs::read_dir(&dossier).expect("dossier lisible") {
+        let chemin = entree.expect("entrée").path();
+        if chemin.extension().is_some_and(|ext| ext == "gz") {
+            let octets = std::fs::read(&chemin).expect("rapport lisible");
+            flate2::read::GzDecoder::new(&octets[..])
+                .read_to_string(&mut xml)
+                .expect("du gzip");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dossier);
+    assert!(
+        !xml.is_empty(),
+        "un rapport compressé dans {}",
+        dossier.display()
+    );
+    (issue.reponse, xml)
+}
+
+/// **RATTRAPÉ PAR UN SCELLEUR CRU** : le rapport dit `none` — c'est ce qui a
+/// été fait —, les deux verdicts tels qu'ils ont été mesurés, et le motif
+/// `trusted_forwarder` avec l'intermédiaire.
+#[tokio::test]
+async fn le_rapport_dit_trusted_forwarder_quand_arc_a_rattrape() {
+    let (reponse, xml) = jouer_et_rapporter(&["liste.example.org"], "cru").await;
+    assert!(reponse.starts_with("250"), "{reponse}");
+    assert!(
+        xml.contains(
+            "<disposition>none</disposition>\n        <dkim>fail</dkim>\n        <spf>fail</spf>\n        <reason>\n          <type>trusted_forwarder</type>\n          <comment>arc=pass d=liste.example.org</comment>\n        </reason>\n      </policy_evaluated>"
+        ),
+        "{xml}"
+    );
+}
+
+/// **LISTE VIDE, RIEN NE CHANGE** : la même chaîne, valide, n'est crue de
+/// personne — refus, `reject` au rapport, et aucun motif.
+#[tokio::test]
+async fn sans_scelleur_cru_le_rapport_ne_porte_aucun_motif() {
+    let (reponse, xml) = jouer_et_rapporter(&[], "vide").await;
+    assert_eq!(reponse, REFUS);
+    assert!(xml.contains("<disposition>reject</disposition>"), "{xml}");
+    assert!(!xml.contains("<reason>"), "{xml}");
+    assert!(!xml.contains("trusted_forwarder"), "{xml}");
 }

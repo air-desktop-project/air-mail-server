@@ -936,6 +936,14 @@ impl Connection {
         // rendrait pour un appel que personne ne peut écrire.
         self.emission.take(longueur);
         self.flux.take_send(stream, longueur);
+        // **UN CADRE QUI PORTE DES DONNÉES EST UN PROGRÈS**, et les crédits qui
+        // l'ont permis ne sont pas une inondation : une grande réponse en
+        // demande un par fenêtre consommée, et un client qui les envoie à
+        // chaque cadre dépasserait sinon [`SERVICE_FRAMES_MAX`] au bout de
+        // quelques mébioctets — la connexion fermée en plein corps.
+        if longueur > 0 {
+            self.progres();
+        }
         let fanions = match fin {
             true => DRAPEAU_FIN_DE_MESSAGE,
             false => 0,

@@ -2755,6 +2755,9 @@ impl ApiMaildir {
             Ok(pret) => pret,
             Err(faute) => return faute_de_brouillon(faute, sortie),
         };
+        let Some(uid_validity) = self.generation(compte, boite) else {
+            return absente(sortie);
+        };
         let Some(mut depot) = self.boites.append(compte.as_bytes(), boite.as_bytes()) else {
             return absente(sortie);
         };
@@ -2769,7 +2772,7 @@ impl ApiMaildir {
             return notre_faute();
         };
         let _ = brouillons.supprimer(compte, id, maintenant);
-        cree(render::write_uid_cree(uid, sortie))
+        cree(render::write_uid_cree(uid, uid_validity, sortie))
     }
 
     /// Une remise comme celle de `/v1/submissions` : file, domaines, DKIM.
@@ -3135,6 +3138,15 @@ impl ApiMaildir {
         if ams_mime::Message::parse(corps, &bornes).is_err() {
             return refus_de_depot(sortie);
         }
+        // **LA GÉNÉRATION SE LIT AVANT LE DÉPÔT**, comme IMAP la dit dans
+        // `APPENDUID` : une fois le message rangé, plus rien ne doit pouvoir
+        // faire échouer la réponse — un client qui lirait une faute
+        // déposerait une seconde fois. Une boîte recréée entre les deux
+        // donnerait une génération périmée, que `?uidValidity=` refuse : le
+        // client relit, rien n'est touché.
+        let Some(uid_validity) = self.generation(compte, nom) else {
+            return absente(sortie);
+        };
         let Some(mut depot) = self.boites.append(compte.as_bytes(), nom.as_bytes()) else {
             return absente(sortie);
         };
@@ -3150,7 +3162,15 @@ impl ApiMaildir {
         let Some(uid) = depot.commit(drapeaux, query.received) else {
             return notre_faute();
         };
-        cree(render::write_uid_cree(uid, sortie))
+        cree(render::write_uid_cree(uid, uid_validity, sortie))
+    }
+
+    /// L'`UIDVALIDITY` d'une boîte, ou `None` si elle n'existe pas.
+    fn generation(&self, compte: &str, nom: &str) -> Option<u32> {
+        use ams_session::imap::Mailbox as _;
+        self.boites
+            .open(compte.as_bytes(), nom.as_bytes())
+            .map(|boite| boite.uid_validity())
     }
 
     /// Retrouve le rang d'un message d'après son UID.
@@ -3384,29 +3404,34 @@ impl ApiMaildir {
         let Some(rang) = Self::rang_de(&boite, uid) else {
             return absente(sortie);
         };
-        // ── MARQUER, PUIS EFFACER : LES DEUX GESTES D'IMAP, EN UN SEUL VERBE ─
+        // ── MARQUER, PUIS EFFACER : DEUX GESTES DU CLIENT, COMME EN IMAP ─────
         //
-        // `expunge` REFUSE d'effacer un message qui ne porte pas `\Deleted` sur
-        // le disque, et cette garde n'est pas une formalité : la session
-        // demande d'effacer ce que SON instantané croyait marqué, pris
-        // peut-être des heures plus tôt. Effacer sur cette croyance-là, c'est
-        // perdre du courrier que personne n'a demandé de perdre.
+        // `DELETE` n'efface QUE ce qui porte déjà `\Deleted`, comme
+        // `UID EXPUNGE` (§6.4.9 de RFC 9051) : le client pose la marque par un
+        // `PATCH`, la relit, puis efface (QACT-1, ratifiée le 29.12.2026). Un
+        // message sans la marque est refusé par `409`, et rien n'est touché :
+        // si un autre client l'a ôtée entre-temps, c'est qu'il voulait garder
+        // ce message.
         //
-        // Un `DELETE` REST est un geste unique pour le client ; il en vaut
-        // deux ici, et c'est à nous de les composer plutôt que de contourner la
-        // garde.
-        if boite
-            .store_flags(
-                rang,
-                ams_proto_imap::StoreMode::Add,
-                ams_proto_imap::Flags::DELETED,
-            )
-            .is_none()
+        // `expunge` refuse de son côté d'effacer un message qui ne porte pas
+        // la marque SUR LE DISQUE : la lecture ci-dessous dit au client ce
+        // qu'il en est, la garde du magasin tient si la marque tombe entre les
+        // deux.
+        let marque = ams_proto_imap::Flags::DELETED;
+        if !boite
+            .info(rang)
+            .is_some_and(|info| info.flags.contains(marque))
         {
-            return notre_faute();
+            return non_marque(sortie);
         }
         if !boite.expunge(rang) {
-            return notre_faute();
+            let toujours = boite
+                .info(rang)
+                .is_some_and(|info| info.flags.contains(marque));
+            return match toujours {
+                false => non_marque(sortie),
+                true => notre_faute(),
+            };
         }
         sans_contenu()
     }
@@ -4952,6 +4977,16 @@ fn generation_changee(sortie: &mut [u8]) -> Served<'_> {
     )
 }
 
+/// Un effacement refusé parce que le message ne porte pas `\Deleted` : `409`,
+/// et rien n'est touché.
+fn non_marque(sortie: &mut [u8]) -> Served<'_> {
+    probleme(
+        ams_api::Reason::NotMarkedDeleted,
+        ams_api::Reason::NotMarkedDeleted.status(),
+        sortie,
+    )
+}
+
 /// Un dépôt qu'on refuse.
 ///
 /// **UNE SEULE RÉPONSE POUR LES DESTINATAIRES** : celui qu'on ne sait pas lire,
@@ -6033,6 +6068,21 @@ mod ecritures {
         (status, String::from_utf8_lossy(body).into_owned())
     }
 
+    /// Pose `\Deleted` sur un message d'`INBOX` : le premier des deux gestes
+    /// d'un effacement (QACT-1).
+    fn marquer(api: &ApiMaildir, uid: u64) {
+        let (status, rendu) = servir(
+            api,
+            Resource::Message {
+                boite: "INBOX",
+                uid,
+            },
+            Method::Patch,
+            br#"{"add":["\\Deleted"]}"#,
+        );
+        assert_eq!(status, StatusCode::OK, "{rendu}");
+    }
+
     /// Range un message dans `INBOX` et rend son UID.
     fn ranger(api: &ApiMaildir, sujet: &str) -> u64 {
         let message = std::format!(
@@ -6048,7 +6098,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{corps}");
         corps
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID")
     }
@@ -6076,6 +6128,34 @@ mod ecritures {
         let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
         assert_eq!(boite.exists(), 1, "le message doit être dans la boîte");
         assert_eq!(u64::from(boite.info(1).expect("présent").uid), uid);
+    }
+
+    /// **LE DÉPÔT DIT SOUS QUEL `uidValidity` SON UID VAUT** (0.2.91), comme
+    /// `APPENDUID` en IMAP : un client qui agit ensuite sous `?uidValidity=`
+    /// n'a pas à relire la boîte pour l'apprendre. Et le corps suit le schéma
+    /// publié.
+    #[test]
+    fn un_depot_rend_son_uid_et_l_uidvalidity_de_la_boite() {
+        let temporaire = Ephemere::neuf();
+        let (boites, api) = api(&temporaire.0);
+        let (status, corps) = servir(
+            &api,
+            Resource::Messages { boite: "INBOX" },
+            Method::Post,
+            b"From: marie@exemple.test\r\nSubject: range\r\n\r\nLe corps.\r\n",
+        );
+        assert_eq!(status, StatusCode::CREATED, "{corps}");
+        assert_eq!(conforme(&corps, "MessageRange"), Ok(()), "{corps}");
+        assert_eq!(
+            nombre(&corps, "uidValidity"),
+            Some(u64::from(validite(&boites, b"INBOX"))),
+            "{corps}"
+        );
+        let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
+        assert_eq!(
+            nombre(&corps, "uid"),
+            Some(u64::from(boite.info(1).expect("présent").uid))
+        );
     }
 
     /// **CE QU'ON NE SAIT PAS RELIRE NE SE RANGE PAS.** Une boîte qui porterait
@@ -6204,7 +6284,9 @@ mod ecritures {
             assert_eq!(status, StatusCode::CREATED, "{corps}");
             let uid: u32 = corps
                 .trim_start_matches("{\"uid\":")
-                .trim_end_matches('}')
+                .split(',')
+                .next()
+                .unwrap_or_default()
                 .parse()
                 .expect("un UID");
             uids.push(uid);
@@ -6871,7 +6953,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{corps}");
         let uid: u64 = corps
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID");
         for (methode, demande) in [
@@ -6938,7 +7022,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{corps}");
         let uid: u64 = corps
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID");
         let (status, corps) = servir(
@@ -7239,6 +7325,7 @@ mod ecritures {
             br#"{"add":["\\Seen"]}"#,
         );
         assert_eq!(status, StatusCode::OK);
+        marquer(&api, premier);
         let (status, _) = servir(
             &api,
             Resource::Message {
@@ -7428,16 +7515,25 @@ mod ecritures {
         let temporaire = Ephemere::neuf();
         let (boites, api) = api(&temporaire.0);
         let uid = ranger(&api, "à jeter");
+        let message = Resource::Message {
+            boite: "INBOX",
+            uid,
+        };
 
-        let (status, _) = servir(
-            &api,
-            Resource::Message {
-                boite: "INBOX",
-                uid,
-            },
-            Method::Delete,
-            &[],
+        // **SANS LA MARQUE, RIEN N'EST EFFACÉ** (QACT-1) : `409` typé, et le
+        // message est toujours là.
+        let (status, rendu) = servir(&api, message, Method::Delete, &[]);
+        assert_eq!(status, StatusCode::CONFLICT, "{rendu}");
+        assert!(rendu.contains("/problems/not-marked-deleted"), "{rendu}");
+        assert_eq!(
+            boites.open(b"marie", b"INBOX").expect("ouvrable").exists(),
+            1,
+            "le message doit être resté"
         );
+
+        // Marqué, il s'efface.
+        marquer(&api, uid);
+        let (status, _) = servir(&api, message, Method::Delete, &[]);
         assert_eq!(status, StatusCode::NO_CONTENT);
         let boite = boites.open(b"marie", b"INBOX").expect("ouvrable");
         assert_eq!(boite.exists(), 0, "le message doit avoir disparu");
@@ -7745,6 +7841,7 @@ mod ecritures {
                 let (_, corps) = changements(&api, depart, None);
                 assert_eq!(uids_de(&corps, "changed"), [parti], "{corps}");
             }
+            marquer(&api, parti);
             let (status, _) = servir(
                 &api,
                 Resource::Message {
@@ -7971,6 +8068,7 @@ mod ecritures {
             assert_eq!(status, StatusCode::OK, "{message}");
             assert_eq!(conforme(&message, "MessageSeul"), Ok(()), "{message}");
         }
+        marquer(&api, simple);
         let (status, _) = servir(
             &api,
             Resource::Message {
@@ -8100,6 +8198,7 @@ mod ecritures {
             !rendu.contains("notRemoved"),
             "une copie ne retire rien : {rendu}"
         );
+        marquer(&api, uid);
         let (status, rendu) = servir_avec(&api, message, Method::Delete, b"", sous(juste));
         assert_eq!(status, StatusCode::NO_CONTENT, "{rendu}");
         assert_eq!(
@@ -8145,7 +8244,9 @@ mod ecritures {
         assert_eq!(status, StatusCode::CREATED, "{rendu}");
         let neuf: u64 = rendu
             .trim_start_matches("{\"uid\":")
-            .trim_end_matches('}')
+            .split(',')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("un UID");
         let (status, rendu) = servir_avec(

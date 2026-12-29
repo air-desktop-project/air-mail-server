@@ -580,6 +580,7 @@ async fn un_rapport_observe_finit_dans_la_boite_d_en_face() {
             scope: SpfScope::MailFrom,
             result: SpfAuthResult::Pass,
         },
+        trusted_forwarder: None,
     });
 
     let compose = spool.vider().await;
@@ -682,6 +683,7 @@ async fn un_serveur_injoignable_laisse_le_rapport_en_place() {
             scope: SpfScope::Helo,
             result: SpfAuthResult::None,
         },
+        trusted_forwarder: None,
     });
     spool.vider().await;
     // Le dépôt en file réussit toujours : c'est une écriture sur un disque.

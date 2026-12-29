@@ -184,6 +184,57 @@ pub struct SpfAuth<'a> {
     pub result: SpfAuthResult,
 }
 
+/// Pourquoi la politique n'a pas été appliquée telle quelle (§7.2,
+/// `PolicyOverrideType`).
+///
+/// **LE VOCABULAIRE EST FERMÉ** par le schéma de l'annexe C : six mots, et
+/// pas un de plus. Ce serveur n'en écrit qu'un aujourd'hui —
+/// [`PolicyOverride::TrustedForwarder`], quand une chaîne ARC d'un scelleur cru
+/// a fait passer outre —, mais les six sont nommés ici pour qu'un ajout ne
+/// puisse pas inventer un mot que les lecteurs de rapports ignoreraient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolicyOverride {
+    /// Le message est arrivé par une redirection.
+    Forwarded,
+    /// `pct=` a dispensé ce message de la politique.
+    SampledOut,
+    /// Un intermédiaire de confiance a attesté l'authentification d'origine
+    /// — pour ce serveur, une chaîne ARC (RFC 8617) d'un scelleur cru.
+    TrustedForwarder,
+    /// Le message venait d'une liste de diffusion.
+    MailingList,
+    /// Une politique locale en a décidé autrement.
+    LocalPolicy,
+    /// Autre chose, que le commentaire dit.
+    Other,
+}
+
+impl PolicyOverride {
+    /// Le mot du schéma.
+    #[must_use]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Forwarded => b"forwarded",
+            Self::SampledOut => b"sampled_out",
+            Self::TrustedForwarder => b"trusted_forwarder",
+            Self::MailingList => b"mailing_list",
+            Self::LocalPolicy => b"local_policy",
+            Self::Other => b"other",
+        }
+    }
+}
+
+/// Un motif de dérogation et son commentaire (§7.2,
+/// `PolicyOverrideReason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverrideReason<'a> {
+    /// Le motif.
+    pub kind: PolicyOverride,
+    /// Ce qu'on en dit, s'il y a lieu. **Il vient en partie du réseau** — le
+    /// domaine d'un scelleur — et s'échappe donc comme le reste.
+    pub comment: Option<&'a [u8]>,
+}
+
 /// Une ligne du rapport : tous les messages qui se ressemblaient (§7.2).
 ///
 /// # Ce qui fait qu'une ligne est UNE ligne
@@ -217,6 +268,10 @@ pub struct Row<'a> {
     /// L'évaluation SPF. **Elle n'est pas optionnelle** : SPF rend toujours un
     /// verdict, fût-il `none`, et le schéma en attend un.
     pub spf_auth: SpfAuth<'a>,
+    /// Pourquoi la politique n'a pas été appliquée, si elle visait ce message
+    /// et qu'on a passé outre. `None` dans tous les autres cas — et c'est le
+    /// seul cas tant que la liste des scelleurs crus est vide.
+    pub reason: Option<OverrideReason<'a>>,
 }
 
 /// Un rapport ouvert, en attente de ses lignes.
@@ -294,6 +349,17 @@ impl<'a> Records<'a> {
             .champ(b"        ", b"dkim", mot_du_verdict(row.dkim))?;
         self.plume
             .champ(b"        ", b"spf", mot_du_verdict(row.spf))?;
+        // §7.2 : le motif SUIT les deux verdicts, dans `policy_evaluated`. Le
+        // domaine y lit que son `fail` n'a pas été refusé, et pourquoi.
+        if let Some(motif) = row.reason {
+            self.plume.pousser(b"        <reason>\n")?;
+            self.plume
+                .champ(b"          ", b"type", motif.kind.name())?;
+            if let Some(commentaire) = motif.comment {
+                self.plume.champ(b"          ", b"comment", commentaire)?;
+            }
+            self.plume.pousser(b"        </reason>\n")?;
+        }
         self.plume
             .pousser(b"      </policy_evaluated>\n    </row>\n")?;
 

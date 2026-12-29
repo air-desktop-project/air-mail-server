@@ -1055,16 +1055,22 @@ fn un_corps_qui_n_est_pas_un_objet_fait_refuser() {
 #[test]
 fn un_message_range_rend_son_uid() {
     let mut place = [0_u8; 64];
-    let ecrit = super::write_uid_cree(1792, &mut place).expect("composable");
-    assert_eq!(std::str::from_utf8(ecrit), Ok(r#"{"uid":1792}"#));
+    let ecrit = super::write_uid_cree(1792, 1_756_900_000, &mut place).expect("composable");
+    assert_eq!(
+        std::str::from_utf8(ecrit),
+        Ok(r#"{"uid":1792,"uidValidity":1756900000}"#)
+    );
 }
 
 /// Et un tampon trop court est une erreur, pas un document tronqué.
 #[test]
 fn un_uid_qui_ne_tient_pas_est_refuse() {
-    for taille in 0..12 {
+    for taille in 0..37 {
         let mut place = std::vec![0_u8; taille];
-        assert!(super::write_uid_cree(1792, &mut place).is_err(), "{taille}");
+        assert!(
+            super::write_uid_cree(1792, 1_756_900_000, &mut place).is_err(),
+            "{taille}"
+        );
     }
 }
 
