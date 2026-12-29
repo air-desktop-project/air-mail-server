@@ -137,6 +137,7 @@ dependencies = [
  "ams-sasl",
  "ams-session",
  "ams-spf",
+ "ams-suites",
  "ams-tlsrpt",
  "arbitrary",
  "libfuzzer-sys",
@@ -144,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "ams-api"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-proto-http",
  "ams-sasl",
@@ -153,14 +154,14 @@ dependencies = [
 
 [[package]]
 name = "ams-arc"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-dkim",
 ]
 
 [[package]]
 name = "ams-asl"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "air-locator-client",
  "air-locator-id",
@@ -170,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "ams-attest"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "p256",
  "p384",
@@ -180,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "ams-auth"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-mime",
  "ams-sasl",
@@ -191,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "ams-config"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-auth",
  "ams-guard",
@@ -199,13 +200,14 @@ dependencies = [
  "ams-proto-smtp",
  "ams-queue",
  "ams-sasl",
+ "ams-suites",
  "capnp",
  "sha2",
 ]
 
 [[package]]
 name = "ams-dkim"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ed25519-dalek",
  "rsa",
@@ -214,23 +216,23 @@ dependencies = [
 
 [[package]]
 name = "ams-dmarc"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-dns"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-field-codec"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-guard"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-h3"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-proto-h3",
  "ams-proto-http",
@@ -240,19 +242,19 @@ dependencies = [
 
 [[package]]
 name = "ams-index"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-mime"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-mtasts"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-proto-h2"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-field-codec",
  "ams-proto-http",
@@ -260,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "ams-proto-h3"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-field-codec",
  "ams-proto-http",
@@ -269,27 +271,27 @@ dependencies = [
 
 [[package]]
 name = "ams-proto-http"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-proto-imap"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-proto-pop3"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-proto-quic"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-proto-smtp"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-push"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -299,11 +301,11 @@ dependencies = [
 
 [[package]]
 name = "ams-queue"
-version = "0.2.88"
+version = "0.2.89"
 
 [[package]]
 name = "ams-quic"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-proto-quic",
  "ams-quic-crypto",
@@ -311,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "ams-quic-crypto"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -324,14 +326,14 @@ dependencies = [
 
 [[package]]
 name = "ams-sasl"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "ams-session"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-api",
  "ams-mime",
@@ -345,11 +347,19 @@ dependencies = [
 
 [[package]]
 name = "ams-spf"
-version = "0.2.88"
+version = "0.2.89"
+
+[[package]]
+name = "ams-suites"
+version = "0.2.89"
+dependencies = [
+ "ams-api",
+ "ams-mime",
+]
 
 [[package]]
 name = "ams-tlsrpt"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "ams-mime",
 ]

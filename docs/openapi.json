@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "air-mail-server — API REST",
-    "version": "0.2.88",
+    "version": "0.2.89",
     "summary": "Lire et envoyer du courrier, et administrer ce serveur.",
     "description": "Ce document est ENGENDRÉ depuis la table de routage du serveur (`ams-api::catalogue`) : les chemins, les méthodes servies et la portée exigée par opération ne peuvent donc pas s'écarter de ce qui est servi, et une barrière de CI le vérifie à chaque changement.\n\nLES CORPS DE RÉPONSE DES LECTURES D'UNE BOÎTE sont décrits, avec leurs codes de succès exacts : la liste des boîtes, une boîte, une page de messages, un message, son contenu brut et le journal des changements. Leurs schémas sont fermés (`additionalProperties: false`), et les essais du serveur confrontent chaque document servi à eux.\n\nCE QU'IL NE DÉCRIT PAS ENCORE : les corps de requête, et les corps de réponse des autres opérations. Ceux-là vivent dans les gestionnaires ; les déclarer ici sans les y lire serait les inventer. Leurs succès sont donc donnés par plage (2XX).\n\nLes refus, eux, sont exacts : `application/problem+json` (RFC 9457), et les types énumérés sont ceux de l'énumération `Reason`.\n\nLa version est dans le chemin, et elle est obligatoire : `/v1/…`.\n\n`OPTIONS` est servie sur toute ressource qui existe (§9.3.7) : elle rend un 204 sans corps, portant l'en-tête `Allow`, dont ce document donne la valeur exacte par chemin. Elle exige un jeton comme le reste — `Allow` dit quelles méthodes existent, et le rendre à un inconnu ferait de ce routeur un annuaire public. Un 405 porte le même en-tête, comme §15.5.6 de RFC 9110 l'exige.",
     "license": {
@@ -1887,6 +1887,671 @@
         "soi-même"
       ],
         "description": "Exige un jeton valide, sans portée particulière.",
+        "responses": {
+          "204": {
+            "description": "Les méthodes servies, dans l'en-tête `Allow` (§9.3.7 de RFC 9110). Aucun corps.",
+            "headers": {
+              "Allow": {
+                "description": "Les méthodes que cette ressource sert.",
+                "schema": {
+                  "type": "string",
+                  "const": "GET, HEAD, OPTIONS"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      }
+    },
+    "/v1/me/vacation": {
+      "description": "Son répondeur d'absence : période, textes en une ou deux langues, une réponse par correspondant et par intervalle. Portée `submit`.",
+      "get": {
+        "summary": "Son répondeur d'absence : période, textes en une ou deux langues, une réponse par correspondant et par intervalle. Portée `submit`.",
+        "operationId": "get_v1_me_vacation",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:read`.",
+        "responses": {
+          "200": {
+            "description": "Le document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Repondeur"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "head": {
+        "summary": "Son répondeur d'absence : période, textes en une ou deux langues, une réponse par correspondant et par intervalle. Portée `submit`.",
+        "operationId": "head_v1_me_vacation",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:read`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "put": {
+        "summary": "Son répondeur d'absence : période, textes en une ou deux langues, une réponse par correspondant et par intervalle. Portée `submit`.",
+        "operationId": "put_v1_me_vacation",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "delete": {
+        "summary": "Son répondeur d'absence : période, textes en une ou deux langues, une réponse par correspondant et par intervalle. Portée `submit`.",
+        "operationId": "delete_v1_me_vacation",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "options": {
+        "summary": "Son répondeur d'absence : période, textes en une ou deux langues, une réponse par correspondant et par intervalle. Portée `submit`.",
+        "operationId": "options_v1_me_vacation",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:read`.",
+        "responses": {
+          "204": {
+            "description": "Les méthodes servies, dans l'en-tête `Allow` (§9.3.7 de RFC 9110). Aucun corps.",
+            "headers": {
+              "Allow": {
+                "description": "Les méthodes que cette ressource sert.",
+                "schema": {
+                  "type": "string",
+                  "const": "GET, HEAD, PUT, DELETE, OPTIONS"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      }
+    },
+    "/v1/me/forwarding": {
+      "description": "Son renvoi : jusqu'à trois destinations, copie toujours gardée, messages sensibles jamais renvoyés. Vers l'extérieur seulement si l'administration l'a ouvert. Portée `submit`.",
+      "get": {
+        "summary": "Son renvoi : jusqu'à trois destinations, copie toujours gardée, messages sensibles jamais renvoyés. Vers l'extérieur seulement si l'administration l'a ouvert. Portée `submit`.",
+        "operationId": "get_v1_me_forwarding",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:read`.",
+        "responses": {
+          "200": {
+            "description": "Le document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Renvoi"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "head": {
+        "summary": "Son renvoi : jusqu'à trois destinations, copie toujours gardée, messages sensibles jamais renvoyés. Vers l'extérieur seulement si l'administration l'a ouvert. Portée `submit`.",
+        "operationId": "head_v1_me_forwarding",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:read`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "put": {
+        "summary": "Son renvoi : jusqu'à trois destinations, copie toujours gardée, messages sensibles jamais renvoyés. Vers l'extérieur seulement si l'administration l'a ouvert. Portée `submit`.",
+        "operationId": "put_v1_me_forwarding",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "delete": {
+        "summary": "Son renvoi : jusqu'à trois destinations, copie toujours gardée, messages sensibles jamais renvoyés. Vers l'extérieur seulement si l'administration l'a ouvert. Portée `submit`.",
+        "operationId": "delete_v1_me_forwarding",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "options": {
+        "summary": "Son renvoi : jusqu'à trois destinations, copie toujours gardée, messages sensibles jamais renvoyés. Vers l'extérieur seulement si l'administration l'a ouvert. Portée `submit`.",
+        "operationId": "options_v1_me_forwarding",
+        "tags": [
+        "submit"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `submit:read`.",
+        "responses": {
+          "204": {
+            "description": "Les méthodes servies, dans l'en-tête `Allow` (§9.3.7 de RFC 9110). Aucun corps.",
+            "headers": {
+              "Allow": {
+                "description": "Les méthodes que cette ressource sert.",
+                "schema": {
+                  "type": "string",
+                  "const": "GET, HEAD, PUT, DELETE, OPTIONS"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      }
+    },
+    "/v1/me/followups": {
+      "description": "Le journal de ses suites : chaque réponse et chaque renvoi, donnés ou écartés, et pourquoi.",
+      "get": {
+        "summary": "Le journal de ses suites : chaque réponse et chaque renvoi, donnés ou écartés, et pourquoi.",
+        "operationId": "get_v1_me_followups",
+        "tags": [
+        "mail"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `mail:read`.",
+        "parameters": [
+        {
+          "$ref": "#/components/parameters/limit"
+        }
+      ],
+        "responses": {
+          "200": {
+            "description": "Le document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalDesSuites"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "head": {
+        "summary": "Le journal de ses suites : chaque réponse et chaque renvoi, donnés ou écartés, et pourquoi.",
+        "operationId": "head_v1_me_followups",
+        "tags": [
+        "mail"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `mail:read`.",
+        "parameters": [
+        {
+          "$ref": "#/components/parameters/limit"
+        }
+      ],
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "options": {
+        "summary": "Le journal de ses suites : chaque réponse et chaque renvoi, donnés ou écartés, et pourquoi.",
+        "operationId": "options_v1_me_followups",
+        "tags": [
+        "mail"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `mail:read`.",
         "responses": {
           "204": {
             "description": "Les méthodes servies, dans l'en-tête `Allow` (§9.3.7 de RFC 9110). Aucun corps.",
@@ -6377,6 +7042,710 @@
         }
       }
     },
+    "/v1/accounts/{compte}/vacation": {
+      "description": "Le répondeur d'absence de ce compte.",
+      "parameters": [
+      {
+          "name": "compte",
+          "in": "path",
+          "required": true,
+          "description": "L'identifiant du compte.",
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        }
+    ],
+      "get": {
+        "summary": "Le répondeur d'absence de ce compte.",
+        "operationId": "get_v1_accounts_compte_vacation",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "responses": {
+          "200": {
+            "description": "Le document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Repondeur"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "head": {
+        "summary": "Le répondeur d'absence de ce compte.",
+        "operationId": "head_v1_accounts_compte_vacation",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "put": {
+        "summary": "Le répondeur d'absence de ce compte.",
+        "operationId": "put_v1_accounts_compte_vacation",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "delete": {
+        "summary": "Le répondeur d'absence de ce compte.",
+        "operationId": "delete_v1_accounts_compte_vacation",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "options": {
+        "summary": "Le répondeur d'absence de ce compte.",
+        "operationId": "options_v1_accounts_compte_vacation",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "responses": {
+          "204": {
+            "description": "Les méthodes servies, dans l'en-tête `Allow` (§9.3.7 de RFC 9110). Aucun corps.",
+            "headers": {
+              "Allow": {
+                "description": "Les méthodes que cette ressource sert.",
+                "schema": {
+                  "type": "string",
+                  "const": "GET, HEAD, PUT, DELETE, OPTIONS"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      }
+    },
+    "/v1/accounts/{compte}/forwarding": {
+      "description": "Le renvoi de ce compte. Seul chemin qui ouvre le renvoi vers l'extérieur (`externalAllowed`).",
+      "parameters": [
+      {
+          "name": "compte",
+          "in": "path",
+          "required": true,
+          "description": "L'identifiant du compte.",
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        }
+    ],
+      "get": {
+        "summary": "Le renvoi de ce compte. Seul chemin qui ouvre le renvoi vers l'extérieur (`externalAllowed`).",
+        "operationId": "get_v1_accounts_compte_forwarding",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "responses": {
+          "200": {
+            "description": "Le document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Renvoi"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "head": {
+        "summary": "Le renvoi de ce compte. Seul chemin qui ouvre le renvoi vers l'extérieur (`externalAllowed`).",
+        "operationId": "head_v1_accounts_compte_forwarding",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "put": {
+        "summary": "Le renvoi de ce compte. Seul chemin qui ouvre le renvoi vers l'extérieur (`externalAllowed`).",
+        "operationId": "put_v1_accounts_compte_forwarding",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "delete": {
+        "summary": "Le renvoi de ce compte. Seul chemin qui ouvre le renvoi vers l'extérieur (`externalAllowed`).",
+        "operationId": "delete_v1_accounts_compte_forwarding",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:write`.",
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "options": {
+        "summary": "Le renvoi de ce compte. Seul chemin qui ouvre le renvoi vers l'extérieur (`externalAllowed`).",
+        "operationId": "options_v1_accounts_compte_forwarding",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "responses": {
+          "204": {
+            "description": "Les méthodes servies, dans l'en-tête `Allow` (§9.3.7 de RFC 9110). Aucun corps.",
+            "headers": {
+              "Allow": {
+                "description": "Les méthodes que cette ressource sert.",
+                "schema": {
+                  "type": "string",
+                  "const": "GET, HEAD, PUT, DELETE, OPTIONS"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      }
+    },
+    "/v1/accounts/{compte}/followups": {
+      "description": "Le journal des suites de ce compte.",
+      "parameters": [
+      {
+          "name": "compte",
+          "in": "path",
+          "required": true,
+          "description": "L'identifiant du compte.",
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        }
+    ],
+      "get": {
+        "summary": "Le journal des suites de ce compte.",
+        "operationId": "get_v1_accounts_compte_followups",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "parameters": [
+        {
+          "$ref": "#/components/parameters/limit"
+        }
+      ],
+        "responses": {
+          "200": {
+            "description": "Le document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalDesSuites"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "head": {
+        "summary": "Le journal des suites de ce compte.",
+        "operationId": "head_v1_accounts_compte_followups",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "parameters": [
+        {
+          "$ref": "#/components/parameters/limit"
+        }
+      ],
+        "responses": {
+          "2XX": {
+            "description": "Succès. Le code exact et le schéma du corps ne sont pas encore décrits — voir la description du document."
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      },
+      "options": {
+        "summary": "Le journal des suites de ce compte.",
+        "operationId": "options_v1_accounts_compte_followups",
+        "tags": [
+        "admin"
+      ],
+        "description": "Exige un jeton dont la portée ouvre `admin:read`.",
+        "responses": {
+          "204": {
+            "description": "Les méthodes servies, dans l'en-tête `Allow` (§9.3.7 de RFC 9110). Aucun corps.",
+            "headers": {
+              "Allow": {
+                "description": "Les méthodes que cette ressource sert.",
+                "schema": {
+                  "type": "string",
+                  "const": "GET, HEAD, OPTIONS"
+                }
+              }
+            }
+          },
+          "400": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "401": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "403": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "404": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "405": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "409": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "410": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "413": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "429": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "500": {
+          "$ref": "#/components/responses/Probleme"
+        },
+          "default": {
+          "$ref": "#/components/responses/Probleme"
+        }
+        }
+      }
+    },
     "/v1/domains": {
       "description": "Les domaines que ce serveur héberge.",
       "get": {
@@ -7312,7 +8681,9 @@
           "/problems/unknown-encoding",
           "/problems/too-many-requests",
           "/problems/attestation-refused",
-          "/problems/service-unavailable"
+          "/problems/service-unavailable",
+          "/problems/rule-refused",
+          "/problems/external-forwarding-closed"
         ]
           },
           "title": {
@@ -7843,6 +9214,246 @@
             "items": {
               "$ref": "#/components/schemas/Partie"
             }
+          }
+        }
+      },
+      "Repondeur": {
+        "type": "object",
+        "description": "Le répondeur d'absence d'un compte. `GET` le rend même sans répondeur posé : les valeurs par défaut, `updatedAt` à `null`. `PUT` prend la même forme ; `active` et `updatedAt` y sont admis et ignorés.",
+        "required": [
+          "enabled",
+          "start",
+          "end",
+          "language",
+          "subject",
+          "text",
+          "secondLanguage",
+          "secondSubject",
+          "secondText",
+          "intervalDays",
+          "onlyDirect",
+          "active",
+          "updatedAt"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "description": "L'interrupteur du titulaire.",
+            "type": "boolean"
+          },
+          "start": {
+            "description": "Le premier instant couvert, en secondes depuis l'époque ; `null` : depuis toujours.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "end": {
+            "description": "Le premier instant qui ne l'est plus (exclu) ; `null` : sans fin. Doit suivre `start`.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "language": {
+            "description": "L'étiquette de langue du premier texte (RFC 5646, au plus 35 octets).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "Le sujet, au plus 200 octets ; `null` : `Auto: ` suivi du sujet reçu.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "Le texte, au plus 4 096 octets ; exigé quand `enabled`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secondLanguage": {
+            "description": "L'étiquette de la seconde langue, facultative.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secondSubject": {
+            "description": "Le sujet dans la seconde langue ; les deux sujets s'écrivent `premier / second`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secondText": {
+            "description": "Le texte dans la seconde langue ; il suit le premier après une ligne `--`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "intervalDays": {
+            "description": "Une réponse par correspondant et par tant de jours, de 1 à 30 ; 7 par défaut (RFC 5230 §4.1).",
+            "type": "integer",
+            "minimum": 0
+          },
+          "onlyDirect": {
+            "description": "Ne répondre que si une adresse du compte est nommée dans `To`, `Cc` ou `Bcc` ; vrai par défaut.",
+            "type": "boolean"
+          },
+          "active": {
+            "description": "Calculé : `enabled`, et l'instant présent dans la période.",
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "description": "La dernière écriture, en secondes depuis l'époque ; `null` sans répondeur posé.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "Renvoi": {
+        "type": "object",
+        "description": "Le renvoi d'un compte. Les messages sensibles (codes, réinitialisations, alertes de connexion), ceux mis en quarantaine ou suspects, et les boucles ne sont jamais renvoyés. `PUT` prend la même forme ; `active` et `updatedAt` y sont admis et ignorés.",
+        "required": [
+          "enabled",
+          "start",
+          "end",
+          "destinations",
+          "keepCopy",
+          "excludeLists",
+          "externalAllowed",
+          "active",
+          "updatedAt"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "description": "L'interrupteur du titulaire.",
+            "type": "boolean"
+          },
+          "start": {
+            "description": "Le premier instant couvert ; `null` : depuis toujours.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "end": {
+            "description": "Le premier instant qui ne l'est plus (exclu) ; `null` : sans fin.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "destinations": {
+            "description": "Où renvoyer : de 1 à 3 adresses quand `enabled`, sans doublon, aucune du compte lui-même.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "keepCopy": {
+            "description": "La boîte garde sa copie. Toujours vrai : `false` est refusé.",
+            "type": "boolean"
+          },
+          "excludeLists": {
+            "description": "Ne pas renvoyer les listes de diffusion ni les envois en masse ; vrai par défaut.",
+            "type": "boolean"
+          },
+          "externalAllowed": {
+            "description": "L'administration a ouvert le renvoi hors de ce serveur pour ce compte. Ne s'écrit que sous `/v1/accounts/{compte}/forwarding` ; ignoré ailleurs.",
+            "type": "boolean"
+          },
+          "active": {
+            "description": "Calculé : `enabled`, et l'instant présent dans la période.",
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "description": "La dernière écriture ; `null` sans renvoi posé.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "JournalDesSuites": {
+        "type": "object",
+        "description": "Les suites données ou écartées, des plus récentes aux plus anciennes.",
+        "required": [
+          "entries"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "entries": {
+            "description": "Les entrées.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Suite"
+            }
+          }
+        }
+      },
+      "Suite": {
+        "type": "object",
+        "description": "Une réponse ou un renvoi, donné ou écarté. Ni le sujet ni le contenu n'y figurent.",
+        "required": [
+          "at",
+          "event",
+          "correspondent",
+          "to",
+          "reason",
+          "messageId"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "description": "Quand, en secondes depuis l'époque.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "event": {
+            "description": "`vacation.replied`, `vacation.skipped`, `forwarding.forwarded` ou `forwarding.skipped`.",
+            "type": "string"
+          },
+          "correspondent": {
+            "description": "Le chemin de retour du message reçu ; vide pour un chemin nul.",
+            "type": "string"
+          },
+          "to": {
+            "description": "Vers qui la suite est partie, ou serait partie.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "description": "Pourquoi elle a été écartée : un code stable de la spécification ; `null` si elle est partie.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messageId": {
+            "description": "Le `Message-ID` du message reçu, sans chevrons.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

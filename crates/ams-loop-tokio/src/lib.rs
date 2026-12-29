@@ -121,7 +121,7 @@ pub use connection::{
     DkimTally, DmarcTally, Outcome, Service, Summary, Timeouts, TlsMode, serve_connection,
     serve_connection_from, serve_connection_with,
 };
-pub use delivery::{Delivery, DeliveryFailure, Origin};
+pub use delivery::{Delivery, DeliveryFailure, Origin, Provenance};
 pub use dkim::{
     ArcResult, DkimChecker, DkimResult, DkimSigner, DkimStream, DkimVerdict, PublicationDkim,
     Urandom, publication_dkim,

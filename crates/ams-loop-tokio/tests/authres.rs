@@ -16,7 +16,7 @@ mod commun;
 
 use ams_guard::Thresholds;
 use ams_loop_tokio::{
-    Delivery, DeliveryFailure, DmarcChecker, Resolver, Service, SharedGuard, Timeouts,
+    Delivery, DeliveryFailure, DmarcChecker, Provenance, Resolver, Service, SharedGuard, Timeouts,
     serve_connection,
 };
 use ams_mime::{AUTHRES_MAX, AUTHRES_RESERVE};
@@ -45,6 +45,8 @@ struct Temoin {
     sait_ecarter: bool,
     /// Le message, tel qu'il a été diffusé.
     corps: Vec<u8>,
+    /// Ce que la boucle a dit de l'expéditeur, et combien de fois.
+    provenances: Vec<Provenance>,
 }
 
 impl Delivery for Temoin {
@@ -52,7 +54,17 @@ impl Delivery for Temoin {
         self.reserve = combien;
     }
     fn trace(&mut self, entete: &[u8]) {
+        // **LA PROVENANCE PRÉCÈDE LA TRACE** : la remise la connaît quand elle
+        // complète l'en-tête.
+        assert_eq!(
+            self.provenances.len(),
+            1,
+            "provenance donnée avant la trace"
+        );
         self.trace = entete.to_vec();
+    }
+    fn provenance(&mut self, provenance: Provenance) {
+        self.provenances.push(provenance);
     }
     fn quarantine(&mut self) -> bool {
         self.ecarte = true;
@@ -167,6 +179,15 @@ async fn la_boucle_reserve_puis_donne_l_en_tete_non_rempli() {
         std::string::String::from_utf8(temoin.trace).expect("ASCII"),
         "Authentication-Results: mail.example.com;\r\n\tdmarc=fail header.from=example.com\r\n"
     );
+    // **LES SUITES LE SAVENT AUSSI** : DMARC a condamné sans rattrapage, et
+    // rien n'authentifie le chemin de retour — SPF n'a pas été conduit.
+    assert_eq!(
+        temoin.provenances,
+        [Provenance {
+            authenticated_return_path: false,
+            dmarc_spoofed: true,
+        }]
+    );
     // ET LE MESSAGE DU PAIR N'EST PAS TOUCHÉ — il suit les deux en-têtes que
     // §4.4 exige, dans l'ordre où ce paragraphe les place : le `Return-Path:`
     // de la remise finale, puis la trace.
@@ -196,6 +217,8 @@ async fn sans_rien_a_verifier_l_en_tete_dit_none() {
     let trace = std::string::String::from_utf8(temoin.trace).expect("ASCII");
     assert_eq!(trace, "Authentication-Results: mail.example.com; none\r\n");
     assert!(!temoin.ecarte, "rien n'est mis de côté sans DMARC");
+    // Rien de vérifié, rien d'établi : ni condamnation, ni authentification.
+    assert_eq!(temoin.provenances, [Provenance::default()]);
 }
 
 // ── LA QUARANTAINE ──────────────────────────────────────────────────────────

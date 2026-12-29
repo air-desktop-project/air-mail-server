@@ -70,10 +70,10 @@ fn le_message_seul_prolonge_le_resume() {
     );
 }
 
-/// **LES SIX LECTURES ONT LEUR SUCCÈS**, et rien d'autre n'en a — ni une autre
+/// **LES DOUZE LECTURES ONT LEUR SUCCÈS**, et rien d'autre n'en a — ni une autre
 /// ressource, ni un autre verbe.
 #[test]
-fn les_six_lectures_ont_leur_succes() {
+fn les_douze_lectures_ont_leur_succes() {
     let boite = "INBOX";
     for (ressource, nom) in [
         (Resource::Mailboxes, Some("ListeDeBoites")),
@@ -82,6 +82,21 @@ fn les_six_lectures_ont_leur_succes() {
         (Resource::Message { boite, uid: 1 }, Some("MessageSeul")),
         (Resource::Changes { boite }, Some("Changements")),
         (Resource::MessageRaw { boite, uid: 1 }, None),
+        (Resource::OwnVacation, Some("Repondeur")),
+        (
+            Resource::AccountVacation { compte: "ada" },
+            Some("Repondeur"),
+        ),
+        (Resource::OwnForwarding, Some("Renvoi")),
+        (
+            Resource::AccountForwarding { compte: "ada" },
+            Some("Renvoi"),
+        ),
+        (Resource::OwnFollowups, Some("JournalDesSuites")),
+        (
+            Resource::AccountFollowups { compte: "ada" },
+            Some("JournalDesSuites"),
+        ),
     ] {
         let dit = succes(ressource, Method::Get).expect("publié");
         assert_eq!(dit.schema, nom, "{ressource:?}");

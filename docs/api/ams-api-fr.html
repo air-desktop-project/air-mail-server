@@ -421,11 +421,12 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   <tbody>
     <tr><td><code>400</code></td><td><code>/problems/bad-request</code></td><td>Chemin refusé, JSON illisible ou ambigu, message illisible, corps de compte invalide</td></tr>
     <tr><td><code>401</code></td><td><code>/problems/unauthorized</code></td><td>Jeton absent, illisible, mal scellé, ou expiré. Porte <code>www-authenticate: Bearer</code></td></tr>
-    <tr><td><code>403</code></td><td><code>/problems/forbidden</code></td><td><strong>Uniquement</strong> : le mot de passe actuel présenté lors d'un changement de secret ne correspond pas</td></tr>
+    <tr><td><code>403</code></td><td><code>/problems/forbidden</code></td><td>Le mot de passe actuel présenté lors d'un changement de secret ne correspond pas ; ou, sous <code>/problems/external-forwarding-closed</code>, un renvoi vers une adresse hors des domaines hébergés alors que l'administration ne l'a pas ouvert</td></tr>
     <tr><td><code>404</code></td><td><code>/problems/not-found</code></td><td>La ressource n'existe pas, <em>ou</em> votre jeton n'ouvre pas la portée qu'elle exige</td></tr>
     <tr><td><code>405</code></td><td><code>/problems/method-not-allowed</code></td><td>La ressource existe mais pas avec ce verbe. Porte <code>allow</code></td></tr>
     <tr><td><code>414</code></td><td><code>/problems/uri-too-long</code></td><td>Plus de segments que le serveur n'en retient</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/attestation-refused</code></td><td>L'attestation d'une clef — Android ou App Attest — n'est pas recevable (enrôlement, appairage)</td></tr>
+    <tr><td><code>422</code></td><td><code>/problems/rule-refused</code></td><td>Un répondeur ou un renvoi hors de ses bornes : période inversée, texte vide ou trop long, intervalle hors de 1 à 30 jours, plus de trois destinations, une destination qui est le compte lui-même, <code>keepCopy</code> à <code>false</code></td></tr>
     <tr><td><code>429</code></td><td><code>/problems/too-many-requests</code></td><td>Cet appareil demande plus vite que son débit (voir <a href="#limites">Limites</a>). Porte <code>retry-after: 1</code> : revenez dans une seconde</td></tr>
     <tr><td><code>500</code>, <code>501</code></td><td><code>/problems/internal</code>, <code>/problems/not-implemented</code></td><td>Une faute du serveur, ou une ressource qu'il ne sert pas</td></tr>
     <tr><td><code>503</code></td><td><code>/problems/service-unavailable</code></td><td>Temporaire : réessayez plus tard. Aux portes qui se passent de jeton (<code>/v1/tokens</code>, <code>/v1/sessions</code>, <code>/v1/devices</code>), aucun compte ne s'ouvre pour l'instant — ce n'est pas un refus de vos identifiants, ne les redemandez pas</td></tr>
@@ -1035,6 +1036,41 @@ PUT /v1/me/push
   <p>Il ne s'écrit pas (<code>405</code>) : un journal qu'on peut retoucher ne prouve rien. Sans répertoire configuré, <code>501</code>.</p>
 </div>
 
+<div class="ressource" id="r-repondeur">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/me/vacation</span><span class="portee">submit:read</span></div>
+  <div class="ligne"><span class="verbe put">PUT</span><span class="chemin">/v1/me/vacation</span><span class="portee">submit:write</span></div>
+  <div class="ligne"><span class="verbe delete">DELETE</span><span class="chemin">/v1/me/vacation</span><span class="portee">submit:write</span></div>
+  <pre><code>{ "enabled": true, "start": 1798761600, "end": 1799366400,
+  "language": "fr", "subject": "Absent", "text": "De retour le 8 janvier.",
+  "secondLanguage": "en", "secondSubject": "Away", "secondText": "Back on 8 January.",
+  "intervalDays": 7, "onlyDirect": true, "active": false, "updatedAt": 1798675200 }</code></pre>
+  <p><strong>Le répondeur d'absence</strong> (0.2.89), côté serveur : il répond même quand aucun client n'est ouvert. <code>start</code> et <code>end</code> bornent la période (en secondes, <code>end</code> exclu, <code>null</code> : sans borne) ; <code>active</code> dit s'il répond <em>maintenant</em>. Un texte en une ou deux langues ; <strong>une réponse par correspondant et par intervalle</strong> (<code>intervalDays</code>, 7 par défaut, de 1 à 30), comme l'extension <code>vacation</code> de Sieve (RFC 5230). <code>onlyDirect</code> : ne répondre que si l'une de vos adresses figure dans <code>To</code> ou <code>Cc</code>.</p>
+  <p><code>GET</code> rend toujours un document, les valeurs par défaut s'il n'y a rien. <code>PUT</code> remplace le répondeur entier et rend sa nouvelle forme ; <code>active</code> et <code>updatedAt</code> y sont admis et ignorés. Réécrire le répondeur oublie les correspondants déjà servis.</p>
+  <p><strong>Il ne répond jamais</strong> à l'enveloppe vide, à une réponse automatique (<code>Auto-Submitted</code>), à une liste ou un envoi en masse (<code>List-Id</code>, <code>Precedence</code>), à un rapport de remise, à une adresse de robot (<code>mailer-daemon</code>, <code>no-reply</code>, <code>owner-…</code>, <code>…-request</code>), à un message mis en quarantaine ou qui échoue en DMARC, ni à un chemin de retour qu'aucune authentification n'a établi. La réponse porte <code>Auto-Submitted: auto-replied</code>, <code>In-Reply-To</code> et <code>References</code>, elle est signée comme le reste du courrier et part par la file sortante ; au plus 20 réponses par heure. Chaque écriture s'inscrit au journal d'audit (<code>vacation.set</code>, <code>vacation.removed</code>).</p>
+</div>
+
+<div class="ressource" id="r-renvoi">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/me/forwarding</span><span class="portee">submit:read</span></div>
+  <div class="ligne"><span class="verbe put">PUT</span><span class="chemin">/v1/me/forwarding</span><span class="portee">submit:write</span></div>
+  <div class="ligne"><span class="verbe delete">DELETE</span><span class="chemin">/v1/me/forwarding</span><span class="portee">submit:write</span></div>
+  <pre><code>{ "enabled": true, "start": null, "end": null,
+  "destinations": ["alice@example.org"], "keepCopy": true, "excludeLists": true,
+  "externalAllowed": false, "active": true, "updatedAt": 1798675200 }</code></pre>
+  <p><strong>Le renvoi</strong> (0.2.89) : ce qui arrive part aussi vers une à trois adresses, et <strong>la copie reste dans la boîte</strong> (<code>keepCopy</code> ne peut valoir que <code>true</code>). Ne partent pas : les messages sensibles — codes de connexion, réinitialisations de mot de passe, alertes de connexion —, ceux mis en quarantaine ou qui échouent en DMARC, ceux qui ont déjà été renvoyés par ce compte ou qui ont fait trop de sauts, et, avec <code>excludeLists</code> (par défaut), les listes et les envois en masse. Au plus 50 messages renvoyés par heure.</p>
+  <p><strong>Vers un autre compte de ce serveur</strong>, le message est remis directement. <strong>Vers l'extérieur</strong>, il faut que l'administration l'ait ouvert pour ce compte (<code>externalAllowed</code>) : sinon <code>403</code>, <code>/problems/external-forwarding-closed</code>. Le message part sous le chemin de retour du compte, intact, avec sa signature DKIM d'origine et un en-tête <code>X-AMS-Forwarded</code>.</p>
+  <p><strong>Chaque écriture dépose un avis dans votre boîte de réception</strong> — quelles destinations, quand, d'où, par vous ou par l'administration — et s'inscrit au journal d'audit (<code>forwarding.set</code> avec les destinations, <code>forwarding.removed</code>). Un renvoi posé à votre insu se voit à la prochaine relève.</p>
+</div>
+
+<div class="ressource">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/me/followups</span><span class="portee">mail:read</span></div>
+  <pre><code>{ "entries": [
+  { "at": 1798675260, "event": "vacation.skipped", "correspondent": "news@example.com",
+    "to": [], "reason": "list", "messageId": "x1@example.com" },
+  { "at": 1798675200, "event": "forwarding.forwarded", "correspondent": "bob@example.org",
+    "to": ["alice@example.org"], "reason": null, "messageId": "abc@example.org" } ] }</code></pre>
+  <p><strong>Le journal des suites</strong> (0.2.89) : chaque réponse envoyée ou retenue, chaque renvoi fait ou écarté, avec <strong>pourquoi</strong> (<code>reason</code>, un code stable : <code>list</code>, <code>auto-submitted</code>, <code>already-replied</code>, <code>sensitive</code>, <code>external-closed</code>, <code>rate</code>…). Il est tenu à part du journal d'audit, pour qu'une rafale de messages écartés ne puisse pas en chasser une connexion. <code>?limit=</code> comme pour l'audit ; sans journal d'audit configuré, <code>501</code>.</p>
+</div>
+
 <h3 id="r-admin"><span class="numero">5.9</span>Administration</h3>
 
 <div class="ressource">
@@ -1048,6 +1084,13 @@ PUT /v1/me/push
 <div class="ressource">
   <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/accounts/{compte}/audit</span><span class="portee">admin:read</span></div>
   <p>Le journal d'audit d'un compte, sous la même forme que <code>/v1/me/audit</code>. Sur la machine du serveur, <code>air-mail-admin audit &lt;config&gt; --login &lt;compte&gt;</code> le lit aussi. Un compte retiré emporte son journal : un compte recréé sous le même nom n'y lirait pas d'où se connectait l'ancien titulaire.</p>
+</div>
+
+<div class="ressource">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/accounts/{compte}/vacation</span><span class="portee">admin:read</span></div>
+  <div class="ligne"><span class="verbe put">PUT</span><span class="chemin">/v1/accounts/{compte}/forwarding</span><span class="portee">admin:write</span></div>
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/accounts/{compte}/followups</span><span class="portee">admin:read</span></div>
+  <p>Le <a href="#r-repondeur">répondeur</a>, le <a href="#r-renvoi">renvoi</a> et le journal des suites d'un compte (0.2.89), sous les mêmes formes et avec les mêmes verbes que sous <code>/v1/me</code>. <strong>C'est le seul chemin qui ouvre le renvoi vers l'extérieur</strong> : <code>"externalAllowed": true</code> dans un <code>PUT</code> de <code>…/forwarding</code> ; envoyé par le titulaire, ce champ est ignoré. L'ouverture et la fermeture s'inscrivent au journal d'audit du compte (<code>forwarding.external-allowed</code>, <code>forwarding.external-closed</code>). Un compte retiré emporte ses règles et son journal des suites.</p>
 </div>
 
 <div class="ressource">

@@ -17,6 +17,9 @@ ams-auth = { workspace = true }
 # oppose : la constante vit là où la RFC est implémentée, pas ici.
 ams-sasl = { workspace = true }
 ams-index = { workspace = true }
+# Ce qu un répondeur et un renvoi ont le droit d être : la même validation
+# que l API, pour qu une règle posée à la main ne contourne rien.
+ams-suites = { workspace = true }
 capnp = { workspace = true }
 # Le condensat des fichiers du registre, et de l objet des messages.
 sha2 = { workspace = true }

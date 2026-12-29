@@ -55,6 +55,7 @@ mod registre;
 mod reveil;
 mod scram;
 mod sessions;
+mod suites;
 mod webpush;
 
 use std::collections::BTreeMap;
@@ -224,6 +225,7 @@ fn monter_l_api(
     reveil: Option<Arc<crate::reveil::Reveil>>,
     vapid: Option<String>,
     audit: Option<Arc<crate::audit::Audit>>,
+    suites: Arc<crate::suites::Suites>,
     juge: crate::attestation::Juge,
     file: Option<ams_loop_tokio::Spool>,
     message_max: usize,
@@ -403,6 +405,9 @@ fn monter_l_api(
                 Some(audit) => api.avec_audit(audit),
                 None => api,
             };
+            // **ET LES RÉPONDEURS ET LES RENVOIS** (0.2.89), les mêmes que ceux
+            // de la remise SMTP.
+            let api = api.avec_suites(suites);
             // **ET CE QU'ON EXIGE DE L'ATTESTATION D'UNE CLEF ANDROID** (0.2.39).
             let api = api.avec_attestation(juge);
             // **ET LA CLÉ QUI SCELLE LES INVITATIONS**, la même que celle des
@@ -1183,6 +1188,50 @@ async fn dire_la_publication(
             domaines.len()
         );
     }
+}
+
+/// Ouvre les répondeurs et les renvois (0.2.89), à côté du magasin des
+/// comptes : `<comptes>.suites` pour les règles, `<comptes>.suites-memoire`
+/// pour les correspondants déjà servis.
+///
+/// **TOUJOURS OUVERTS** : un fichier absent est un magasin vide, et un compte
+/// sans règle ne coûte rien à la remise. Le journal des suites, lui, n'est
+/// tenu qu'avec le journal d'audit, sous `<audit>/.suites`.
+///
+/// # Errors
+///
+/// Un magasin présent qui ne se lit pas, ou que le monde peut lire : il dit
+/// vers où le courrier d'un compte part.
+fn ouvrir_les_suites(
+    options: &Configuration,
+    audit: Option<&Arc<crate::audit::Audit>>,
+) -> Result<Arc<crate::suites::Suites>, String> {
+    let regles = format!("{}.suites", options.accounts);
+    let memoire = format!("{}.suites-memoire", options.accounts);
+    for (chemin, quoi) in [
+        (&regles, "magasin des répondeurs et des renvois"),
+        (&memoire, "mémoire des répondeurs"),
+    ] {
+        if Path::new(chemin).exists() {
+            refuser_fichier_lisible_par_tous(chemin, quoi)?;
+        }
+    }
+    let suites = crate::suites::Suites::ouvrir(PathBuf::from(&regles), PathBuf::from(&memoire))?;
+    let suites = match audit {
+        Some(audit) => {
+            let racine = audit.racine().join(".suites");
+            let journal = crate::audit::Audit::ouvrir(racine.clone()).map_err(|erreur| {
+                format!("journal des suites `{}` : {erreur}", racine.display())
+            })?;
+            suites.avec_journal(journal)
+        }
+        None => suites,
+    };
+    eprintln!(
+        "air-mail-server : répondeurs et renvois — {} compte(s) en ont, sous `{regles}` ;          renvoi vers l'extérieur fermé sauf ouverture par l'administration.",
+        suites.combien()
+    );
+    Ok(Arc::new(suites))
 }
 
 /// Refuse un fichier secret que le reste du monde peut lire.
@@ -2350,6 +2399,7 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         Some(acces) => politique.avec_acces(Arc::clone(acces)),
         None => politique,
     };
+    let suites = ouvrir_les_suites(&options, audit.as_ref())?;
     let registre = registre_de_reception(&options)?;
     // **L'ATTACHE VIT AUSSI LONGTEMPS QUE CE SERVEUR**, et c'est la raison de
     // ce `let` : la connexion EST le bail, cette valeur la possède, et sa
@@ -2754,6 +2804,7 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         reveil.clone(),
         vapid_publique.clone(),
         audit.clone(),
+        Arc::clone(&suites),
         juge.clone(),
         file.as_ref().map(|attente| attente.as_ref().clone()),
         message_max,
@@ -2975,6 +3026,7 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         let delegations_pour_la_remise = delegations.clone();
         let reveil_pour_la_remise = reveil.clone();
         let registre_pour_la_remise = registre.clone();
+        let suites_pour_la_remise = Arc::clone(&suites);
         let attente = arret();
         taches.push(tokio::spawn(async move {
             let issue = serve(
@@ -3019,6 +3071,9 @@ async fn servir(fichier: &Path) -> Result<(), String> {
                         Some(signataire) => remise.avec_dkim(signataire),
                         None => remise,
                     };
+                    // **ET SES SUITES** (0.2.89) : répondeurs et renvois.
+                    let remise =
+                        remise.avec_suites(Arc::clone(&suites_pour_la_remise), message_max);
                     match file_pour_la_remise.clone() {
                         Some(file) => remise.avec_file(file, message_max),
                         None => remise,

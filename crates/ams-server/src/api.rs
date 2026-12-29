@@ -210,6 +210,9 @@ pub struct ApiMaildir {
     /// Le registre des clés d'idempotence, qui vit à côté des brouillons.
     /// `None` : le champ `Idempotency-Key` est ignoré.
     idempotence: Option<Arc<crate::idempotence::Idempotence>>,
+    /// Les répondeurs et les renvois (0.2.89). `None` : les routes
+    /// `…/vacation`, `…/forwarding` et `…/followups` rendent 501.
+    suites: Option<Arc<crate::suites::Suites>>,
 }
 
 /// Combien de mots de passe applicatifs un compte peut avoir.
@@ -263,6 +266,7 @@ impl ApiMaildir {
             acces: None,
             brouillons: None,
             idempotence: None,
+            suites: None,
             // ET PAS D'INVITATIONS SANS CLÉ : voir `avec_scellement`.
             scellement: None,
             // NI DE SESSIONS PAR CLEF SANS DOMAINE : voir `avec_domaine`.
@@ -304,6 +308,13 @@ impl ApiMaildir {
         self
     }
 
+    /// Lui donne les répondeurs et les renvois.
+    #[must_use]
+    pub fn avec_suites(mut self, suites: Arc<crate::suites::Suites>) -> Self {
+        self.suites = Some(suites);
+        self
+    }
+
     /// Lui donne le journal d'audit.
     #[must_use]
     pub fn avec_audit(mut self, audit: Arc<crate::audit::Audit>) -> Self {
@@ -336,43 +347,59 @@ impl ApiMaildir {
         limite: Option<u16>,
         sortie: &'o mut [u8],
     ) -> Served<'o> {
-        let Some(audit) = self.audit.as_ref() else {
-            return pas_encore(sortie);
-        };
-        let limite = limite
-            .map_or(crate::audit::LIMITE_PAR_DEFAUT, usize::from)
-            .min(crate::audit::LIMITE_MAX);
-        let entrees = audit.lire(compte, limite);
-        let pied: &[u8] = b"]}";
-        let mut corps: std::vec::Vec<u8> = std::vec::Vec::from(&b"{\"entries\":["[..]);
-        for entree in &entrees {
-            let virgule = usize::from(corps.len() > b"{\"entries\":[".len());
-            let besoin = corps
-                .len()
-                .saturating_add(virgule)
-                .saturating_add(entree.len())
-                .saturating_add(pied.len());
-            if besoin > sortie.len() {
-                break;
-            }
-            if virgule == 1 {
-                corps.push(b',');
-            }
-            corps.extend_from_slice(entree);
-        }
-        corps.extend_from_slice(pied);
-        let Some(place) = sortie.get_mut(..corps.len()) else {
-            return notre_faute();
-        };
-        place.copy_from_slice(&corps);
-        Served {
-            status: StatusCode::OK,
-            media: JSON_MEDIA_TYPE,
-            body: place,
-            ..Served::default()
-        }
+        servir_un_journal(self.audit.as_deref(), compte, limite, sortie)
     }
+}
 
+/// Les entrées les plus récentes de ce journal pour ce compte, sous
+/// `{"entries":[…]}` — celui d'audit comme celui des suites.
+///
+/// **CE QUI NE TIENT PAS NE SORT PAS** : la réponse s'arrête à la dernière
+/// entrée entière qui tient, plutôt que d'échouer.
+fn servir_un_journal<'o>(
+    journal: Option<&crate::audit::Audit>,
+    compte: &str,
+    limite: Option<u16>,
+    sortie: &'o mut [u8],
+) -> Served<'o> {
+    let Some(audit) = journal else {
+        return pas_encore(sortie);
+    };
+    let limite = limite
+        .map_or(crate::audit::LIMITE_PAR_DEFAUT, usize::from)
+        .min(crate::audit::LIMITE_MAX);
+    let entrees = audit.lire(compte, limite);
+    let pied: &[u8] = b"]}";
+    let mut corps: std::vec::Vec<u8> = std::vec::Vec::from(&b"{\"entries\":["[..]);
+    for entree in &entrees {
+        let virgule = usize::from(corps.len() > b"{\"entries\":[".len());
+        let besoin = corps
+            .len()
+            .saturating_add(virgule)
+            .saturating_add(entree.len())
+            .saturating_add(pied.len());
+        if besoin > sortie.len() {
+            break;
+        }
+        if virgule == 1 {
+            corps.push(b',');
+        }
+        corps.extend_from_slice(entree);
+    }
+    corps.extend_from_slice(pied);
+    let Some(place) = sortie.get_mut(..corps.len()) else {
+        return notre_faute();
+    };
+    place.copy_from_slice(&corps);
+    Served {
+        status: StatusCode::OK,
+        media: JSON_MEDIA_TYPE,
+        body: place,
+        ..Served::default()
+    }
+}
+
+impl ApiMaildir {
     /// Note au journal ce qu'une requête réussie a fait, quand son chemin dit
     /// tout ce qu'il faut en savoir.
     ///
@@ -814,6 +841,12 @@ impl ApiMaildir {
         // lirait d'où se connectait quelqu'un d'autre.
         if let Some(audit) = self.audit.as_ref() {
             audit.oublier(nom);
+        }
+        // **SES RÉPONDEURS, SES RENVOIS ET LEUR JOURNAL PARTENT AVEC LUI**
+        // (0.2.89) : un compte recréé sous ce nom renverrait sinon son
+        // courrier vers les destinations de l'ancien.
+        if let Some(suites) = self.suites.as_ref() {
+            suites.retirer(nom);
         }
         // Et ce que le réveil a compté pour lui s'oublie : un compte recréé
         // sous ce nom n'hérite pas des compteurs de l'ancien.
@@ -2766,6 +2799,11 @@ impl ApiMaildir {
         if let Some(table) = self.delegations.clone() {
             remise = remise.avec_delegations(table);
         }
+        // **UN MESSAGE DÉPOSÉ PAR L'API DONNE LES MÊMES SUITES** que s'il était
+        // entré par SMTP : le répondeur d'un collègue répond aux deux.
+        if let Some(suites) = self.suites.clone() {
+            remise = remise.avec_suites(suites, self.message_max);
+        }
         remise
     }
 
@@ -3615,6 +3653,24 @@ impl Api for ApiMaildir {
             // boîte déléguée n'est pas à qui l'atteint.
             Resource::OwnAudit => self.journal_d_audit(acteur, query.limit, sortie),
             Resource::AccountAudit { compte } => self.journal_d_audit(compte, query.limit, sortie),
+            // **SES PROPRES RÈGLES, PAR `acteur`** : un délégué n'installe pas
+            // de répondeur sur la boîte qu'il atteint.
+            Resource::OwnVacation => {
+                self.repondeur(acteur, method, body, Par::Titulaire, source, sortie)
+            }
+            Resource::OwnForwarding => {
+                self.renvoi(acteur, method, body, Par::Titulaire, source, sortie)
+            }
+            Resource::OwnFollowups => self.journal_des_suites(acteur, query.limit, sortie),
+            Resource::AccountVacation { compte } => {
+                self.repondeur(compte, method, body, Par::Administration, source, sortie)
+            }
+            Resource::AccountForwarding { compte } => {
+                self.renvoi(compte, method, body, Par::Administration, source, sortie)
+            }
+            Resource::AccountFollowups { compte } => {
+                self.journal_des_suites(compte, query.limit, sortie)
+            }
             Resource::Delegates { compte } => self.delegues_de(compte, sortie),
             Resource::Delegate { compte, delegue } if matches!(method, Method::Delete) => {
                 self.retirer_une_delegation(compte, delegue, sortie)
@@ -4986,6 +5042,9 @@ fn pas_encore(sortie: &mut [u8]) -> Served<'_> {
         },
     }
 }
+
+mod suites;
+use suites::Par;
 
 #[cfg(test)]
 mod tests {

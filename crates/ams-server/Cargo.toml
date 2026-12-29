@@ -44,6 +44,8 @@ ams-queue = { workspace = true }
 ams-store = { workspace = true }
 ams-auth = { workspace = true }
 ams-sasl = { workspace = true }
+# Le répondeur d'absence et le renvoi : règles, exclusions, composition.
+ams-suites = { workspace = true }
 air-tls = { workspace = true }
 ams-tls-systeme = { workspace = true }
 # Web Push (0.2.33) : chiffrer un réveil, signer le jeton VAPID.

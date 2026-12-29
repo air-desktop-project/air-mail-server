@@ -1,0 +1,16 @@
+[package]
+name = "ams-suites"
+description = "Répondeur d'absence et renvoi : règles, exclusions et composition, sans entrée-sortie"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ams-mime = { workspace = true }
+ams-api = { workspace = true }
+
+[lints]
+workspace = true

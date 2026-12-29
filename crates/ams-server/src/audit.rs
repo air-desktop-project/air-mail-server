@@ -171,6 +171,38 @@ pub enum Evenement<'a> {
     },
     /// L'administration a émis une invitation pour ce compte.
     InvitationEmise,
+    /// Le répondeur d'absence a été posé ou remplacé (0.2.89).
+    RepondeurPose {
+        /// `self` ou `admin`.
+        par: &'static str,
+    },
+    /// Le répondeur d'absence a été retiré.
+    RepondeurRetire {
+        /// `self` ou `admin`.
+        par: &'static str,
+    },
+    /// Le renvoi a été posé ou remplacé (0.2.89).
+    ///
+    /// **SES DESTINATIONS S'ÉCRIVENT** : un renvoi est la façon la plus
+    /// discrète de faire suivre une boîte compromise, et le titulaire doit
+    /// pouvoir lire, après coup, vers où.
+    RenvoiPose {
+        /// `self` ou `admin`.
+        par: &'static str,
+        /// Les destinations, séparées par des virgules.
+        destinations: &'a str,
+    },
+    /// Le renvoi a été retiré.
+    RenvoiRetire {
+        /// `self` ou `admin`.
+        par: &'static str,
+    },
+    /// L'administration a ouvert, ou refermé, le renvoi vers l'extérieur pour
+    /// ce compte.
+    RenvoiExterne {
+        /// Ouvert, ou refermé.
+        ouvert: bool,
+    },
 }
 
 impl Evenement<'_> {
@@ -193,6 +225,12 @@ impl Evenement<'_> {
             Self::Abonnement { .. } => "push.subscribed",
             Self::Desabonnement { .. } => "push.unsubscribed",
             Self::InvitationEmise => "invitation.issued",
+            Self::RepondeurPose { .. } => "vacation.set",
+            Self::RepondeurRetire { .. } => "vacation.removed",
+            Self::RenvoiPose { .. } => "forwarding.set",
+            Self::RenvoiRetire { .. } => "forwarding.removed",
+            Self::RenvoiExterne { ouvert: true } => "forwarding.external-allowed",
+            Self::RenvoiExterne { ouvert: false } => "forwarding.external-closed",
         }
     }
 }
@@ -229,7 +267,11 @@ pub fn ligne(evenement: Evenement<'_>, source: Option<&str>, quand: u64) -> Vec<
             return ligne_de_delegation(evenement.nom(), titulaire, delegue, source, quand);
         }
         Evenement::Abonnement { appareil, canal } => (Some(appareil), Some(canal)),
-        Evenement::InvitationEmise => (None, None),
+        Evenement::InvitationEmise | Evenement::RenvoiExterne { .. } => (None, None),
+        Evenement::RepondeurPose { par }
+        | Evenement::RepondeurRetire { par }
+        | Evenement::RenvoiPose { par, .. }
+        | Evenement::RenvoiRetire { par } => (None, Some(par)),
     };
     let nom = match evenement {
         Evenement::ApplicatifCree { nom, .. } => Some(nom),
@@ -239,7 +281,14 @@ pub fn ligne(evenement: Evenement<'_>, source: Option<&str>, quand: u64) -> Vec<
         Evenement::ConnexionCourrier { applicatif, .. } => applicatif,
         _ => None,
     };
-    let mut place = std::vec![0_u8; 1024];
+    let destinations = match evenement {
+        Evenement::RenvoiPose { destinations, .. } => Some(destinations),
+        _ => None,
+    };
+    // **DE QUOI TENIR TROIS ADRESSES ENTIÈRES** : les destinations d'un renvoi
+    // ne se coupent pas — une adresse tronquée dans un journal d'audit ne dit
+    // plus vers où le courrier est parti.
+    let mut place = std::vec![0_u8; 2048];
     let ecrit = {
         let mut json = ams_api::Json::new(&mut place);
         (|| {
@@ -254,6 +303,9 @@ pub fn ligne(evenement: Evenement<'_>, source: Option<&str>, quand: u64) -> Vec<
             }
             if let Some(id) = applicatif {
                 json.field_str("appPassword", borne(id))?;
+            }
+            if let Some(liste) = destinations {
+                json.field_str("destinations", liste)?;
             }
             json.end_object()?;
             json.finish().map(<[u8]>::len)
@@ -368,6 +420,12 @@ impl Audit {
         }))
     }
 
+    /// Le répertoire de ce journal.
+    #[must_use]
+    pub fn racine(&self) -> &std::path::Path {
+        &self.racine
+    }
+
     /// Note un événement — mais AU PLUS une fois par `intervalle` secondes pour
     /// ce compte, cet événement, ce détail et cette adresse (0.2.38).
     ///
@@ -422,8 +480,26 @@ impl Audit {
         if ams_auth::check_login(compte).is_err() {
             return;
         }
-        let ligne = ligne(evenement, source, quand);
-        if ligne.is_empty() {
+        self.noter_ligne(compte, ligne(evenement, source, quand));
+    }
+
+    /// Ajoute cette ligne, déjà écrite, au journal de ce compte — fin de ligne
+    /// comprise, ou ajoutée.
+    ///
+    /// C'est ce qu'emploie le journal des suites (0.2.89) : ses lignes ont une
+    /// autre forme que les événements d'audit, et la même machinerie —
+    /// rotation, fil d'écriture, perte comptée — les écrit.
+    ///
+    /// **UNE LIGNE QUI N'A PAS LA FORME D'UNE ENTRÉE NE S'ÉCRIT PAS** : elle ne
+    /// se relirait pas, et elle ferait perdre la suivante à la relecture.
+    pub fn noter_ligne(&self, compte: &str, mut ligne: Vec<u8>) {
+        if ams_auth::check_login(compte).is_err() {
+            return;
+        }
+        if !ligne.ends_with(b"\n") {
+            ligne.push(b'\n');
+        }
+        if entree_valide(&ligne).is_none() {
             return;
         }
         let ordre = Ordre::Ecrire {

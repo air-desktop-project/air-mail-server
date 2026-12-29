@@ -69,6 +69,7 @@ CRATES_SANS_IO=(
     ams-config
     ams-index
     ams-api
+    ams-suites
     # LA GRAMMAIRE DE LA LIGNE DE COMMANDE EN FAIT PARTIE, et elle n'y était pas.
     # Elle vivait dans `ams-admin`, exemptée par le `main.rs` de cette crate — le
     # seul fichier des deux qui lise et écrive. Une grammaire pure de 1 700

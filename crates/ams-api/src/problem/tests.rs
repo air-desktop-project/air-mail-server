@@ -22,7 +22,7 @@ use crate::error::Reason;
 /// Le `match` ci-dessous la rend exhaustive **à la compilation** : un motif de
 /// plus ne compile pas tant qu'on ne l'y a pas mis. C'est la même discipline
 /// que `Resource::scope`, et pour la même raison.
-fn toutes() -> [Reason; 41] {
+fn toutes() -> [Reason; 43] {
     // Ce `match` ne sert qu'à faire échouer la compilation si un motif
     // s'ajoute : sa valeur est jetée, sa VÉRIFICATION est tout l'objet.
     const fn _exhaustive(reason: Reason) -> u8 {
@@ -68,6 +68,8 @@ fn toutes() -> [Reason; 41] {
             Reason::AccountsUnavailable => 38,
             Reason::ResponseTooLarge => 39,
             Reason::RangeNotSatisfiable => 40,
+            Reason::RuleRefused => 41,
+            Reason::ExternalForwardingClosed => 42,
         }
     }
     [
@@ -112,6 +114,8 @@ fn toutes() -> [Reason; 41] {
         Reason::AccountsUnavailable,
         Reason::ResponseTooLarge,
         Reason::RangeNotSatisfiable,
+        Reason::RuleRefused,
+        Reason::ExternalForwardingClosed,
     ]
 }
 
@@ -421,4 +425,20 @@ fn une_remise_indisponible_dit_503_des_deux_cotes() {
     assert!(dit.contains("/problems/service-unavailable"), "{dit}");
     // **ON NE DIT PAS AU CLIENT CE QUI A MANQUÉ**, mais on lui dit quoi faire.
     assert!(dit.contains("réessayez"), "{dit}");
+}
+
+/// **UNE RÈGLE REFUSÉE ET UN RENVOI EXTERNE FERMÉ ONT CHACUN LEUR TYPE** : le
+/// client doit pouvoir dire « corrigez ceci » dans le premier cas, et
+/// « demandez à l'administration » dans le second.
+#[test]
+fn les_refus_des_suites_se_nomment() {
+    let regle = document(Reason::RuleRefused);
+    assert!(regle.contains("/problems/rule-refused"), "{regle}");
+    assert!(regle.contains("\"status\":422"), "{regle}");
+    let externe = document(Reason::ExternalForwardingClosed);
+    assert!(
+        externe.contains("/problems/external-forwarding-closed"),
+        "{externe}"
+    );
+    assert!(externe.contains("\"status\":403"), "{externe}");
 }

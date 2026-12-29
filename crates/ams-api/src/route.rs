@@ -265,6 +265,21 @@ pub enum Resource<'o> {
     /// l'exploitant. Il ne s'écrit pas : un journal qu'on peut retoucher ne
     /// prouve rien.
     OwnAudit,
+    /// `/v1/me/vacation` — le répondeur d'absence de qui appelle : `GET` le
+    /// lit, `PUT` le pose ou le remplace, `DELETE` le retire.
+    ///
+    /// **LA PORTÉE EST `submit`** : le répondeur fait émettre le serveur au nom
+    /// du compte. Un jeton de lecture seule ne doit pas pouvoir le poser.
+    OwnVacation,
+    /// `/v1/me/forwarding` — le renvoi de qui appelle : `GET`, `PUT`, `DELETE`.
+    ///
+    /// **LA PORTÉE EST `submit`**, pour la même raison, et davantage : un
+    /// renvoi posé avec un jeton de quinze minutes ferait suivre la boîte pour
+    /// toujours.
+    OwnForwarding,
+    /// `/v1/me/followups` — le journal des suites données ou écartées :
+    /// réponses, renvois, et pourquoi. Il se lit, et c'est tout.
+    OwnFollowups,
     /// `/v1/accounts/{compte}/devices` — les appareils d'un compte : `GET` les
     /// liste, `DELETE` les révoque TOUS (0.2.41). **ADMINISTRATION SEULE.**
     ///
@@ -287,6 +302,25 @@ pub enum Resource<'o> {
     /// `/v1/accounts/{compte}/audit` — le journal d'audit d'un compte.
     /// **ADMINISTRATION SEULE.**
     AccountAudit {
+        /// Le compte.
+        compte: &'o str,
+    },
+    /// `/v1/accounts/{compte}/vacation` — le répondeur d'un compte.
+    /// **ADMINISTRATION SEULE.**
+    AccountVacation {
+        /// Le compte.
+        compte: &'o str,
+    },
+    /// `/v1/accounts/{compte}/forwarding` — le renvoi d'un compte.
+    /// **ADMINISTRATION SEULE**, et seul chemin qui ouvre le renvoi vers
+    /// l'extérieur (`externalAllowed`).
+    AccountForwarding {
+        /// Le compte.
+        compte: &'o str,
+    },
+    /// `/v1/accounts/{compte}/followups` — le journal des suites d'un compte.
+    /// **ADMINISTRATION SEULE.**
+    AccountFollowups {
         /// Le compte.
         compte: &'o str,
     },
@@ -475,7 +509,10 @@ impl Resource<'_> {
             | Self::Delegate { .. }
             | Self::AccountAudit { .. }
             | Self::AccountDevices { .. }
-            | Self::AccountDevice { .. } => Area::Admin,
+            | Self::AccountDevice { .. }
+            | Self::AccountVacation { .. }
+            | Self::AccountForwarding { .. }
+            | Self::AccountFollowups { .. } => Area::Admin,
             // **UN BROUILLON EST UNE SOUMISSION EN COURS** : il vit sous la même
             // portée qu'elle, et un jeton qui ne peut pas soumettre ne peut pas
             // non plus préparer ce qu'il ne pourra pas envoyer.
@@ -484,7 +521,15 @@ impl Resource<'_> {
             | Self::Draft { .. }
             | Self::DraftAttachments { .. }
             | Self::DraftAttachment { .. }
-            | Self::DraftSend { .. } => Area::Submit,
+            | Self::DraftSend { .. }
+            // **UNE RÈGLE QUI FAIT ÉMETTRE LE SERVEUR** au nom du compte est
+            // une soumission différée : elle en demande la portée, en lecture
+            // comme en écriture.
+            | Self::OwnVacation
+            | Self::OwnForwarding => Area::Submit,
+            // **LE JOURNAL DES SUITES DIT À QUI L'ON A ÉCRIT** : c'est de la
+            // correspondance, et il se lit sous la portée du courrier.
+            Self::OwnFollowups => Area::Mail,
             Self::Health | Self::Metrics => Area::Observe,
         };
         Some(Scope::one(domaine, droit(method)))
@@ -541,6 +586,14 @@ impl Resource<'_> {
             Self::Delegates { .. } | Self::OwnDelegations => &[Method::Get, Method::Head],
             // **UN JOURNAL D'AUDIT SE LIT, ET C'EST TOUT.**
             Self::OwnAudit | Self::AccountAudit { .. } => &[Method::Get, Method::Head],
+            // **NI CELUI DES SUITES** : il consigne ce que le serveur a fait.
+            Self::OwnFollowups | Self::AccountFollowups { .. } => &[Method::Get, Method::Head],
+            Self::OwnVacation
+            | Self::OwnForwarding
+            | Self::AccountVacation { .. }
+            | Self::AccountForwarding { .. } => {
+                &[Method::Get, Method::Head, Method::Put, Method::Delete]
+            }
             Self::AccountDevices { .. } => &[Method::Get, Method::Head, Method::Delete],
             Self::AccountDevice { .. } => &[Method::Delete],
             Self::Delegate { .. } => &[Method::Put, Method::Delete],
@@ -592,10 +645,12 @@ impl Resource<'_> {
             // quelque part. Sans lui, la réponse serait « tout » — ce que la liste
             // des messages rend déjà, et mieux.
             Self::Changes { .. } => requete.since.is_some() && requete.before.is_none(),
-            // Le journal d'audit ne se lit que par la fin : `limit`, et rien d'autre.
-            Self::OwnAudit | Self::AccountAudit { .. } => {
-                requete.before.is_none() && requete.since.is_none()
-            }
+            // Le journal d'audit et celui des suites ne se lisent que par la fin :
+            // `limit`, et rien d'autre.
+            Self::OwnAudit
+            | Self::AccountAudit { .. }
+            | Self::OwnFollowups
+            | Self::AccountFollowups { .. } => requete.before.is_none() && requete.since.is_none(),
             _ => requete.is_empty(),
         }
     }
@@ -695,38 +750,44 @@ impl Resource<'_> {
             Self::OwnAppPassword { .. } => 11,
             Self::OwnDelegations => 12,
             Self::OwnAudit => 13,
-            Self::Mailboxes => 14,
-            Self::Mailbox { .. } => 15,
-            Self::Messages { .. } => 16,
-            Self::Message { .. } => 17,
-            Self::MessageRaw { .. } => 18,
-            Self::MessagePart { .. } => 19,
-            Self::Changes { .. } => 20,
-            Self::Search { .. } => 21,
-            Self::Copy { .. } => 22,
-            Self::Move { .. } => 23,
-            Self::Drafts => 24,
-            Self::Draft { .. } => 25,
-            Self::DraftAttachments { .. } => 26,
-            Self::DraftAttachment { .. } => 27,
-            Self::DraftSend { .. } => 28,
-            Self::DraftStore { .. } => 29,
-            Self::Submissions => 30,
-            Self::Accounts => 31,
-            Self::Account { .. } => 32,
-            Self::AccountPassword { .. } => 33,
-            Self::AccountAddresses { .. } => 34,
-            Self::Delegates { .. } => 35,
-            Self::Delegate { .. } => 36,
-            Self::AccountDevices { .. } => 37,
-            Self::AccountDevice { .. } => 38,
-            Self::AccountAudit { .. } => 39,
-            Self::Domains => 40,
-            Self::Bans => 41,
-            Self::Ban { .. } => 42,
-            Self::Health => 43,
-            Self::Metrics => 44,
-            Self::OpenApi => 45,
+            Self::OwnVacation => 14,
+            Self::OwnForwarding => 15,
+            Self::OwnFollowups => 16,
+            Self::Mailboxes => 17,
+            Self::Mailbox { .. } => 18,
+            Self::Messages { .. } => 19,
+            Self::Message { .. } => 20,
+            Self::MessageRaw { .. } => 21,
+            Self::MessagePart { .. } => 22,
+            Self::Changes { .. } => 23,
+            Self::Search { .. } => 24,
+            Self::Copy { .. } => 25,
+            Self::Move { .. } => 26,
+            Self::Drafts => 27,
+            Self::Draft { .. } => 28,
+            Self::DraftAttachments { .. } => 29,
+            Self::DraftAttachment { .. } => 30,
+            Self::DraftSend { .. } => 31,
+            Self::DraftStore { .. } => 32,
+            Self::Submissions => 33,
+            Self::Accounts => 34,
+            Self::Account { .. } => 35,
+            Self::AccountPassword { .. } => 36,
+            Self::AccountAddresses { .. } => 37,
+            Self::Delegates { .. } => 38,
+            Self::Delegate { .. } => 39,
+            Self::AccountDevices { .. } => 40,
+            Self::AccountDevice { .. } => 41,
+            Self::AccountAudit { .. } => 42,
+            Self::AccountVacation { .. } => 43,
+            Self::AccountForwarding { .. } => 44,
+            Self::AccountFollowups { .. } => 45,
+            Self::Domains => 46,
+            Self::Bans => 47,
+            Self::Ban { .. } => 48,
+            Self::Health => 49,
+            Self::Metrics => 50,
+            Self::OpenApi => 51,
         }
     }
 }
@@ -863,6 +924,9 @@ fn designer<'o>(segments: &Segments<'o>) -> Result<Resource<'o>, Error> {
                 "delegates" => Ok(Resource::Delegates { compte }),
                 "audit" => Ok(Resource::AccountAudit { compte }),
                 "devices" => Ok(Resource::AccountDevices { compte }),
+                "vacation" => Ok(Resource::AccountVacation { compte }),
+                "forwarding" => Ok(Resource::AccountForwarding { compte }),
+                "followups" => Ok(Resource::AccountFollowups { compte }),
                 _ => Err(manque),
             }
         }
@@ -876,6 +940,9 @@ fn designer<'o>(segments: &Segments<'o>) -> Result<Resource<'o>, Error> {
         }),
         ("me", 3) if segments.get(2) == "delegations" => Ok(Resource::OwnDelegations),
         ("me", 3) if segments.get(2) == "audit" => Ok(Resource::OwnAudit),
+        ("me", 3) if segments.get(2) == "vacation" => Ok(Resource::OwnVacation),
+        ("me", 3) if segments.get(2) == "forwarding" => Ok(Resource::OwnForwarding),
+        ("me", 3) if segments.get(2) == "followups" => Ok(Resource::OwnFollowups),
         ("me", 3) if segments.get(2) == "password" => Ok(Resource::OwnPassword),
         ("me", 3) if segments.get(2) == "devices" => Ok(Resource::OwnDevices),
         ("me", 4) if segments.get(2) == "devices" => Ok(Resource::OwnDevice {

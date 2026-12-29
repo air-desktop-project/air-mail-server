@@ -261,6 +261,23 @@ pub enum Reason {
     HeaderTooLong,
     /// Le bloc d'en-tête du message ne se lit pas.
     UnreadableHeader,
+    /// Un répondeur ou un renvoi qui n'a pas le droit d'être : une valeur hors
+    /// de ses bornes, une période inversée, un texte vide sous `enabled`, une
+    /// copie qu'on ne garderait pas, une destination qui est le compte
+    /// lui-même.
+    ///
+    /// **LE CORPS SE LISAIT** — c'est ce qui le distingue de
+    /// [`Self::BadJsonBody`] : le client a écrit ce qu'il voulait, et c'est ce
+    /// qu'il voulait qui est refusé.
+    RuleRefused,
+    /// Un renvoi vers une adresse hors des domaines de ce serveur, pour un
+    /// compte que l'administration n'a pas ouvert au renvoi externe.
+    ///
+    /// **C'EST UN `403` ET NON UN `422`** : la règle serait recevable, c'est
+    /// le droit de la poser qui manque. Le client peut le dire à son
+    /// utilisateur — « demandez à votre administrateur » — au lieu de lui
+    /// faire corriger ce qui n'est pas faux.
+    ExternalForwardingClosed,
 }
 
 impl Reason {
@@ -286,6 +303,8 @@ impl Reason {
             Self::IdempotencyKeyReused => return "/problems/idempotency-key-reused",
             Self::UnknownEncoding => return "/problems/unknown-encoding",
             Self::AttestationRefused => return "/problems/attestation-refused",
+            Self::RuleRefused => return "/problems/rule-refused",
+            Self::ExternalForwardingClosed => return "/problems/external-forwarding-closed",
             _ => {}
         }
         match self.status().value() {
@@ -308,12 +327,12 @@ impl Reason {
         }
     }
 
-    /// Les quarante et un motifs, pour les ÉNUMÉRER.
+    /// Les quarante-trois motifs, pour les ÉNUMÉRER.
     ///
     /// **C'EST UN TABLEAU, ET NON UN `match`** : il faut pouvoir les parcourir —
     /// le document OpenAPI énumère les types de refus, et un `match` ne se
     /// parcourt pas. Un essai exige qu'il les porte tous, une fois chacun.
-    pub const TOUS: [Self; 41] = [
+    pub const TOUS: [Self; 43] = [
         Self::BadPath,
         Self::PathTooLong,
         Self::NoSuchResource,
@@ -355,6 +374,8 @@ impl Reason {
         Self::AuthorNotAllowed,
         Self::HeaderTooLong,
         Self::UnreadableHeader,
+        Self::RuleRefused,
+        Self::ExternalForwardingClosed,
     ];
 
     /// Le code d'état qui va avec.
@@ -382,7 +403,7 @@ impl Reason {
             // l'information elle-même.
             Self::NoSuchResource | Self::Forbidden => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::BadPassword => StatusCode::FORBIDDEN,
+            Self::BadPassword | Self::ExternalForwardingClosed => StatusCode::FORBIDDEN,
             // §11.6.1 de RFC 9110 : « the request has not been applied because
             // it lacks valid authentication credentials ». Un jeton qui ne se
             // vérifie pas et un jeton périmé sont tous deux cela.
@@ -405,7 +426,8 @@ impl Reason {
             Self::AttachmentsNeedDraft
             | Self::IdempotencyKeyReused
             | Self::UnknownEncoding
-            | Self::AttestationRefused => StatusCode::UNPROCESSABLE_CONTENT,
+            | Self::AttestationRefused
+            | Self::RuleRefused => StatusCode::UNPROCESSABLE_CONTENT,
             // §15.6.4 de RFC 9110 : « the server is currently unable to handle
             // the request due to a temporary overload or scheduled
             // maintenance ». Une file qui n'a pas pris est de cet ordre.
@@ -475,6 +497,12 @@ impl Reason {
                 "trop de requêtes pour cet appareil ; réessayez dans une seconde"
             }
             Self::AttestationRefused => "l'attestation de la clef n'est pas recevable",
+            Self::RuleRefused => {
+                "cette règle n'est pas recevable ; ses bornes sont dans la description de l'API"
+            }
+            Self::ExternalForwardingClosed => {
+                "le renvoi hors de ce serveur n'est pas ouvert pour ce compte ; voyez avec l'administration"
+            }
             Self::DeliveryUnavailable => "la remise n'est pas possible pour l'instant ; réessayez",
             Self::AccountsUnavailable => {
                 "aucun compte ne s'ouvre pour l'instant ; réessayez plus tard"
