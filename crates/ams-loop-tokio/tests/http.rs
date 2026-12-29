@@ -1571,3 +1571,117 @@ async fn curl_lit_le_document_openapi_entier_en_http2() {
     let _ = tache.await;
     let _ = std::fs::remove_dir_all(&repertoire);
 }
+
+/// **UNE RÉPONSE QUI REMPLIT LE TRANSPORT PART ENTIÈRE, JUSQU'AU DERNIER
+/// OCTET.**
+///
+/// L'écoute et le client sont reliés par un tuyau de quatre kibioctets : le
+/// transport se remplit à coup sûr, quel que soit le débit de la machine. Le
+/// client ouvre ses fenêtres au maximum dès le départ — l'écoute n'attend
+/// jamais de crédit —, puis lit lentement et ne dit plus rien. Quand le dernier
+/// cadre est confié à TLS, le tuyau est plein, et ce que TLS n'a pas pu poser
+/// doit partir quand même : aucun autre cadre du client ne viendra le pousser.
+#[tokio::test]
+async fn une_reponse_qui_remplit_le_transport_part_entiere() {
+    let repertoire = std::env::temp_dir().join(format!("ams-http-tuyau-{}", std::process::id()));
+    std::fs::create_dir_all(&repertoire).expect("répertoire temporaire");
+    let Some((cert, cle)) = certificat_pem(&repertoire) else {
+        let _ = std::fs::remove_dir_all(&repertoire);
+        eprintln!("SAUTÉ : `openssl` n'a pas su fabriquer de certificat.");
+        return;
+    };
+    let (cote_serveur, cote_client) = tokio::io::duplex(4096);
+    let serveur = tokio::spawn(async move {
+        let guard = ams_loop_tokio::SharedGuard::new(4, ams_guard::Thresholds::default());
+        let service = ams_loop_tokio::http::HttpService {
+            limits: ams_proto_http::Limits::DEFAULT,
+            guard: &guard,
+            timeouts: ams_loop_tokio::Timeouts::default(),
+            tls: Arc::new(
+                ams_loop_tokio::http::http_server_config(&cert, &cle)
+                    .expect("configuration assemblée"),
+            ),
+            session: ams_session::http::Http::new(
+                ams_api::Key::new(b"une clef de trente-deux octets!!").expect("trente-deux"),
+                3_600 * 1_000_000,
+            )
+            .expect("une durée licite"),
+        };
+        let _ = ams_loop_tokio::http::serve_http_connection(
+            cote_serveur,
+            &service,
+            &ApiEssai,
+            ams_guard::Source::V4([192, 0, 2, 9]),
+        )
+        .await;
+    });
+    let connecteur = tokio_rustls::TlsConnector::from(client_tls(&[b"h2"]));
+    let nom = rustls::pki_types::ServerName::try_from("localhost").expect("un nom");
+    let mut flux = connecteur
+        .connect(nom, cote_client)
+        .await
+        .expect("poignée de main");
+    let (mut tampon, mut decodeur) = (Vec::new(), ams_proto_h2::hpack::Decoder::new());
+    // Réglages : `SETTINGS_INITIAL_WINDOW_SIZE` (0x4) au maximum, puis la
+    // fenêtre de la connexion ouverte d'autant.
+    let mut sortie = Vec::from(PREAMBULE);
+    sortie.extend_from_slice(&entete(6, 0x04, 0x00, 0));
+    sortie.extend_from_slice(&[0x00, 0x04, 0x7f, 0xff, 0xff, 0xff]);
+    sortie.extend_from_slice(&credit(0, 0x7fff_ffff - 65_535));
+    flux.write_all(&sortie).await.expect("écriture");
+    let jeton = ouvrir_une_session(&mut flux, &mut tampon, &mut decodeur, "gros", 1).await;
+    flux.write_all(&requete(3, b"GET", b"/v1/health", Some(&jeton), &[]))
+        .await
+        .expect("écriture");
+
+    // Le client lit lentement, et ne dit plus rien.
+    let mut recus = 0_usize;
+    let mut fini = false;
+    let mut morceau = std::vec![0_u8; 2048];
+    while !fini {
+        while let Some(tete) = tampon.get(..9) {
+            let longueur = usize::from(tete[0])
+                .saturating_mul(65_536)
+                .saturating_add(usize::from(tete[1]).saturating_mul(256))
+                .saturating_add(usize::from(tete[2]));
+            let (sorte, drapeaux) = (tete[3], tete[4]);
+            let flux_du_cadre = u32::from_be_bytes([tete[5], tete[6], tete[7], tete[8]]);
+            let total = longueur.saturating_add(9);
+            if tampon.len() < total {
+                break;
+            }
+            let charge: Vec<u8> = tampon.drain(..total).skip(9).collect();
+            if sorte == 0x00 && flux_du_cadre == 3 {
+                let attendu = gros_corps().get(recus..recus.saturating_add(charge.len()));
+                assert!(attendu == Some(&charge[..]), "corps altéré à {recus}");
+                recus = recus.saturating_add(charge.len());
+                fini = drapeaux & 0x01 != 0;
+            }
+        }
+        if fini {
+            break;
+        }
+        // **DEUX SECONDES SANS UN OCTET, C'EST UNE RÉPONSE ARRÊTÉE** : le
+        // client ne dit plus rien, et l'écoute n'a aucune raison d'attendre.
+        let lus =
+            tokio::time::timeout(std::time::Duration::from_secs(2), flux.read(&mut morceau)).await;
+        let Ok(Ok(lus)) = lus else {
+            break;
+        };
+        if lus == 0 {
+            break;
+        }
+        tampon.extend_from_slice(&morceau[..lus]);
+        tokio::time::sleep(std::time::Duration::from_micros(100)).await;
+    }
+    assert!(
+        fini,
+        "la réponse doit finir : {recus} octets reçus sur {}",
+        gros_corps().len()
+    );
+    assert_eq!(recus, gros_corps().len());
+
+    drop(flux);
+    let _ = serveur.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}

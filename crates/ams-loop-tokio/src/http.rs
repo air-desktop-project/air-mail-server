@@ -1540,15 +1540,27 @@ where
     Ok(remplis.saturating_add(lus))
 }
 
-/// Écrit tout, ou échoue.
+/// Écrit tout et le fait partir, ou échoue.
+///
+/// # ÉCRIRE N'EST PAS ENVOYER
+///
+/// Sous TLS, `write_all` rend la main dès que la couche de chiffrement a
+/// ACCEPTÉ les octets — même si le transport, plein, n'en a rien pris : ils
+/// restent dans le tampon de TLS. Rien ne les en fera sortir tant qu'on
+/// n'écrira pas de nouveau ou qu'on ne videra pas. Après le dernier cadre d'une
+/// réponse, l'écoute retourne lire : sans ce vidage, la fin de la réponse
+/// attendrait le prochain cadre du client, qui attend lui-même cette fin.
 async fn ecrire<S>(flux: &mut S, octets: &[u8], service: &HttpService<'_>) -> Result<(), Error>
 where
     S: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(service.timeouts.data, flux.write_all(octets))
-        .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(Error::Io)
+    tokio::time::timeout(service.timeouts.data, async {
+        flux.write_all(octets).await?;
+        flux.flush().await
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
+    .map_err(Error::Io)
 }
 
 /// Dit au pair pourquoi l'on s'en va, puis s'en va.
