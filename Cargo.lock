@@ -264,6 +264,7 @@ name = "ams-api"
 version = "0.2.90"
 dependencies = [
  "ams-proto-http",
+ "ams-proto-imap",
  "ams-sasl",
  "sha2 0.11.3",
 ]

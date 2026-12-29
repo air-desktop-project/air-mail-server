@@ -4,10 +4,13 @@
 
 //! Le document décrit-il l'API telle qu'elle est servie ?
 
-use ams_api::CATALOGUE;
+use ams_api::{CATALOGUE, Query};
 use ams_proto_http::Method;
 
-use super::{Objet, VERBES, document, echapper, identifiant, parametres_acceptes, verbe};
+use super::{
+    NOMS_DE_REQUETE, Objet, VERBES, document, echapper, identifiant, parametres_acceptes, poser,
+    verbe,
+};
 
 /// Ce que le document dit sous ce chemin, et rien d'autre.
 ///
@@ -257,32 +260,125 @@ fn les_parametres_de_chemin_sont_declares() {
 /// silence.
 #[test]
 fn la_sonde_trouve_ce_que_la_regle_dit() {
-    let attendu: &[(&str, &[(&str, bool)])] = &[
+    /// Un gabarit, un verbe, et les paramètres qu'il accepte (exigés ou non).
+    type Attendu<'a> = (&'a str, Method, &'a [(&'a str, bool)]);
+    let attendu: &[Attendu<'_>] = &[
         (
             "/v1/mailboxes/{boite}/changes",
+            Method::Get,
             &[("since", true), ("limit", false)],
         ),
         (
             "/v1/mailboxes/{boite}/messages",
+            Method::Get,
             &[("before", false), ("limit", false)],
         ),
-        ("/v1/me/audit", &[("limit", false)]),
-        ("/v1/accounts/{compte}/audit", &[("limit", false)]),
-        ("/v1/health", &[]),
-        ("/v1/mailboxes", &[]),
+        // **LE DÉPÔT PREND SES DRAPEAUX ET SA DATE** (0.2.90).
+        (
+            "/v1/mailboxes/{boite}/messages",
+            Method::Post,
+            &[("flags", false), ("received", false)],
+        ),
+        // **CE QUI AGIT PAR UID PREND `uidValidity`** (0.2.90), et la lecture
+        // d'un message ne le prend pas.
+        (
+            "/v1/mailboxes/{boite}/messages/{uid}",
+            Method::Patch,
+            &[("uidValidity", false)],
+        ),
+        (
+            "/v1/mailboxes/{boite}/messages/{uid}",
+            Method::Delete,
+            &[("uidValidity", false)],
+        ),
+        ("/v1/mailboxes/{boite}/messages/{uid}", Method::Get, &[]),
+        (
+            "/v1/mailboxes/{boite}/move",
+            Method::Post,
+            &[("uidValidity", false)],
+        ),
+        (
+            "/v1/mailboxes/{boite}/copy",
+            Method::Post,
+            &[("uidValidity", false)],
+        ),
+        ("/v1/me/audit", Method::Get, &[("limit", false)]),
+        (
+            "/v1/accounts/{compte}/audit",
+            Method::Get,
+            &[("limit", false)],
+        ),
+        ("/v1/health", Method::Get, &[]),
+        ("/v1/mailboxes", Method::Get, &[]),
+        ("/v1/mailboxes/{boite}", Method::Put, &[]),
     ];
-    for (gabarit, voulu) in attendu {
+    for (gabarit, method, voulu) in attendu {
         let entree = CATALOGUE
             .iter()
             .find(|entree| entree.gabarit == *gabarit)
             .unwrap_or_else(|| panic!("{gabarit} n'est pas au catalogue"));
-        let trouve = parametres_acceptes(entree);
+        let trouve = parametres_acceptes(entree, *method);
         assert_eq!(
             trouve.as_slice(),
             *voulu,
-            "{gabarit} : la sonde et la règle ne disent pas la même chose"
+            "{gabarit} {method:?} : la sonde et la règle ne disent pas la même chose"
         );
     }
+}
+
+/// **CHAQUE NOM QUE LE DOCUMENT CONNAÎT, LA LECTURE LE CONNAÎT**, et une valeur
+/// ordinaire de chacun se lit : la liste du document n'est pas une table à
+/// part qui dériverait.
+#[test]
+fn chaque_nom_de_requete_se_lit() {
+    for (nom, valeur) in NOMS_DE_REQUETE
+        .iter()
+        .zip(["1", "1", "1", "1", "%5CSeen", "1"])
+    {
+        let brut = format!("{nom}={valeur}");
+        let lue = ams_api::parse_query(brut.as_bytes())
+            .unwrap_or_else(|_| panic!("{brut} devrait se lire"));
+        assert_eq!(lue, poser(&Query::default(), nom), "{brut}");
+    }
+}
+
+/// **LES CORPS DES ACTIONS SONT DÉCRITS, SOUS LE TYPE QUE LA SESSION EXIGE** —
+/// `application/json` pour le `PATCH`, et non `json-patch+json`.
+#[test]
+fn les_corps_des_actions_sont_decrits() {
+    let document = document();
+    let tranche = bloc(&document, "/v1/mailboxes/{boite}/messages/{uid}");
+    assert!(!tranche.contains("json-patch"), "{tranche}");
+    let patch = tranche.split("\"patch\": {").nth(1).expect("un PATCH");
+    assert!(patch.contains("\"requestBody\""), "{patch}");
+    assert!(patch.contains("\"application/json\""), "{patch}");
+    assert!(patch.contains("ModificationDeDrapeaux"), "{patch}");
+    assert!(
+        patch.contains("#/components/parameters/uidValidity"),
+        "{patch}"
+    );
+    let depot = bloc(&document, "/v1/mailboxes/{boite}/messages");
+    let post = depot.split("\"post\": {").nth(1).expect("un POST");
+    assert!(post.contains("\"message/rfc822\""), "{post}");
+    assert!(post.contains("#/components/parameters/flags"), "{post}");
+    assert!(post.contains("#/components/parameters/received"), "{post}");
+    for gabarit in ["/v1/mailboxes/{boite}/move", "/v1/mailboxes/{boite}/copy"] {
+        let tranche = bloc(&document, gabarit);
+        assert!(
+            tranche.contains("#/components/schemas/Transfert"),
+            "{tranche}"
+        );
+    }
+    assert!(
+        document.contains("\"\\\\Seen\""),
+        "le vocabulaire des drapeaux"
+    );
+    assert!(
+        document.contains("\"$Phishing\""),
+        "le vocabulaire des drapeaux"
+    );
+    // Rien d'autre ne gagne de corps décrit.
+    assert_eq!(document.matches("\"requestBody\"").count(), 4);
 }
 
 /// Un paramètre exigé s'écrit en entier ; un paramètre facultatif se référence.
@@ -313,7 +409,7 @@ fn aucun_composant_orphelin() {
         .split("\"parameters\": {")
         .nth(1)
         .expect("les composants déclarent des paramètres");
-    for nom in ["before", "limit"] {
+    for nom in ["before", "limit", "uidValidity", "flags", "received"] {
         assert!(
             composants.contains(&format!("\"{nom}\": {{")),
             "{nom} devrait être un composant"

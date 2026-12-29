@@ -1264,16 +1264,14 @@ fn verifier_le_type(
     // refusait donc le type annoncé en acceptant `application/json` pour un
     // message — mesuré en production le 2026-09-26. Aucune autre méthode sur
     // cette ressource ne porte de corps.
-    let (attendu, borne) = match resource {
-        // Un message : une soumission, un dépôt, le corps d'un brouillon.
-        Resource::Submissions | Resource::Messages { .. } | Resource::Drafts => {
-            (ams_api::MESSAGE_MEDIA_TYPE, MESSAGE_OCTETS_MAX)
-        }
-        // **UN MORCEAU DE PIÈCE JOINTE N'EST QUE DES OCTETS**, et il tient dans
-        // la même borne qu'un message : c'est ce qui borne la mémoire qu'une
-        // requête coûte, quelle que soit la taille de la pièce jointe.
-        Resource::DraftAttachment { .. } => (ams_api::OCTET_STREAM_MEDIA_TYPE, MESSAGE_OCTETS_MAX),
-        _ => (JSON_MEDIA_TYPE, BODY_OCTETS_MAX),
+    // **LE TYPE SE LIT SUR LA RESSOURCE** (`Resource::body_media`), là où le
+    // document OpenAPI le lit aussi. Un message ou un morceau de pièce jointe
+    // tient dans la borne d'un message : c'est ce qui borne la mémoire qu'une
+    // requête coûte, quelle que soit la taille de la pièce jointe.
+    let attendu = resource.body_media();
+    let borne = match attendu == JSON_MEDIA_TYPE {
+        true => BODY_OCTETS_MAX,
+        false => MESSAGE_OCTETS_MAX,
     };
     if corps.len() > borne {
         return Err(Reason::BodyTooLarge);

@@ -118,9 +118,14 @@ const DESCRIPTION: &str = concat!(
     "son contenu brut et le journal des changements. Leurs schémas sont fermés ",
     "(`additionalProperties: false`), et les essais du serveur confrontent chaque ",
     "document servi à eux.\n\n",
-    "CE QU'IL NE DÉCRIT PAS ENCORE : les corps de requête, et les corps de réponse des ",
-    "autres opérations. Ceux-là vivent dans les gestionnaires ; les déclarer ici sans ",
-    "les y lire serait les inventer. Leurs succès sont donc donnés par plage (2XX).\n\n",
+    "LES CORPS DE REQUÊTE DES ACTIONS sont décrits (0.2.90) : le `PATCH` d'un message, ",
+    "la copie, le déplacement et le dépôt, sous le type de média que le serveur exige. ",
+    "Les paramètres de requête le sont par opération : `uidValidity` sur ce qui agit par ",
+    "UID, `flags` et `received` sur le dépôt.\n\n",
+    "CE QU'IL NE DÉCRIT PAS ENCORE : les corps de requête des autres opérations, et les ",
+    "corps de réponse des opérations autres que les lectures. Ceux-là vivent dans les ",
+    "gestionnaires ; les déclarer ici sans les y lire serait les inventer. Leurs succès ",
+    "sont donc donnés par plage (2XX).\n\n",
     "Les refus, eux, sont exacts : `application/problem+json` (RFC 9457), et les types ",
     "énumérés sont ceux de l'énumération `Reason`.\n\n",
     "La version est dans le chemin, et elle est obligatoire : `/v1/…`.\n\n",
@@ -259,18 +264,17 @@ const fn decrire_le_parametre(nom: &str) -> &'static str {
 ///
 /// On cherche donc d'abord ce qui est EXIGÉ — ce sans quoi une requête vide est
 /// refusée —, puis on essaie chaque autre paramètre EN PLUS de cette base.
-fn parametres_acceptes(entree: &Entree) -> Vec<(&'static str, bool)> {
+fn parametres_acceptes(entree: &Entree, method: Method) -> Vec<(&'static str, bool)> {
     let ressource = entree.exemplaire;
-    let noms = ["since", "before", "limit"];
 
     // Le premier temps : ce qui est exigé.
-    let vide_passe = ressource.requete_permise(Method::Get, &Query::default());
+    let vide_passe = ressource.requete_permise(method, &Query::default());
     let mut base = Query::default();
     let mut exiges: Vec<&'static str> = Vec::new();
     if !vide_passe {
-        for nom in noms {
+        for nom in NOMS_DE_REQUETE {
             let essai = poser(&Query::default(), nom);
-            if ressource.requete_permise(Method::Get, &essai) {
+            if ressource.requete_permise(method, &essai) {
                 base = essai;
                 exiges.push(nom);
             }
@@ -279,17 +283,31 @@ fn parametres_acceptes(entree: &Entree) -> Vec<(&'static str, bool)> {
 
     // Le second temps : ce qui s'ajoute à cette base.
     let mut out: Vec<(&'static str, bool)> = exiges.iter().map(|nom| (*nom, true)).collect();
-    for nom in noms {
+    for nom in NOMS_DE_REQUETE {
         if exiges.contains(&nom) {
             continue;
         }
         let essai = poser(&base, nom);
-        if ressource.requete_permise(Method::Get, &essai) {
+        if ressource.requete_permise(method, &essai) {
             out.push((nom, false));
         }
     }
     out
 }
+
+/// Les noms que `ams_api::parse_query` connaît, dans l'ordre où le document
+/// les écrit.
+///
+/// `parse_query` refuse tout nom qu'elle ne connaît pas : cette liste est donc
+/// exhaustive par construction, et un essai confronte chacun à la lecture.
+const NOMS_DE_REQUETE: [&str; 6] = [
+    "since",
+    "before",
+    "limit",
+    "uidValidity",
+    "flags",
+    "received",
+];
 
 /// La même requête, ce paramètre en plus.
 fn poser(requete: &Query, nom: &str) -> Query {
@@ -298,21 +316,25 @@ fn poser(requete: &Query, nom: &str) -> Query {
         "since" => out.since = Some(1),
         "before" => out.before = Some(1),
         "limit" => out.limit = Some(1),
+        "uidValidity" => out.uid_validity = Some(1),
+        "flags" => out.flags = Some(ams_proto_imap::Flags::SEEN),
+        "received" => out.received = Some(1),
         _ => {}
     }
     out
 }
 
-/// Les paramètres de requête d'une opération de lecture.
+/// Les paramètres de requête d'une opération.
 ///
-/// **SEULEMENT EN LECTURE** : `requete_permise` ne les admet que sous `GET` et
-/// `HEAD`, et les déclarer au niveau du chemin laisserait croire qu'un `POST`
-/// les prend aussi.
-fn parametres_de_lecture(entree: &Entree, method: Method) -> Option<String> {
-    if !matches!(method, Method::Get | Method::Head) {
+/// **PAR OPÉRATION, ET NON PAR CHEMIN** : `requete_permise` dépend du verbe —
+/// la liste des messages prend `before` en `GET` et `flags` en `POST` —, et les
+/// déclarer au niveau du chemin laisserait croire que chaque verbe les prend.
+/// `OPTIONS` n'en prend aucun.
+fn parametres_de_l_operation(entree: &Entree, method: Method) -> Option<String> {
+    if matches!(method, Method::Options) {
         return None;
     }
-    let acceptes = parametres_acceptes(entree);
+    let acceptes = parametres_acceptes(entree, method);
     if acceptes.is_empty() {
         return None;
     }
@@ -358,8 +380,11 @@ fn operation(entree: &Entree, method: Method) -> String {
         &format!("[\n        \"{}\"\n      ]", etiquette(entree)),
     );
     out.texte("description", &exigence(entree, method));
-    if let Some(parametres) = parametres_de_lecture(entree, method) {
+    if let Some(parametres) = parametres_de_l_operation(entree, method) {
         out.brut("parameters", &parametres);
+    }
+    if let Some(corps) = corps_de_requete(entree.exemplaire, method) {
+        out.brut("requestBody", &corps);
     }
     // Une liste vide remplace la `security` du document (§4.8.5 d'OpenAPI) :
     // sans elle, un explorateur exigerait un jeton pour aller en chercher un.
@@ -369,6 +394,57 @@ fn operation(entree: &Entree, method: Method) -> String {
     out.brut("responses", &reponses(entree.exemplaire, method));
     out.fermer()
 }
+
+/// Le corps de requête des actions sur les messages (0.2.90).
+///
+/// # LE TYPE SE LIT SUR LA RESSOURCE, LE SENS S'ÉCRIT ICI
+///
+/// Le type de média vient de `Resource::body_media`, celui-là même que la
+/// session exige : le document ne peut pas annoncer un autre type que celui que
+/// le serveur demande. Ce que le
+/// corps veut dire, en revanche, vit dans le gestionnaire et non dans une
+/// table : il est écrit ici, pour ces quatre opérations seulement, et un essai
+/// du serveur confronte chacun à ce qu'il lit.
+fn corps_de_requete(resource: Resource<'_>, method: Method) -> Option<String> {
+    let (description, schema) = match (resource, method) {
+        (Resource::Message { .. }, Method::Patch) => (
+            "Les drapeaux à poser et à ôter, sous leurs noms d'IMAP. Au moins un des deux ; un même drapeau des deux côtés est refusé par 400, même s'il n'est qu'un parmi d'autres. Ni un JSON Patch (RFC 6902) ni un JSON Merge Patch (RFC 7396) : leurs types de média sont refusés.",
+            SCHEMA_DES_DRAPEAUX,
+        ),
+        (Resource::Copy { .. } | Resource::Move { .. }, Method::Post) => (
+            "La boîte de destination, du même compte, et jusqu'à 256 UID distincts de la boîte source. La réponse rend chaque nouvel UID, les absents dans `missing` et, pour un déplacement, les originaux copiés mais restés dans la source dans `notRemoved` (vide quand tout est parti).",
+            SCHEMA_DU_TRANSFERT,
+        ),
+        (Resource::Messages { .. }, Method::Post) => (
+            "Le message entier (RFC 5322), pièces jointes comprises, au plus 1 Mio. Ses drapeaux et sa date d'arrivée se donnent par `flags` et `received`.",
+            "",
+        ),
+        _ => return None,
+    };
+    let mut forme = Objet::new(9);
+    match schema.is_empty() {
+        true => {
+            forme.texte("type", "string");
+            forme.texte("format", "binary");
+        }
+        false => forme.texte("$ref", &format!("#/components/schemas/{schema}")),
+    }
+    let mut media = Objet::new(8);
+    media.brut("schema", &forme.fermer());
+    let mut contenu = Objet::new(7);
+    contenu.brut(resource.body_media(), &media.fermer());
+    let mut out = Objet::new(6);
+    out.texte("description", description);
+    out.brut("required", "true");
+    out.brut("content", &contenu.fermer());
+    Some(out.fermer())
+}
+
+/// Le nom du schéma du corps d'un `PATCH` de message.
+const SCHEMA_DES_DRAPEAUX: &str = "ModificationDeDrapeaux";
+
+/// Le nom du schéma du corps d'une copie ou d'un déplacement.
+const SCHEMA_DU_TRANSFERT: &str = "Transfert";
 
 /// `operationId`, déduit du gabarit et du verbe.
 ///
@@ -592,9 +668,12 @@ fn schemas_de_securite() -> String {
 /// référencé ; exigé, il est écrit en entier là où il l'est.
 fn reference_quelque_part(nom: &str) -> bool {
     CATALOGUE.iter().any(|entree| {
-        parametres_acceptes(entree)
-            .iter()
-            .any(|(candidat, exige)| *candidat == nom && !exige)
+        VERBES.iter().any(|method| {
+            entree.exemplaire.allowed().contains(method)
+                && parametres_acceptes(entree, *method)
+                    .iter()
+                    .any(|(candidat, exige)| *candidat == nom && !exige)
+        })
     })
 }
 
@@ -611,6 +690,15 @@ const fn decrire_la_requete(nom: &str) -> &'static str {
             "Les messages d'UID strictement inférieur : le curseur pour remonter dans le temps."
         }
         b"limit" => "Combien au plus. Zéro est refusé : ne rien demander n'est pas une requête.",
+        b"uidValidity" => {
+            "L'`uidValidity` sous laquelle le client a lu les UID qu'il désigne. Si la boîte ne l'a plus — supprimée puis recréée sous le même nom —, l'action est refusée par 409 (`/problems/uid-validity-changed`) et RIEN n'est touché : le client relit la boîte. Absent, l'action se fait sans cette garde."
+        }
+        b"flags" => {
+            "Les drapeaux du message déposé, sous leurs noms d'IMAP, séparés par des virgules. La barre oblique inverse s'écrit `%5C`, et seulement ainsi : `flags=%5CSeen,%5CDraft,$Junk`. Un nom inconnu, répété, ou une liste vide est refusé par 400. Absent, le message est déposé sans drapeau."
+        }
+        b"received" => {
+            "La date d'arrivée du message déposé (l'`INTERNALDATE` d'IMAP), en secondes depuis l'époque, au plus 253402300799 (31.12.9999). Absente, c'est l'heure du dépôt."
+        }
         _ => "",
     }
 }
@@ -624,7 +712,7 @@ const fn decrire_la_requete(nom: &str) -> &'static str {
 /// `before=0` ne désigne aucun UID.
 const fn minimum_de_la_requete(nom: &str) -> &'static str {
     match nom.as_bytes() {
-        b"since" => "0",
+        b"since" | b"received" => "0",
         _ => "1",
     }
 }
@@ -635,7 +723,14 @@ const fn minimum_de_la_requete(nom: &str) -> &'static str {
 /// est donc exhaustive par construction, et non par relecture.
 fn parametres_de_requete() -> String {
     let mut out = Objet::new(3);
-    for (nom, format_) in [("since", "int64"), ("before", "int32"), ("limit", "int32")] {
+    for (nom, format_) in [
+        ("since", "int64"),
+        ("before", "int32"),
+        ("limit", "int32"),
+        ("uidValidity", "int32"),
+        ("flags", ""),
+        ("received", "int64"),
+    ] {
         // **ON NE DÉCLARE QUE CE QUI EST RÉFÉRENCÉ** : un paramètre exigé
         // s'écrit en entier dans son opération, et son composant ne servirait
         // donc à personne. OpenAPI tolère un composant orphelin ; les valideurs
@@ -645,9 +740,20 @@ fn parametres_de_requete() -> String {
         }
         let description = decrire_la_requete(nom);
         let mut schema = Objet::new(6);
-        schema.texte("type", "integer");
-        schema.texte("format", format_);
-        schema.brut("minimum", minimum_de_la_requete(nom));
+        // **`flags` EST LE SEUL TEXTE** : une liste de noms, que sa
+        // description dit ; les autres sont des entiers écrits d'une seule
+        // façon.
+        match format_.is_empty() {
+            true => schema.texte("type", "string"),
+            false => {
+                schema.texte("type", "integer");
+                schema.texte("format", format_);
+                schema.brut("minimum", minimum_de_la_requete(nom));
+                if nom == "received" {
+                    schema.brut("maximum", &ams_api::RECEIVED_MAX.to_string());
+                }
+            }
+        }
         let mut parametre = Objet::new(5);
         parametre.texte("name", nom);
         parametre.texte("in", "query");
@@ -695,6 +801,99 @@ fn schemas() -> String {
     for publie in ams_api::SCHEMAS {
         out.brut(publie.nom, &schema_publie(&publie));
     }
+    out.brut(SCHEMA_DES_DRAPEAUX, &schema_des_drapeaux());
+    out.brut(SCHEMA_DU_TRANSFERT, &schema_du_transfert());
+    out.fermer()
+}
+
+/// Les dix noms de drapeaux, LUS SUR `ams-proto-imap` : c'est le vocabulaire
+/// que le `PATCH` et le dépôt acceptent, et il n'y en a pas d'autre.
+fn noms_des_drapeaux() -> Vec<String> {
+    use ams_proto_imap::Flags;
+    let tous = [
+        Flags::SEEN,
+        Flags::ANSWERED,
+        Flags::FLAGGED,
+        Flags::DELETED,
+        Flags::DRAFT,
+        Flags::MDN_SENT,
+        Flags::FORWARDED,
+        Flags::JUNK,
+        Flags::NON_JUNK,
+        Flags::PHISHING,
+    ]
+    .into_iter()
+    .fold(Flags::NONE, Flags::with);
+    let mut place = [0_u8; 256];
+    tous.write(&mut place)
+        .ok()
+        .and_then(|ecrit| core::str::from_utf8(ecrit).ok())
+        .map(|texte| texte.split(' ').map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Une liste de drapeaux, en JSON Schema.
+fn liste_de_drapeaux(description: &str) -> String {
+    let noms = noms_des_drapeaux();
+    let echappes: Vec<String> = noms.iter().map(|nom| echapper(nom)).collect();
+    let references: Vec<&str> = echappes.iter().map(String::as_str).collect();
+    let mut elements = Objet::new(7);
+    elements.texte("type", "string");
+    elements.brut("enum", &liste(&references));
+    let mut out = Objet::new(6);
+    out.texte("description", description);
+    out.texte("type", "array");
+    out.brut("uniqueItems", "true");
+    out.brut("items", &elements.fermer());
+    out.fermer()
+}
+
+/// Le corps d'un `PATCH` de message : `{"add": […], "remove": […]}`.
+fn schema_des_drapeaux() -> String {
+    let mut proprietes = Objet::new(5);
+    proprietes.brut("add", &liste_de_drapeaux("Les drapeaux à poser."));
+    proprietes.brut("remove", &liste_de_drapeaux("Les drapeaux à ôter."));
+    let mut out = Objet::new(4);
+    out.texte("type", "object");
+    out.texte(
+        "description",
+        "Au moins un des deux champs. Un drapeau présent dans les deux est refusé par 400 : la demande serait contradictoire, et aucun ordre ne la tranche.",
+    );
+    out.brut("minProperties", "1");
+    out.brut("additionalProperties", "false");
+    out.brut("properties", &proprietes.fermer());
+    out.fermer()
+}
+
+/// Le corps d'une copie ou d'un déplacement : `{"to": …, "uids": […]}`.
+fn schema_du_transfert() -> String {
+    let mut destination = Objet::new(6);
+    destination.texte("type", "string");
+    destination.texte(
+        "description",
+        "La boîte de destination, du même compte. Elle doit exister.",
+    );
+    let mut element = Objet::new(7);
+    element.texte("type", "integer");
+    element.brut("minimum", "1");
+    let mut uids = Objet::new(6);
+    uids.texte("type", "array");
+    uids.texte(
+        "description",
+        "Les UID de la boîte source, sous l'`uidValidity` que la chaîne de requête peut donner.",
+    );
+    uids.brut("minItems", "1");
+    uids.brut("maxItems", "256");
+    uids.brut("uniqueItems", "true");
+    uids.brut("items", &element.fermer());
+    let mut proprietes = Objet::new(5);
+    proprietes.brut("to", &destination.fermer());
+    proprietes.brut("uids", &uids.fermer());
+    let mut out = Objet::new(4);
+    out.texte("type", "object");
+    out.brut("required", &liste(&["to", "uids"]));
+    out.brut("additionalProperties", "false");
+    out.brut("properties", &proprietes.fermer());
     out.fermer()
 }
 

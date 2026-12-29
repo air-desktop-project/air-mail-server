@@ -399,6 +399,33 @@ fn une_soumission_porte_un_message_et_rien_d_autre() {
     let mut place = [0_u8; PLACE];
     let tour = session.request(&tete, message, MAINTENANT, &mut place);
     assert_eq!(tour.status(), StatusCode::BAD_REQUEST);
+
+    // **LE `PATCH` D'UN MESSAGE EST DU JSON, ET SEULEMENT DU JSON** (0.2.90) :
+    // son corps n'est ni un JSON Patch ni un JSON Merge Patch, et leurs types
+    // se refusent au lieu d'être lus sous une sémantique qu'on ne sert pas.
+    let patch = br#"{"add":["\\Seen"]}"#;
+    for (type_, attendu) in [
+        (&b"application/json"[..], StatusCode::OK),
+        (b"application/json; charset=utf-8", StatusCode::OK),
+        (b"application/json-patch+json", StatusCode::BAD_REQUEST),
+        (b"application/merge-patch+json", StatusCode::BAD_REQUEST),
+    ] {
+        let mut champs = requete(
+            b"PATCH",
+            b"/v1/mailboxes/INBOX/messages/1",
+            porte.as_bytes(),
+        );
+        champs.push((b"content-type", type_));
+        let tete = entete(&champs);
+        let mut place = [0_u8; PLACE];
+        let tour = session.request(&tete, patch, MAINTENANT, &mut place);
+        assert_eq!(
+            tour.status(),
+            attendu,
+            "{}",
+            std::string::String::from_utf8_lossy(type_)
+        );
+    }
 }
 
 /// **PAS DE CORPS, PAS DE TYPE À VÉRIFIER.**
@@ -1867,9 +1894,84 @@ fn la_liste_des_messages_recoit_ses_parametres() {
             before: Some(1201),
             limit: Some(20),
             since: None,
+            ..ams_api::Query::default()
         })
     );
     assert!(parametres(Next::Respond).is_none());
+}
+
+/// **LES ACTIONS REÇOIVENT `uidValidity`, LE DÉPÔT SES DRAPEAUX ET SA DATE**
+/// (0.2.90), déjà lus — `%5C` et `$` passent la ligne de requête —, et rien de
+/// cela ne passe là où la ressource ne le prend pas.
+#[test]
+fn les_actions_recoivent_leurs_parametres() {
+    let ecrivain = jeton("marc", Scope::one(Area::Mail, Rights::Write));
+    let servie = |methode: &[u8], chemin: &[u8]| {
+        let champs = requete(methode, chemin, ecrivain.as_bytes());
+        let tete = entete(&champs);
+        let mut place = [0_u8; PLACE];
+        let session = une_session();
+        let tour = session.request(&tete, &[], MAINTENANT, &mut place);
+        (tour.status(), parametres(tour.next()))
+    };
+    let attendue = Some(ams_api::Query {
+        uid_validity: Some(1_756_900_000),
+        ..ams_api::Query::default()
+    });
+    for (methode, chemin) in [
+        (
+            &b"PATCH"[..],
+            &b"/v1/mailboxes/INBOX/messages/7?uidValidity=1756900000"[..],
+        ),
+        (
+            b"DELETE",
+            b"/v1/mailboxes/INBOX/messages/7?uidValidity=1756900000",
+        ),
+        (b"POST", b"/v1/mailboxes/INBOX/move?uidValidity=1756900000"),
+        (b"POST", b"/v1/mailboxes/INBOX/copy?uidValidity=1756900000"),
+    ] {
+        assert_eq!(
+            servie(methode, chemin),
+            (StatusCode::OK, attendue),
+            "{}",
+            std::string::String::from_utf8_lossy(chemin)
+        );
+    }
+    assert_eq!(
+        servie(
+            b"POST",
+            b"/v1/mailboxes/INBOX/messages?flags=%5CSeen,$Junk&received=1787994511"
+        ),
+        (
+            StatusCode::OK,
+            Some(ams_api::Query {
+                flags: Some(ams_proto_imap::Flags::SEEN.with(ams_proto_imap::Flags::JUNK)),
+                received: Some(1_787_994_511),
+                ..ams_api::Query::default()
+            })
+        )
+    );
+    for (methode, chemin) in [
+        (
+            &b"GET"[..],
+            &b"/v1/mailboxes/INBOX/messages/7?uidValidity=1"[..],
+        ),
+        (b"POST", b"/v1/mailboxes/INBOX/messages?uidValidity=1"),
+        (b"POST", b"/v1/mailboxes/INBOX/move?flags=%5CSeen"),
+        (b"PATCH", b"/v1/mailboxes/INBOX/messages/7?received=1"),
+        (
+            b"POST",
+            b"/v1/mailboxes/INBOX/messages?flags=%5CPasUnDrapeau",
+        ),
+    ] {
+        let (statut, _) = servie(methode, chemin);
+        assert_eq!(
+            statut,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            std::string::String::from_utf8_lossy(chemin)
+        );
+    }
 }
 
 /// Le statut que rend cette requête, et le type de problème qu'elle écrit.
@@ -1943,6 +2045,7 @@ fn le_journal_des_changements_exige_son_point_de_depart() {
             before: None,
             limit: Some(10),
             since: Some(1_790_000_000_000),
+            ..ams_api::Query::default()
         })
     );
     for chemin in [
@@ -1977,6 +2080,7 @@ fn le_journal_d_audit_ne_prend_que_limit() {
             before: None,
             limit: Some(7),
             since: None,
+            ..ams_api::Query::default()
         })
     );
     for chemin in [&b"/v1/me/audit?before=3"[..], b"/v1/me/audit?since=3"] {

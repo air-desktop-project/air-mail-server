@@ -89,7 +89,7 @@ pub use path::{SEGMENT_OCTETS_MAX, SEGMENTS_MAX, Segments, split_query};
 pub use problem::{
     JSON_MEDIA_TYPE, MESSAGE_MEDIA_TYPE, OCTET_STREAM_MEDIA_TYPE, PROBLEM_MEDIA_TYPE, problem,
 };
-pub use query::{Query, parse_query};
+pub use query::{Query, RECEIVED_MAX, parse_query};
 pub use reader::{BODY_DEPTH_MAX, Event, FIELDS_MAX, Number, Reader, Str};
 pub use route::{ALLOW_OCTETS_MAX, Resolved, Resource, resolve};
 pub use scope::{Area, Rights, Scope};
