@@ -405,6 +405,30 @@ pub struct MaildirDelivery {
     /// Où va chaque destinataire, dans l'ordre des `add_recipient` : le
     /// compte et la partie unique du nom Maildir, ou le relais.
     routes: Vec<ams_config::registre::Destinataire>,
+    // ── LES SUITES : RÉPONDEUR ET RENVOI (0.2.89) ──────────────────────────
+    /// Les suites, quand ce serveur en donne.
+    ///
+    /// **SANS ELLES, RIEN N'EST RETENU NI EXAMINÉ** : c'est l'état de la
+    /// remise des avis de non-remise, et de tout serveur sans magasin de
+    /// comptes.
+    suites: Option<Arc<crate::suites::Suites>>,
+    /// Ce qu'un message renvoyé peut peser.
+    suites_max: usize,
+    /// Ce que l'authentification a établi de l'expéditeur.
+    provenance: ams_loop_tokio::Provenance,
+    /// Les comptes de cette transaction dont une règle vaut, avec l'adresse
+    /// par laquelle chacun est atteint.
+    suivis: Vec<(String, String)>,
+    /// Ce qui est retenu du message pour eux : l'en-tête pour un répondeur, le
+    /// message entier pour un renvoi.
+    ///
+    /// **RIEN POUR LES AUTRES MESSAGES** : un message qu'aucune règle ne
+    /// concerne ne coûte pas un octet de plus.
+    retenu: Vec<u8>,
+    /// Ce qu'on retient au plus ; zéro, rien.
+    retenu_max: usize,
+    /// Le message n'a pas tenu entier dans ce qu'on retient.
+    retenu_tronque: bool,
 }
 
 impl MaildirDelivery {
@@ -445,7 +469,23 @@ impl MaildirDelivery {
             registre: None,
             constat: None,
             routes: Vec::new(),
+            suites: None,
+            suites_max: 0,
+            provenance: ams_loop_tokio::Provenance::default(),
+            suivis: Vec::new(),
+            retenu: Vec::new(),
+            retenu_max: 0,
+            retenu_tronque: false,
         }
+    }
+
+    /// Lui donne les suites : répondeurs et renvois des comptes qui
+    /// reçoivent (0.2.89). `message_max` borne ce qu'un renvoi retient.
+    #[must_use]
+    pub fn avec_suites(mut self, suites: Arc<crate::suites::Suites>, message_max: usize) -> Self {
+        self.suites = Some(suites);
+        self.suites_max = message_max;
+        self
     }
 
     /// Lui donne le registre de réception : chaque session et chaque message y
@@ -623,6 +663,11 @@ impl Delivery for MaildirDelivery {
         self.reserve_dkim = 0;
         self.constat = None;
         self.routes.clear();
+        self.provenance = ams_loop_tokio::Provenance::default();
+        self.suivis.clear();
+        self.retenu.clear();
+        self.retenu_max = 0;
+        self.retenu_tronque = false;
     }
 
     fn reserve_trace(&mut self, combien: usize) {
@@ -676,6 +721,10 @@ impl Delivery for MaildirDelivery {
         self.authres.extend_from_slice(entete);
     }
 
+    fn provenance(&mut self, provenance: ams_loop_tokio::Provenance) {
+        self.provenance = provenance;
+    }
+
     fn submitter_address(&self) -> Option<&[u8]> {
         self.adresse_du_deposant.as_deref().map(str::as_bytes)
     }
@@ -714,6 +763,7 @@ impl Delivery for MaildirDelivery {
             relaye: false,
         });
         self.arrivees.push((compte.login.clone(), arrivee));
+        self.suivre(&compte.login, address);
         Ok(())
     }
 
@@ -778,6 +828,8 @@ impl Delivery for MaildirDelivery {
         self.corps.clear();
         self.passage = ams_auth::Gate::default();
         self.final_retenu.clear();
+        self.suivis.clear();
+        self.retenu.clear();
         // **UN MESSAGE REFUSÉ SE CONSIGNE AUSSI** : c'est souvent lui qui dit
         // le plus d'un émetteur. Un constat encore « accepté » ici est celui
         // d'un `finish` qui a échoué avant de l'écrire : il prend l'issue que le
@@ -984,8 +1036,102 @@ impl MaildirDelivery {
         let depose = self.deposer_les_sortants(pass);
         if let Err(cause) = depose {
             self.consigner_l_abandon(lien, "dépôt dans la file sortante", cause);
+            return depose;
         }
+        // **LES SUITES APRÈS TOUT LE RESTE**, et seulement sur un message remis
+        // en entier : un pair à qui l'on rend une erreur réessaiera, et ses
+        // suites seraient données deux fois.
+        self.donner_les_suites(pass.is_submission());
         depose
+    }
+
+    /// Note qu'un compte de cette transaction a une règle qui vaut, et fixe ce
+    /// qu'il faut retenir du message pour elle.
+    fn suivre(&mut self, login: &str, adresse: &[u8]) {
+        let Some(suites) = self.suites.as_ref() else {
+            return;
+        };
+        if self.suivis.iter().any(|(suivi, _)| suivi == login) {
+            return;
+        }
+        let Some(regles) = suites.en_vigueur(login, Self::maintenant()) else {
+            return;
+        };
+        let renvoie = regles
+            .renvoi
+            .as_ref()
+            .is_some_and(|renvoi| renvoi.en_vigueur(Self::maintenant()));
+        let besoin = if renvoie {
+            self.suites_max
+        } else {
+            ams_suites::indices::ENTETE_OCTETS_MAX
+        };
+        self.retenu_max = self.retenu_max.max(besoin);
+        self.suivis.push((
+            String::from(login),
+            String::from_utf8_lossy(adresse).into_owned(),
+        ));
+    }
+
+    /// Retient ces octets pour les suites, dans la limite fixée.
+    fn retenir(&mut self, chunk: &[u8]) {
+        if self.retenu_max == 0 || self.retenu_tronque {
+            return;
+        }
+        let place = self.retenu_max.saturating_sub(self.retenu.len());
+        if chunk.len() > place {
+            self.retenu
+                .extend_from_slice(chunk.get(..place).unwrap_or_default());
+            self.retenu_tronque = true;
+        } else {
+            self.retenu.extend_from_slice(chunk);
+        }
+    }
+
+    /// Donne les suites de ce message, compte par compte.
+    ///
+    /// # UNE SOUMISSION D'ICI A UN CHEMIN DE RETOUR AUTHENTIFIÉ
+    ///
+    /// Par la session qui l'a déposée — SMTP authentifié ou API. Ce qui vient
+    /// du dehors ne l'a que si la boucle l'a établi.
+    fn donner_les_suites(&mut self, soumission: bool) {
+        let Some(suites) = self.suites.clone() else {
+            return;
+        };
+        let suivis = core::mem::take(&mut self.suivis);
+        if suivis.is_empty() {
+            return;
+        }
+        let retenu = core::mem::take(&mut self.retenu);
+        let comptes = self.comptes.vue();
+        let emission = crate::suites::Emission {
+            boites: &self.boites,
+            comptes: &comptes,
+            file: self.file.as_ref(),
+            dkim: self.dkim.as_ref(),
+            domaines: &self.domaines,
+            reveil: self.reveil.as_deref(),
+        };
+        let provenance = ams_suites::Provenance {
+            retour_authentifie: soumission || self.provenance.authenticated_return_path,
+            usurpation: self.provenance.dmarc_spoofed,
+        };
+        let maintenant = Self::maintenant();
+        for (login, arrivee) in &suivis {
+            suites.donner(
+                &emission,
+                &crate::suites::Recu {
+                    login,
+                    arrivee,
+                    retour: self.retour.as_deref(),
+                    message: &retenu,
+                    trop_grand: self.retenu_tronque,
+                    ecarte: self.ecarte,
+                    provenance,
+                },
+                maintenant,
+            );
+        }
     }
 
     /// Ce qu'un refus du passage devient pour le pair. **Toujours définitif** :
@@ -1045,6 +1191,7 @@ impl MaildirDelivery {
             self.incident(crate::incidents::Cause::Ecriture);
             return Err(DeliveryFailure::Temporary);
         }
+        self.retenir(chunk);
         Ok(())
     }
 

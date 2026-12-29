@@ -577,6 +577,7 @@ dependencies = [
  "ams-sasl",
  "ams-session",
  "ams-store",
+ "ams-suites",
  "ams-tls-systeme",
  "hkdf 0.13.0",
  "p256",

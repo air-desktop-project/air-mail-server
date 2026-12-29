@@ -419,11 +419,12 @@ authorization: Bearer AQECAAAAAG…</code></pre>
   <tbody>
     <tr><td><code>400</code></td><td><code>/problems/bad-request</code></td><td>Rejected path, unreadable or ambiguous JSON, unreadable message, invalid account body</td></tr>
     <tr><td><code>401</code></td><td><code>/problems/unauthorized</code></td><td>Token missing, unreadable, badly sealed, or expired. Carries <code>www-authenticate: Bearer</code></td></tr>
-    <tr><td><code>403</code></td><td><code>/problems/forbidden</code></td><td><strong>Only</strong>: the current password supplied during a secret change does not match</td></tr>
+    <tr><td><code>403</code></td><td><code>/problems/forbidden</code></td><td>The current password supplied during a secret change does not match; or, under <code>/problems/external-forwarding-closed</code>, forwarding to an address outside the hosted domains while the administration has not opened it</td></tr>
     <tr><td><code>404</code></td><td><code>/problems/not-found</code></td><td>The resource does not exist, <em>or</em> your token does not open the scope it requires</td></tr>
     <tr><td><code>405</code></td><td><code>/problems/method-not-allowed</code></td><td>The resource exists but not with this verb. Carries <code>allow</code></td></tr>
     <tr><td><code>414</code></td><td><code>/problems/uri-too-long</code></td><td>More segments than the server retains</td></tr>
     <tr><td><code>422</code></td><td><code>/problems/attestation-refused</code></td><td>A key's attestation — Android or App Attest — is not acceptable (enrolment, pairing)</td></tr>
+    <tr><td><code>422</code></td><td><code>/problems/rule-refused</code></td><td>A vacation responder or a forwarding rule out of bounds: reversed period, empty or too long text, interval outside 1 to 30 days, more than three destinations, a destination that is the account itself, <code>keepCopy</code> set to <code>false</code></td></tr>
     <tr><td><code>429</code></td><td><code>/problems/too-many-requests</code></td><td>This device is asking faster than its rate (see <a href="#limits">Limits</a>). Carries <code>retry-after: 1</code>: come back in one second</td></tr>
     <tr><td><code>500</code>, <code>501</code></td><td><code>/problems/internal</code>, <code>/problems/not-implemented</code></td><td>A server-side fault, or a resource this server does not serve</td></tr>
     <tr><td><code>503</code></td><td><code>/problems/service-unavailable</code></td><td>Temporary: retry later. At the doors that take no token (<code>/v1/tokens</code>, <code>/v1/sessions</code>, <code>/v1/devices</code>), no account opens for now — your credentials were not refused, so do not ask for them again</td></tr>
@@ -1035,6 +1036,41 @@ PUT /v1/me/push
   <p>It cannot be written (<code>405</code>): a log that can be edited proves nothing. Without a configured directory, <code>501</code>.</p>
 </div>
 
+<div class="ressource" id="r-repondeur">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/me/vacation</span><span class="portee">submit:read</span></div>
+  <div class="ligne"><span class="verbe put">PUT</span><span class="chemin">/v1/me/vacation</span><span class="portee">submit:write</span></div>
+  <div class="ligne"><span class="verbe delete">DELETE</span><span class="chemin">/v1/me/vacation</span><span class="portee">submit:write</span></div>
+  <pre><code>{ "enabled": true, "start": 1798761600, "end": 1799366400,
+  "language": "fr", "subject": "Absent", "text": "De retour le 8 janvier.",
+  "secondLanguage": "en", "secondSubject": "Away", "secondText": "Back on 8 January.",
+  "intervalDays": 7, "onlyDirect": true, "active": false, "updatedAt": 1798675200 }</code></pre>
+  <p><strong>The vacation responder</strong> (0.2.89), server side: it answers even when no client is open. <code>start</code> and <code>end</code> bound the period (in seconds, <code>end</code> excluded, <code>null</code>: unbounded); <code>active</code> says whether it answers <em>now</em>. A text in one or two languages; <strong>one reply per correspondent per interval</strong> (<code>intervalDays</code>, 7 by default, 1 to 30), like the Sieve <code>vacation</code> extension (RFC 5230). <code>onlyDirect</code>: only reply when one of your addresses appears in <code>To</code> or <code>Cc</code>.</p>
+  <p><code>GET</code> always returns a document, the defaults when nothing is set. <code>PUT</code> replaces the whole responder and returns its new form; <code>active</code> and <code>updatedAt</code> are accepted and ignored there. Rewriting the responder forgets the correspondents already answered.</p>
+  <p><strong>It never replies</strong> to the null sender, to an automatic reply (<code>Auto-Submitted</code>), to a list or bulk mail (<code>List-Id</code>, <code>Precedence</code>), to a delivery report, to a robot address (<code>mailer-daemon</code>, <code>no-reply</code>, <code>owner-…</code>, <code>…-request</code>), to a quarantined message or one failing DMARC, nor to a return path no authentication established. The reply carries <code>Auto-Submitted: auto-replied</code>, <code>In-Reply-To</code> and <code>References</code>, is signed like the rest of the mail and leaves through the outbound queue; at most 20 replies per hour. Each write is recorded in the audit log (<code>vacation.set</code>, <code>vacation.removed</code>).</p>
+</div>
+
+<div class="ressource" id="r-renvoi">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/me/forwarding</span><span class="portee">submit:read</span></div>
+  <div class="ligne"><span class="verbe put">PUT</span><span class="chemin">/v1/me/forwarding</span><span class="portee">submit:write</span></div>
+  <div class="ligne"><span class="verbe delete">DELETE</span><span class="chemin">/v1/me/forwarding</span><span class="portee">submit:write</span></div>
+  <pre><code>{ "enabled": true, "start": null, "end": null,
+  "destinations": ["alice@example.org"], "keepCopy": true, "excludeLists": true,
+  "externalAllowed": false, "active": true, "updatedAt": 1798675200 }</code></pre>
+  <p><strong>Forwarding</strong> (0.2.89): what arrives also goes to one to three addresses, and <strong>the copy stays in the mailbox</strong> (<code>keepCopy</code> can only be <code>true</code>). Not forwarded: sensitive messages — login codes, password resets, sign-in alerts —, quarantined messages or those failing DMARC, those already forwarded by this account or that made too many hops, and, with <code>excludeLists</code> (the default), lists and bulk mail. At most 50 forwarded messages per hour.</p>
+  <p><strong>To another account of this server</strong>, the message is delivered directly. <strong>Outside</strong>, the administration must have opened it for this account (<code>externalAllowed</code>): otherwise <code>403</code>, <code>/problems/external-forwarding-closed</code>. The message leaves under the account's return path, untouched, with its original DKIM signature and an <code>X-AMS-Forwarded</code> header.</p>
+  <p><strong>Each write drops a notice into your inbox</strong> — which destinations, when, from where, by you or by the administration — and is recorded in the audit log (<code>forwarding.set</code> with the destinations, <code>forwarding.removed</code>). Forwarding set without your knowledge shows at the next fetch.</p>
+</div>
+
+<div class="ressource">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/me/followups</span><span class="portee">mail:read</span></div>
+  <pre><code>{ "entries": [
+  { "at": 1798675260, "event": "vacation.skipped", "correspondent": "news@example.com",
+    "to": [], "reason": "list", "messageId": "x1@example.com" },
+  { "at": 1798675200, "event": "forwarding.forwarded", "correspondent": "bob@example.org",
+    "to": ["alice@example.org"], "reason": null, "messageId": "abc@example.org" } ] }</code></pre>
+  <p><strong>The follow-up log</strong> (0.2.89): each reply sent or held back, each forward made or skipped, with <strong>why</strong> (<code>reason</code>, a stable code: <code>list</code>, <code>auto-submitted</code>, <code>already-replied</code>, <code>sensitive</code>, <code>external-closed</code>, <code>rate</code>…). It is kept apart from the audit log, so that a burst of skipped messages cannot push a login out of it. <code>?limit=</code> as for the audit log; without a configured audit log, <code>501</code>.</p>
+</div>
+
 <h3 id="r-admin"><span class="numero">5.9</span>Administration</h3>
 
 <div class="ressource">
@@ -1048,6 +1084,13 @@ PUT /v1/me/push
 <div class="ressource">
   <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/accounts/{account}/audit</span><span class="portee">admin:read</span></div>
   <p>An account's audit log, in the same form as <code>/v1/me/audit</code>. On the server machine, <code>air-mail-admin audit &lt;config&gt; --login &lt;account&gt;</code> reads it too. A removed account takes its log with it: an account recreated under the same name would not read where the previous holder connected from.</p>
+</div>
+
+<div class="ressource">
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/accounts/{account}/vacation</span><span class="portee">admin:read</span></div>
+  <div class="ligne"><span class="verbe put">PUT</span><span class="chemin">/v1/accounts/{account}/forwarding</span><span class="portee">admin:write</span></div>
+  <div class="ligne"><span class="verbe get">GET</span><span class="chemin">/v1/accounts/{account}/followups</span><span class="portee">admin:read</span></div>
+  <p>An account's <a href="#r-repondeur">responder</a>, <a href="#r-renvoi">forwarding</a> and follow-up log (0.2.89), in the same forms and with the same verbs as under <code>/v1/me</code>. <strong>It is the only path that opens forwarding to the outside</strong>: <code>"externalAllowed": true</code> in a <code>PUT</code> of <code>…/forwarding</code>; sent by the holder, this field is ignored. Opening and closing are recorded in the account's audit log (<code>forwarding.external-allowed</code>, <code>forwarding.external-closed</code>). A removed account takes its rules and its follow-up log with it.</p>
 </div>
 
 <div class="ressource">

@@ -2317,6 +2317,33 @@ ouverture — même compte, protocole, adresse et mot de passe — ne s'écrit q
 fois par heure, et un même refus une fois par minute : une adresse inconnue,
 elle, apparaît tout de suite.
 
+### Répondeur d'absence et renvoi
+
+Depuis la 0.2.89, chaque compte peut poser, **côté serveur**, un répondeur
+d'absence et un renvoi, par l'API (`/v1/me/vacation`, `/v1/me/forwarding`) ou
+par l'administration (`/v1/accounts/{compte}/…`). Rien à configurer : les
+règles vivent à côté du magasin des comptes, dans `<comptes>.suites` et
+`<comptes>.suites-memoire`, absents tant que personne n'en pose.
+
+```sh
+curl -X PUT https://mail.example.com/v1/me/vacation \
+    -H "Authorization: Bearer $JETON" -H 'Content-Type: application/json' \
+    -d '{"enabled":true,"end":1799366400,"subject":"Absent","text":"De retour le 8."}'
+```
+
+Le répondeur suit RFC 3834 et le comportement de l'extension `vacation` de
+Sieve (RFC 5230) : une réponse par correspondant et par intervalle, jamais à une
+liste, à un robot, à une réponse automatique ni à un chemin de retour que rien
+n'authentifie. Le renvoi garde toujours la copie, écarte les messages sensibles
+(codes de connexion, réinitialisations de mot de passe), et **ne sort vers un
+domaine non hébergé que si l'administration l'a ouvert pour ce compte**. Chaque
+écriture d'un renvoi dépose un avis dans la boîte du titulaire.
+
+Avec un journal d'audit, chaque changement de règle s'y écrit, et chaque suite
+donnée ou écartée s'écrit au **journal des suites** (`<audit>/.suites/`), que
+`GET /v1/me/followups` rend. La spécification complète, et les questions encore
+ouvertes, sont dans [`docs/repondeur-renvoi/specification.md`](docs/repondeur-renvoi/specification.md).
+
 ### Tenir le registre de réception
 
 ```sh

@@ -198,6 +198,7 @@ Chacune a un **code stable**, celui que le journal écrit.
 
 | Code | Le message… | Référence |
 |---|---|---|
+| `unreadable` | n'a pas d'en-tête lisible dans ses 64 premiers Kio | RFC 5322 §2.1 |
 | `quarantined` | a été mis en quarantaine | registre de réception §8 |
 | `suspicious` | échoue en DMARC sans rattrapage ARC (QRR-10) | idem |
 | `null-sender` | a un chemin de retour nul (`<>`) | RFC 3834 §2, RFC 5230 §4.6 |
@@ -212,10 +213,11 @@ Chacune a un **code stable**, celui que le journal écrit.
 | `not-addressed` | ne nomme aucune adresse du compte dans `To`, `Cc`, `Bcc`, `Resent-To`, `Resent-Cc`, `Resent-Bcc`, quand `onlyDirect` | RFC 5230 §4.5, RFC 3834 §2 |
 | `already-replied` | vient d'un correspondant qui a reçu une réponse dans l'intervalle | RFC 5230 §4.1 |
 | `rate` | dépasse vingt réponses par heure pour ce compte (QRR-11) | plan anti-abus |
+| `undeliverable` | devait recevoir une réponse qui n'a pas pu partir : pas de file sortante vers l'extérieur, boîte qui ne s'ouvre pas, écriture en échec | — |
 
 Les messages qu'AMS a lui-même composés — avis de non-remise, rapports DMARC
 et TLS, réponses d'absence, avis de renvoi — portent tous `Auto-Submitted`, et
-sont donc exclus à la quatrième ligne. Le serveur ne répond jamais à ce qu'il a
+sont donc exclus à la cinquième ligne. Le serveur ne répond jamais à ce qu'il a
 écrit.
 
 **Le chemin de retour authentifié** (QRR-1) : SPF `pass` sur l'identité
@@ -259,6 +261,7 @@ est remise directement dans sa boîte (§4).
 
 | Code | Le message… | Désactivable |
 |---|---|---|
+| `unreadable` | n'a pas d'en-tête lisible dans ses 64 premiers Kio | non |
 | `quarantined` | a été mis en quarantaine | non |
 | `suspicious` | échoue en DMARC sans rattrapage ARC (QRR-10) | non |
 | `sensitive` | est un message sensible (§6.1, QRR-9) | non |
@@ -267,7 +270,10 @@ est remise directement dans sa boîte (§4).
 | `too-large` | dépasse la taille maximale d'un message | non |
 | `rate` | dépasse cinquante renvois par heure pour ce compte (QRR-11) | non |
 | `external-closed` | aurait dû sortir vers l'extérieur alors que l'exploitant ne l'a pas ouvert (une destination à la fois) | non |
+| `undeliverable` | n'a pas pu partir vers cette destination : pas de file sortante, boîte qui ne s'ouvre pas, écriture en échec | non |
 
+Une destination devenue entre-temps l'une des adresses du compte (les adresses
+d'un compte changent) est écartée sous `loop`, destination par destination.
 Un message exclu **reste dans la boîte** : la copie y est toujours (QRR-6).
 C'est ce qui rend les exclusions sans risque dans le sens prudent — un faux
 positif ne perd rien, il ne fait que ne pas suivre.
@@ -349,7 +355,9 @@ les remet à zéro, ce qui ne laisse passer qu'une heure de plus au pire.
 
 **Chaque écriture d'un renvoi dépose un avis dans la boîte de réception du
 titulaire** (QRR-14) : quelles destinations, quand, depuis quelle adresse, par
-lui-même ou par l'administration. Un renvoi posé à son insu se voit à la
+lui-même ou par l'administration. L'avis est écrit par
+`postmaster@<domaine du compte>`, en français et en anglais, porte
+`Auto-Submitted: auto-generated`, et se remet directement dans la boîte. Un renvoi posé à son insu se voit à la
 prochaine relève, sur tous ses appareils.
 
 ## 7. La sécurité, en résumé

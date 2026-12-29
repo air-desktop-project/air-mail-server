@@ -2404,12 +2404,19 @@ fn le_journal_d_audit_dit_les_sessions_et_les_refus() {
         !repertoire.join("fantome.jsonl").exists(),
         "un compte inconnu a laissé un fichier à son nom"
     );
-    let presents: Vec<String> = std::fs::read_dir(&repertoire)
+    // **`.suites` EST LE JOURNAL DES SUITES** (0.2.89), un répertoire et non un
+    // compte : aucun nom de compte ne commence par un point.
+    let mut presents: Vec<String> = std::fs::read_dir(&repertoire)
         .expect("le répertoire existe")
         .filter_map(Result::ok)
         .map(|entree| entree.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(presents, ["marie.jsonl"]);
+    presents.sort();
+    assert_eq!(presents, [".suites", "marie.jsonl"]);
+    let suites: Vec<_> = std::fs::read_dir(repertoire.join(".suites"))
+        .expect("le journal des suites existe")
+        .collect();
+    assert!(suites.is_empty(), "aucune suite n'a été donnée : {suites:?}");
 }
 
 /// **UN APPAREIL TROP PRESSÉ LIT `429`, ET SE RECONNECTER NE LUI REND RIEN** (phase 6).
@@ -5417,4 +5424,168 @@ fn une_session_ouverte_sous_une_adresse_est_celle_du_compte() {
             .any(|nom| nom.starts_with("Bob@") || nom.starts_with("marie@")),
         "{fichiers:?}"
     );
+}
+
+/// **UN RÉPONDEUR POSÉ PAR L'API RÉPOND À UN COLLÈGUE QUI ÉCRIT PAR L'API**,
+/// une fois, et le journal des suites le dit (0.2.89).
+///
+/// # Ce que cet essai éprouve et que les essais unitaires ne touchent pas
+///
+/// Le binaire entier : les deux magasins ouverts à côté de celui des comptes,
+/// la portée `submit` des routes, la remise de l'API qui examine les suites, et
+/// le journal des suites sous le journal d'audit.
+#[test]
+fn un_repondeur_pose_par_l_api_repond_une_fois() {
+    let atelier = atelier("repondeur");
+    let Some((cert, cle)) = paire(&atelier.0) else {
+        panic!("{SANS_OPENSSL}");
+    };
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("IGNORÉ : `curl` est absent — cet essai n'a RIEN éprouvé.");
+        return;
+    }
+    let magasin = atelier.0.join("comptes.bin");
+    let compte = |login: &str| ams_auth::Account {
+        login: login.to_string(),
+        hash: ams_auth::hash_password(b"secret-initial", b"seize octets ici").expect("hachable"),
+        addresses: vec![format!("{login}@example.com")],
+    };
+    std::fs::write(
+        &magasin,
+        ams_config::encode_accounts(&[compte("marie"), compte("jean")]).expect("encodable"),
+    )
+    .expect("le magasin s'écrit");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&magasin, std::fs::Permissions::from_mode(0o600))
+            .expect("permissions du magasin");
+    }
+    let port_smtp = port_libre();
+    let port_http = port_libre();
+    let chemin = configuration_complete(
+        &atelier,
+        port_smtp,
+        Tls {
+            certificate_chain_path: cert.display().to_string(),
+            private_key_path: cle.display().to_string(),
+        },
+        &magasin.display().to_string(),
+        "",
+        "",
+        &format!("127.0.0.1:{port_http}"),
+        "",
+        CLEF,
+    );
+    let mut config =
+        ams_config::decode(&std::fs::read(&chemin).expect("lisible")).expect("décodable");
+    config.audit = atelier.0.join("audit").display().to_string();
+    std::fs::write(&chemin, ams_config::encode(&config).expect("encodable")).expect("écrite");
+    let serveur = lancer_avec_api(&chemin, port_smtp, port_http);
+    let base = format!("https://127.0.0.1:{port_http}");
+
+    let jeton_de = |login: &str| {
+        let sortie = std::process::Command::new("curl")
+            .args(["-s", "-S", "--insecure", "--http2"])
+            .args(["-H", "Content-Type: application/json"])
+            .args([
+                "-d",
+                &format!(r#"{{"login":"{login}","password":"secret-initial"}}"#),
+            ])
+            .arg(format!("{base}/v1/tokens"))
+            .output()
+            .expect("curl s'exécute");
+        let corps = reponse_de_curl(&serveur, &sortie);
+        corps
+            .split_once("\"token\":\"")
+            .and_then(|(_, reste)| reste.split_once('"'))
+            .map(|(jeton, _)| jeton.to_string())
+            .unwrap_or_else(|| panic!("un jeton dans {corps} — {}", serveur.journal()))
+    };
+    let appeler = |jeton: &str, verbe: &str, chemin: &str, type_: &str, donnees: &[u8]| {
+        let fichier = atelier.0.join("envoi.bin");
+        std::fs::write(&fichier, donnees).expect("écrit");
+        let mut commande = std::process::Command::new("curl");
+        commande
+            .args(["-s", "-S", "--insecure", "--http2", "-X", verbe])
+            .args(["-H", &format!("Authorization: Bearer {jeton}")])
+            .args(["-w", "\n%{http_code}"]);
+        if !type_.is_empty() {
+            commande
+                .args(["-H", &format!("Content-Type: {type_}")])
+                .args(["--data-binary", &format!("@{}", fichier.display())]);
+        }
+        let sortie = commande
+            .arg(format!("{base}{chemin}"))
+            .output()
+            .expect("curl s'exécute");
+        let tout = reponse_de_curl(&serveur, &sortie);
+        let (corps, code) = tout.rsplit_once('\n').unwrap_or(("", ""));
+        (corps.to_string(), code.to_string())
+    };
+    let de_marie = jeton_de("marie");
+    let de_jean = jeton_de("jean");
+
+    // ── MARIE POSE SON RÉPONDEUR ────────────────────────────────────────────
+    let (corps, code) = appeler(
+        &de_marie,
+        "PUT",
+        "/v1/me/vacation",
+        "application/json",
+        br#"{"enabled":true,"language":"fr","subject":"Absente","text":"Je reviens lundi."}"#,
+    );
+    assert_eq!(code, "200", "{corps} — {}", serveur.journal());
+    assert!(corps.contains("\"active\":true"), "{corps}");
+
+    // ── JEAN LUI ÉCRIT DEUX FOIS ────────────────────────────────────────────
+    let message = b"From: jean@example.com\r\nTo: marie@example.com\r\nSubject: question\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\r\nUne question.\r\n";
+    for _ in 0..2 {
+        let (corps, code) = appeler(
+            &de_jean,
+            "POST",
+            "/v1/submissions",
+            "message/rfc822",
+            message,
+        );
+        assert!(
+            code.starts_with('2'),
+            "{code} {corps} — {}",
+            serveur.journal()
+        );
+    }
+
+    // ── JEAN A UNE RÉPONSE, ET UNE SEULE ────────────────────────────────────
+    let lire_jean = || {
+        let mut trouves = Vec::new();
+        for sous in ["new", "cur"] {
+            if let Ok(entrees) = std::fs::read_dir(atelier.0.join("boite").join("jean").join(sous))
+            {
+                for entree in entrees.filter_map(Result::ok) {
+                    trouves.push(std::fs::read_to_string(entree.path()).expect("lisible"));
+                }
+            }
+        }
+        trouves
+    };
+    let reponses: Vec<String> = lire_jean()
+        .into_iter()
+        .filter(|message| message.contains("Auto-Submitted: auto-replied"))
+        .collect();
+    assert_eq!(reponses.len(), 1, "{reponses:?} — {}", serveur.journal());
+    assert!(reponses[0].contains("Subject: Absente"), "{}", reponses[0]);
+
+    // ── ET LE JOURNAL DES SUITES DE MARIE LE DIT ────────────────────────────
+    std::thread::sleep(Duration::from_millis(300));
+    let (corps, code) = appeler(&de_marie, "GET", "/v1/me/followups", "", b"");
+    assert_eq!(code, "200", "{corps}");
+    assert!(corps.contains("vacation.replied"), "{corps}");
+    assert!(corps.contains("already-replied"), "{corps}");
+    // Et son journal d'audit, la pose.
+    let (corps, code) = appeler(&de_marie, "GET", "/v1/me/audit", "", b"");
+    assert_eq!(code, "200", "{corps}");
+    assert!(corps.contains("vacation.set"), "{corps}");
 }
