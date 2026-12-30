@@ -1098,6 +1098,54 @@ exploitant qui croit SCRAM posé chez tous ses clients n'apprend que là qu'un
 seul d'entre eux ne le fait pas. IMAP ajoute `LOGIN` — sa commande d'origine,
 qui n'est pas un mécanisme SASL —, et POP3 n'offre que `USER/PASS`.
 
+### Le journal : une ligne par refus d'authentification de l'API (0.2.93)
+
+**Jusqu'à 0.2.92, un `401` de l'API REST ne laissait aucune trace** : le journal
+d'audit n'écrit pas pour un compte inconnu, et rien ne partait au journal du
+service. Constaté en service le 2026-12-30 : une session par clef d'appareil
+refusée, dont la cause — un nom de compte que l'application envoyait à tort —
+ne s'est trouvée qu'en rejouant l'échange à la main.
+
+Depuis 0.2.93, chaque refus laisse **une ligne**, sans rien changer à ce que le
+client reçoit (le même `401`, avec le même corps, pour toutes les causes) :
+
+```
+air-mail-server : API refus d'authentification — POST /v1/sessions, compte inconnu, appareil 3fa2b4c5d6e7, motif compte-inconnu, source 203.0.113.9
+air-mail-server : API refus d'authentification — POST /v1/tokens, compte connu, appareil aucun, motif mot-de-passe-refuse, source 2001:db8::42
+air-mail-server : API refus d'authentification — GET /v1/mailboxes, compte non vérifié, appareil aucun, motif jeton-expire, source 192.0.2.7
+air-mail-server : API refus d'authentification — 12 refus de plus tus pour la source 192.0.2.7
+```
+
+```sh
+journalctl -u air-mail-server -g "API refus d'authentification"
+```
+
+Elle porte : la **méthode** et le **gabarit** de la route (celui du catalogue,
+`/v1/me/devices/{id}`, jamais le chemin reçu), si le compte nommé est **connu**,
+**inconnu** ou **non vérifié**, les **douze premiers chiffres** de l'identifiant
+d'appareil (`aucun`, ou `illisible` s'ils ne sont pas hexadécimaux), le
+**motif**, et la **source**.
+
+**Elle ne porte jamais** le nom de compte — connu, il est au journal d'audit ;
+inconnu, c'est un texte hostile —, ni défi, ni signature, ni jeton, ni
+invitation, ni corps de requête.
+
+Les motifs, une liste fermée : `compte-inconnu`, `appareil-inconnu`, `rejeu`,
+`signature-illisible`, `domaine-absent`, `ne-correspond-pas`, `adresse-refusee`,
+`regles-illisibles`, `magasin`, `appareils-non-servis` (session par clef ou
+appairage) ; `mot-de-passe-refuse`, `identifiants-illisibles` (`/v1/tokens`) ;
+`defi-refuse`, `defi-expire`, `defi-d-un-autre-compte` (défis) ;
+`enrolement-refuse` (`/v1/devices` : corps illisible **ou** invitation non
+vérifiée — la session ne les distingue pas, la ligne non plus) ; `jeton-refuse`,
+`jeton-expire`, `session-fermee` (jeton porteur sur toute autre route).
+
+**Plafonné**, pour qu'un attaquant ne puisse pas inonder le journal : au plus
+5 lignes par source (un `/64` en IPv6, comme le videur) et par minute, 60 en
+tout, 256 sources suivies. Chaque refus tu est compté, et le compte se dit à la
+ligne suivante qui s'écrit — « *n* refus de plus tus ». Une source qui se tait
+pour de bon garde son compte jusqu'à son retour, ou jusqu'à ce qu'une autre
+prenne sa place dans la table, qui le verse alors au compte global.
+
 ### Le journal : une ligne par remise sortante, réussie ou non (0.2.77)
 
 **Jusqu'à 0.2.76, une remise sortante ne laissait aucune trace.** Un message

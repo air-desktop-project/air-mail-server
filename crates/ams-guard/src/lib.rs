@@ -78,12 +78,17 @@ extern crate std;
 
 mod guard;
 mod network;
+mod plafond;
 mod rate;
 mod source;
 mod thresholds;
 
 pub use guard::{Event, Guard, Instant, Slot, Verdict};
 pub use network::{Network, NetworkFault};
+pub use plafond::{
+    CASES as PLAFOND_CASES, Decision, FENETRE_MS as PLAFOND_FENETRE_MS, GLOBAL as PLAFOND_GLOBAL,
+    PAR_SOURCE as PLAFOND_PAR_SOURCE, Plafond,
+};
 pub use rate::{Bucket, Rate};
 pub use source::{Key, Source};
 pub use thresholds::Thresholds;

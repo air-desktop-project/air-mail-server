@@ -73,6 +73,7 @@ mod path;
 mod problem;
 mod query;
 mod reader;
+mod refus;
 mod route;
 mod scope;
 mod token;
@@ -91,6 +92,10 @@ pub use problem::{
 };
 pub use query::{Query, RECEIVED_MAX, parse_query};
 pub use reader::{BODY_DEPTH_MAX, Event, FIELDS_MAX, Number, Reader, Str};
+pub use refus::{
+    APPAREIL_HEX, Appareil, Compte, Echec, HORS_CATALOGUE, Ligne, Motif, PREFIXE as REFUS_PREFIXE,
+    Refus, Tus, gabarit, gabarit_de, ressource,
+};
 pub use route::{ALLOW_OCTETS_MAX, Resolved, Resource, resolve};
 pub use scope::{Area, Rights, Scope};
 pub use token::{

@@ -586,24 +586,68 @@ impl ApiMaildir {
     }
 
     /// La preuve était-elle bonne ET l'adresse permise ? Note le refus sinon — un seul, et le bon.
+    ///
+    /// Rend ce qu'on sait du compte, ou le motif du refus : **POUR LE JOURNAL
+    /// DU SERVEUR SEULEMENT**, le client lisant le même `401` dans tous les cas.
     fn ouvrir_d_ici(
         &self,
-        prouve: bool,
+        prouve: Result<ams_api::Compte, ams_api::Echec>,
         compte: &str,
         source: ams_guard::Source,
         preuve: &'static str,
-    ) -> bool {
+    ) -> Result<ams_api::Compte, ams_api::Echec> {
         use crate::acces::Issue;
-        if prouve {
-            match self.d_ou(compte, source, preuve) {
-                Issue::Passe => return true,
-                // Déjà noté, sous son propre nom.
-                Issue::Adresse => return false,
-                Issue::Illisible => {}
+        let echec = match prouve {
+            Ok(etat) => {
+                let motif = match self.d_ou(compte, source, preuve) {
+                    Issue::Passe => return Ok(etat),
+                    // Déjà noté, sous son propre nom.
+                    Issue::Adresse => {
+                        return Err(ams_api::Echec {
+                            motif: ams_api::Motif::AdresseRefusee,
+                            compte: etat,
+                        });
+                    }
+                    Issue::Illisible => ams_api::Motif::ReglesIllisibles,
+                };
+                ams_api::Echec {
+                    motif,
+                    compte: etat,
+                }
             }
-        }
+            Err(echec) => echec,
+        };
         self.noter_le_refus(compte, preuve, source);
-        false
+        Err(echec)
+    }
+
+    /// Ce compte existe-t-il ? **Pour le journal** : la ligne dit « connu » ou
+    /// « inconnu », jamais le nom.
+    fn etat_du_compte(&self, compte: &str) -> ams_api::Compte {
+        match self.comptes.vue().iter().any(|connu| connu.login == compte) {
+            true => ams_api::Compte::Connu,
+            false => ams_api::Compte::Inconnu,
+        }
+    }
+
+    /// Écrit au journal du service le refus d'un appairage — plafonné par
+    /// source, comme tous les refus d'authentification de l'API.
+    fn noter_un_refus_d_appairage(
+        &self,
+        source: ams_guard::Source,
+        appareil: ams_api::Appareil<'_>,
+        echec: ams_api::Echec,
+    ) {
+        self.guard.refus_d_authentification(
+            source,
+            &ams_api::Refus {
+                method: Method::Post,
+                gabarit: ams_api::gabarit_de(Resource::OwnDevices),
+                compte: echec.compte,
+                appareil,
+                motif: echec.motif,
+            },
+        );
     }
 
     /// Lui donne le répertoire des brouillons : c'est ce qui ouvre `/v1/drafts`,
@@ -1161,18 +1205,41 @@ impl ApiMaildir {
 
         // **LE DÉFI D'ABORD** : sans lui, rien de ce qui suit n'est autorisé.
         let mut place = [0_u8; ams_api::CHALLENGE_OCTETS_MAX];
-        let Ok(defi) = ams_api::verify_challenge(
+        let defi = match ams_api::verify_challenge(
             clef,
             demande.challenge.as_bytes(),
             millisecondes(),
             &mut place,
-        ) else {
-            return refus_d_appairage(sortie);
+        ) {
+            Ok(defi) => defi,
+            Err(faute) => {
+                let motif = match faute.reason() {
+                    ams_api::Reason::TokenExpired => ams_api::Motif::DefiExpire,
+                    _ => ams_api::Motif::DefiRefuse,
+                };
+                self.noter_un_refus_d_appairage(
+                    source,
+                    ams_api::Appareil::AUCUN,
+                    ams_api::Echec {
+                        motif,
+                        compte: self.etat_du_compte(account),
+                    },
+                );
+                return refus_d_appairage(sortie);
+            }
         };
         // **LE DÉFI DOIT DÉSIGNER LE COMPTE DU JETON.** Sans ce contrôle, un
         // défi obtenu pour un autre compte servirait ici — et l'appareil
         // approbateur serait celui d'un autre.
         if defi.login != account {
+            self.noter_un_refus_d_appairage(
+                source,
+                ams_api::Appareil::lire(defi.device),
+                ams_api::Echec {
+                    motif: ams_api::Motif::DefiDUnAutreCompte,
+                    compte: self.etat_du_compte(account),
+                },
+            );
             return refus_d_appairage(sortie);
         }
         // **LA CLEF NOUVELLE, D'ABORD** — parce que la signature la couvre. Une
@@ -1203,19 +1270,17 @@ impl ApiMaildir {
         // signature donnée pour la tablette que le propriétaire a vue ne vaut
         // donc pas pour une autre clef. Tant que la demande peut échouer pour
         // une autre raison, le défi ne doit pas être consommé.
-        if self
-            .signature_recevable(
-                ams_api::Geste::Appairage {
-                    nouvel_appareil: id.as_bytes(),
-                },
-                account,
-                defi.device,
-                defi.issued_at_ms,
-                demande.challenge,
-                demande.signature,
-            )
-            .is_none()
-        {
+        if let Err(echec) = self.signature_recevable(
+            ams_api::Geste::Appairage {
+                nouvel_appareil: id.as_bytes(),
+            },
+            account,
+            defi.device,
+            defi.issued_at_ms,
+            demande.challenge,
+            demande.signature,
+        ) {
+            self.noter_un_refus_d_appairage(source, ams_api::Appareil::lire(defi.device), echec);
             return refus_d_appairage(sortie);
         }
 
@@ -1263,7 +1328,28 @@ impl ApiMaildir {
         });
         match issue {
             Ok(()) => {}
-            Err(Refus::Preuve) => return refus_d_appairage(sortie),
+            Err(Refus::Preuve) => {
+                self.noter_un_refus_d_appairage(
+                    source,
+                    ams_api::Appareil::lire(defi.device),
+                    ams_api::Echec {
+                        motif: ams_api::Motif::AppareilInconnu,
+                        compte: ams_api::Compte::Connu,
+                    },
+                );
+                return refus_d_appairage(sortie);
+            }
+            Err(Refus::Rejeu) => {
+                self.noter_un_refus_d_appairage(
+                    source,
+                    ams_api::Appareil::lire(defi.device),
+                    ams_api::Echec {
+                        motif: ams_api::Motif::Rejeu,
+                        compte: ams_api::Compte::Connu,
+                    },
+                );
+                return refus_d_appairage(sortie);
+            }
             Err(Refus::Doublon) => return deja_enrole(sortie),
             Err(Refus::Plein) => return trop_d_appareils(sortie),
             Err(Refus::Magasin(quoi)) => return dire_la_faute(&quoi, sortie),
@@ -1899,11 +1985,23 @@ impl ApiMaildir {
     /// condensats. Et un appairage signe EN PLUS l'appareil qu'il approuve —
     /// voir [`ams_api::Geste`].
     ///
-    /// # UN SEUL REFUS POUR TOUTES LES CAUSES
+    /// # UN SEUL REFUS POUR TOUTES LES CAUSES — SUR LE FIL
     ///
     /// Appareil inconnu, clef qui ne correspond pas, signature mal écrite,
-    /// rejeu : `None` dans tous les cas. Les distinguer dirait à qui essaie si
-    /// cet appareil existe — ce que l'émission du défi refuse déjà de dire.
+    /// rejeu : le client lit le même `401` dans tous les cas. Les distinguer
+    /// lui dirait si cet appareil existe — ce que l'émission du défi refuse
+    /// déjà de dire.
+    ///
+    /// **LE MOTIF RENDU EST POUR LE JOURNAL DU SERVEUR** (0.2.93) : le
+    /// 2026-12-30, un refus en service n'a laissé aucune trace, et sa cause — un
+    /// nom de compte que l'application envoyait à tort — ne s'est trouvée qu'en
+    /// rejouant l'échange. L'exploitant lit désormais le motif ; le client, rien
+    /// de plus qu'avant. En cas de succès, rend ce qu'on sait du compte.
+    ///
+    /// **COMPTE INCONNU ET APPAREIL INCONNU NE CHANGENT PAS LE CHEMIN** : on
+    /// cherche l'appareil comme avant, et c'est seulement quand il manque que
+    /// le motif dit lequel des deux manquait. Un appareil resté au magasin
+    /// d'un compte retiré se vérifie donc comme avant.
     fn signature_recevable(
         &self,
         geste: ams_api::Geste<'_>,
@@ -1912,12 +2010,24 @@ impl ApiMaildir {
         issued_at_ms: u64,
         challenge: &str,
         signature: &str,
-    ) -> Option<()> {
-        let magasin = self.appareils.as_ref()?;
+    ) -> Result<ams_api::Compte, ams_api::Echec> {
+        use ams_api::Motif;
+        let compte = self.etat_du_compte(account);
+        let refus = |motif| ams_api::Echec { motif, compte };
+        let magasin = self
+            .appareils
+            .as_ref()
+            .ok_or(refus(Motif::AppareilsNonServis))?;
         let connu = magasin
             .du_compte(account)
             .into_iter()
-            .find(|appareil| appareil.id == device)?;
+            .find(|appareil| appareil.id == device)
+            .ok_or_else(|| {
+                refus(match compte {
+                    ams_api::Compte::Inconnu => Motif::CompteInconnu,
+                    _ => Motif::AppareilInconnu,
+                })
+            })?;
 
         // **LE REJEU SE REFUSE AVANT LA CRYPTOGRAPHIE**, et cet ordre a une
         // conséquence qu'il faut nommer plutôt que taire.
@@ -1933,19 +2043,31 @@ impl ApiMaildir {
         // devine pas, et la seule route qui les liste exige le jeton de leur
         // propriétaire. Qui le connaît déjà a déjà davantage.
         if connu.last_seen >= issued_at_ms {
-            return None;
+            return Err(refus(Motif::Rejeu));
         }
 
         let mut octets = [0_u8; ams_auth::SIGNATURE_OCTETS];
-        let lue = ams_api::decode_base64url(signature.as_bytes(), &mut octets).ok()?;
+        let lue = ams_api::decode_base64url(signature.as_bytes(), &mut octets)
+            .map_err(|_| refus(Motif::SignatureIllisible))?;
         // **VIDE, RIEN NE SE VÉRIFIE**, et c'est le bon défaut : un condensat
         // lié à un domaine vide serait un condensat que deux serveurs
         // partageraient.
         if self.domaine.is_empty() {
-            return None;
+            return Err(refus(Motif::DomaineAbsent));
         }
         let condensat = ams_api::digest(geste, &self.domaine, challenge.as_bytes());
-        ams_auth::verifier(&connu.public_key, &condensat, lue).ok()
+        ams_auth::verifier(&connu.public_key, &condensat, lue)
+            .map(|()| compte)
+            .map_err(|faute| {
+                refus(match faute {
+                    ams_auth::Refus::NeCorrespondPas => Motif::NeCorrespondPas,
+                    // Une taille fausse ou un `r`/`s` hors domaine : la
+                    // signature ne se lit pas comme une signature.
+                    ams_auth::Refus::TailleDeSignature
+                    | ams_auth::Refus::ValeurHorsDomaine
+                    | ams_auth::Refus::CleIrrecevable => Motif::SignatureIllisible,
+                })
+            })
     }
 
     /// Consomme le défi d'un appareil, et fait ce qu'il autorise, **dans la
@@ -1978,7 +2100,7 @@ impl ApiMaildir {
                     .find(|appareil| appareil.id == device)
                     .ok_or(Refus::Preuve)?;
                 if connu.last_seen >= issued_at_ms {
-                    return Err(Refus::Preuve);
+                    return Err(Refus::Rejeu);
                 }
                 ensuite(&mut *appareils)?;
                 let vu = appareils
@@ -2013,31 +2135,34 @@ impl ApiMaildir {
         challenge: &str,
         signature: &str,
         source: ams_guard::Source,
-    ) -> Option<Scope> {
-        let juste = self
-            .signature_recevable(
-                ams_api::Geste::Session,
-                account,
-                device,
-                issued_at_ms,
-                challenge,
-                signature,
-            )
-            .is_some();
-        if !self.ouvrir_d_ici(juste, account, source, "device") {
-            return None;
-        }
+    ) -> Result<Scope, ams_api::Echec> {
+        let prouve = self.signature_recevable(
+            ams_api::Geste::Session,
+            account,
+            device,
+            issued_at_ms,
+            challenge,
+            signature,
+        );
+        let compte = self.ouvrir_d_ici(prouve, account, source, "device")?;
         if let Err(raison) = self.consommer(device, issued_at_ms, |_| Ok(())) {
-            if let Refus::Magasin(quoi) = raison {
-                eprintln!("air-mail-server : magasin d'appareils — {quoi}");
-            }
+            let motif = match raison {
+                Refus::Magasin(quoi) => {
+                    eprintln!("air-mail-server : magasin d'appareils — {quoi}");
+                    ams_api::Motif::Magasin
+                }
+                Refus::Rejeu => ams_api::Motif::Rejeu,
+                // Disparu entre la lecture et l'écriture. `Doublon` et `Plein`
+                // ne naissent que d'un appairage, jamais d'ici.
+                Refus::Preuve | Refus::Doublon | Refus::Plein => ams_api::Motif::AppareilInconnu,
+            };
             self.noter_le_refus(account, "device", source);
-            return None;
+            return Err(ams_api::Echec { motif, compte });
         }
         // **LA MÊME PORTÉE QU'UN MOT DE PASSE, ET JAMAIS `admin`.** Une clef
         // d'appareil n'est pas une autorité d'exploitation : elle prouve qu'on
         // tient un téléphone, pas qu'on lit le secret de scellement.
-        Some(PORTEE_DE_SESSION)
+        Ok(PORTEE_DE_SESSION)
     }
 
     /// Enrôle une clef publique sur un compte, sur la foi d'une invitation que
@@ -3837,7 +3962,7 @@ impl Api for ApiMaildir {
         login: &str,
         password: &[u8],
         source: ams_guard::Source,
-    ) -> Option<(String, Scope)> {
+    ) -> Result<(String, Scope), ams_api::Echec> {
         let identifiants = Credentials {
             authorization_identity: b"",
             authentication_identity: login.as_bytes(),
@@ -3850,12 +3975,24 @@ impl Api for ApiMaildir {
             self.places
                 .occuper(|| ams_auth::authenticate(&comptes, &identifiants))
         });
-        let compte = crate::policy::designe(&comptes, login.as_bytes())
-            .map_or(login, |compte| compte.login.as_str());
+        let designe = crate::policy::designe(&comptes, login.as_bytes());
+        let compte = designe.map_or(login, |compte| compte.login.as_str());
+        // **POUR LE JOURNAL SEULEMENT** : le client lit le même `401`.
+        let (etat, motif) = match designe {
+            Some(_) => (ams_api::Compte::Connu, ams_api::Motif::MotDePasseRefuse),
+            None => (ams_api::Compte::Inconnu, ams_api::Motif::CompteInconnu),
+        };
+        let prouve = match ouvre {
+            true => Ok(etat),
+            false => Err(ams_api::Echec {
+                motif,
+                compte: etat,
+            }),
+        };
         // **UN MOT DE PASSE N'OUVRE PAS L'ADMINISTRATION.** Voir l'en-tête du
         // module : la limite est dans le code, et non dans une configuration.
-        self.ouvrir_d_ici(ouvre, compte, source, "password")
-            .then(|| (String::from(compte), PORTEE_DE_SESSION))
+        self.ouvrir_d_ici(prouve, compte, source, "password")
+            .map(|_| (String::from(compte), PORTEE_DE_SESSION))
     }
 
     /// # L'ALÉA VIENT DU NOYAU, ET SE RELIT À CHAQUE JETON
@@ -3944,7 +4081,7 @@ impl Api for ApiMaildir {
         challenge: &str,
         signature: &str,
         source: ams_guard::Source,
-    ) -> Option<Scope> {
+    ) -> Result<Scope, ams_api::Echec> {
         self.verifier_un_appareil(account, device, issued_at_ms, challenge, signature, source)
     }
 
@@ -4191,8 +4328,10 @@ fn millisecondes() -> u64 {
 /// le client doit les lire différemment : un `401` lui dit de redemander un
 /// défi, un `409` que sa demande n'a pas de sens.
 enum Refus {
-    /// Appareil introuvable, ou défi déjà consommé.
+    /// Appareil introuvable sous le verrou.
     Preuve,
+    /// Défi déjà consommé : l'appareil s'est authentifié depuis son émission.
+    Rejeu,
     /// La clef à enrôler l'est déjà sur ce compte.
     Doublon,
     /// Le compte a atteint [`APPAREILS_PAR_COMPTE`].
@@ -8456,6 +8595,323 @@ mod ecritures {
             deposer(Some(ams_proto_imap::Flags::FLAGGED)).value(),
             422,
             "même clé, autres drapeaux"
+        );
+    }
+}
+
+/// **CHAQUE REFUS D'UNE PREUVE DIT SON MOTIF AU JOURNAL** — et le client n'en
+/// apprend rien de plus : la boucle rend le même `401` à tous.
+///
+/// Le 2026-12-30, une session par clef refusée en service n'a laissé aucune
+/// trace. Ces essais éprouvent, un par un, les motifs que le serveur distingue
+/// réellement.
+#[cfg(test)]
+mod refus_motives {
+    use std::sync::Arc;
+
+    use ams_api::{Compte, Echec, Motif};
+    use ams_loop_tokio::http::Api as _;
+
+    use super::{Account, ApiMaildir, PORTEE_DE_SESSION};
+
+    const DEDANS: ams_guard::Source = ams_guard::Source::V4([192, 0, 2, 9]);
+    const DEHORS: ams_guard::Source = ams_guard::Source::V4([198, 51, 100, 9]);
+    const DEFI: &str = "un-defi-quelconque";
+
+    /// Un répertoire qui s'efface quand l'essai finit.
+    struct Ephemere(std::path::PathBuf);
+
+    impl Drop for Ephemere {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ephemere(nom: &str) -> Ephemere {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |depuis| depuis.as_nanos());
+        let racine = std::env::temp_dir().join(std::format!("ams-refus-{nom}-{unique}"));
+        std::fs::create_dir_all(&racine).expect("créable");
+        Ephemere(racine)
+    }
+
+    fn privee(graine: u8) -> p256::ecdsa::SigningKey {
+        p256::ecdsa::SigningKey::from_slice(&[graine; 32]).expect("une clef valide")
+    }
+
+    fn publique(graine: u8) -> ams_auth::Cle {
+        let point = privee(graine).verifying_key().to_sec1_point(false);
+        ams_auth::Cle::lire(point.as_bytes()).expect("un point")
+    }
+
+    fn identifiant(graine: u8) -> std::string::String {
+        super::en_hexadecimal(&ams_sasl::sha256(&publique(graine).octets()))
+    }
+
+    fn en_base64url(octets: &[u8]) -> std::string::String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut bits = 0_u32;
+        let mut tenus = 0_u32;
+        let mut texte = std::string::String::new();
+        for octet in octets {
+            bits = (bits << 8) | u32::from(*octet);
+            tenus = tenus.saturating_add(8);
+            while tenus >= 6 {
+                tenus = tenus.saturating_sub(6);
+                let rang = usize::try_from((bits >> tenus) & 0x3F).expect("six bits");
+                texte.push(char::from(ALPHABET[rang]));
+            }
+        }
+        if tenus > 0 {
+            let rang =
+                usize::try_from((bits << 6_u32.saturating_sub(tenus)) & 0x3F).expect("six bits");
+            texte.push(char::from(ALPHABET[rang]));
+        }
+        texte
+    }
+
+    /// La signature qu'un appareil de cette graine donnerait à `DEFI` pour ce
+    /// domaine.
+    fn signer(graine: u8, domaine: &[u8]) -> std::string::String {
+        use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+        let condensat = ams_api::digest(ams_api::Geste::Session, domaine, DEFI.as_bytes());
+        let signature: p256::ecdsa::Signature =
+            privee(graine).sign_prehash(&condensat).expect("signable");
+        en_base64url(&signature.to_bytes())
+    }
+
+    /// Une API à deux comptes ; `jean` a un appareil, de graine 7.
+    fn monter(atelier: &Ephemere, magasin_d_appareils: Option<std::path::PathBuf>) -> ApiMaildir {
+        let nomme = |login: &str| Account {
+            login: login.to_string(),
+            hash: std::string::String::from(ams_auth::DUMMY_HASH),
+            addresses: std::vec![std::format!("{login}@example.com")],
+        };
+        let comptes = Arc::new(crate::comptes::Comptes::new(
+            atelier.0.join("comptes.bin"),
+            std::vec![nomme("jean"), nomme("marie")],
+        ));
+        let boites = Arc::new(crate::delivery::Boites::new(
+            std::collections::BTreeMap::new(),
+            atelier.0.clone(),
+            b"mail.example.com".to_vec(),
+            Arc::clone(&comptes),
+        ));
+        let api = ApiMaildir::new(
+            Arc::new(crate::imap::BoitesImap::new(
+                Arc::clone(&boites),
+                b"mail.example.com",
+                None,
+            )),
+            comptes,
+            boites,
+            Arc::new(std::vec![std::string::String::from("example.com")]),
+            Arc::new(ams_loop_tokio::SharedGuard::new(
+                16,
+                ams_guard::Thresholds::default(),
+            )),
+            Arc::new(crate::incidents::Incidents::new()),
+        );
+        match magasin_d_appareils {
+            None => api,
+            Some(chemin) => api.avec_appareils(Arc::new(crate::appareils::Appareils::new(
+                chemin,
+                std::vec![ams_config::Device {
+                    login: std::string::String::from("jean"),
+                    id: identifiant(7),
+                    name: std::string::String::new(),
+                    public_key: publique(7),
+                    enrolled: 1,
+                    last_seen: 5,
+                    attestation: None,
+                    push: None,
+                }],
+            ))),
+        }
+    }
+
+    fn essayer(
+        api: &ApiMaildir,
+        compte: &str,
+        appareil: &str,
+        emis: u64,
+        signature: &str,
+    ) -> Result<ams_api::Scope, Echec> {
+        api.verify_device(compte, appareil, emis, DEFI, signature, DEDANS)
+    }
+
+    const fn echec(motif: Motif, compte: Compte) -> Result<ams_api::Scope, Echec> {
+        Err(Echec { motif, compte })
+    }
+
+    /// **TOUS LES MOTIFS QU'UNE SESSION PAR CLEF DISTINGUE**, un à un.
+    #[test]
+    fn chaque_refus_d_une_clef_dit_son_motif() {
+        let atelier = ephemere("clef");
+        let api = monter(&atelier, Some(atelier.0.join("appareils.bin")))
+            .avec_domaine(b"mail.example.com");
+        let juste = signer(7, b"mail.example.com");
+        let id = identifiant(7);
+
+        // Le cas de xenon : un nom de compte que le serveur ne connaît pas.
+        assert_eq!(
+            essayer(&api, "thierry.delhaise", &id, 10, &juste),
+            echec(Motif::CompteInconnu, Compte::Inconnu)
+        );
+        assert_eq!(
+            essayer(&api, "jean", &identifiant(8), 10, &juste),
+            echec(Motif::AppareilInconnu, Compte::Connu)
+        );
+        // Un défi émis avant la dernière session de l'appareil.
+        assert_eq!(
+            essayer(&api, "jean", &id, 5, &juste),
+            echec(Motif::Rejeu, Compte::Connu)
+        );
+        assert_eq!(
+            essayer(&api, "jean", &id, 10, "pas du base64url !"),
+            echec(Motif::SignatureIllisible, Compte::Connu)
+        );
+        // Du base64url, mais pas soixante-quatre octets.
+        assert_eq!(
+            essayer(&api, "jean", &id, 10, "AAAA"),
+            echec(Motif::SignatureIllisible, Compte::Connu)
+        );
+        // Soixante-quatre octets nuls : `r` et `s` hors domaine.
+        assert_eq!(
+            essayer(&api, "jean", &id, 10, &en_base64url(&[0_u8; 64])),
+            echec(Motif::SignatureIllisible, Compte::Connu)
+        );
+        // La clef d'un autre appareil.
+        assert_eq!(
+            essayer(&api, "jean", &id, 10, &signer(8, b"mail.example.com")),
+            echec(Motif::NeCorrespondPas, Compte::Connu)
+        );
+        // Signé pour un autre serveur.
+        assert_eq!(
+            essayer(&api, "jean", &id, 10, &signer(7, b"autre.example.com")),
+            echec(Motif::NeCorrespondPas, Compte::Connu)
+        );
+
+        // Et la bonne signature ouvre, une fois.
+        assert_eq!(
+            essayer(&api, "jean", &id, 10, &juste),
+            Ok(PORTEE_DE_SESSION)
+        );
+        assert_eq!(
+            essayer(&api, "jean", &id, 10, &juste),
+            echec(Motif::Rejeu, Compte::Connu)
+        );
+    }
+
+    /// **SANS DOMAINE, RIEN NE SE VÉRIFIE ; SANS MAGASIN, AUCUNE CLEF.**
+    #[test]
+    fn la_configuration_qui_manque_se_dit() {
+        let atelier = ephemere("configuration");
+        let sans_domaine = monter(&atelier, Some(atelier.0.join("appareils.bin")));
+        assert_eq!(
+            essayer(&sans_domaine, "jean", &identifiant(7), 10, &signer(7, b"")),
+            echec(Motif::DomaineAbsent, Compte::Connu)
+        );
+        let sans_magasin = monter(&atelier, None).avec_domaine(b"mail.example.com");
+        assert_eq!(
+            essayer(&sans_magasin, "jean", &identifiant(7), 10, "x"),
+            echec(Motif::AppareilsNonServis, Compte::Connu)
+        );
+        assert_eq!(
+            essayer(&sans_magasin, "personne", &identifiant(7), 10, "x"),
+            echec(Motif::AppareilsNonServis, Compte::Inconnu)
+        );
+    }
+
+    /// **LE MAGASIN QUI REFUSE D'ÉCRIRE REFUSE LA SESSION**, et le motif le dit.
+    #[test]
+    fn un_magasin_qui_n_ecrit_pas_se_dit() {
+        let atelier = ephemere("magasin");
+        let api = monter(
+            &atelier,
+            Some(atelier.0.join("absent").join("appareils.bin")),
+        )
+        .avec_domaine(b"mail.example.com");
+        assert_eq!(
+            essayer(
+                &api,
+                "jean",
+                &identifiant(7),
+                10,
+                &signer(7, b"mail.example.com")
+            ),
+            echec(Motif::Magasin, Compte::Connu)
+        );
+    }
+
+    /// **UNE BONNE PREUVE D'UNE ADRESSE NON PERMISE**, et des règles illisibles.
+    #[test]
+    fn l_adresse_et_les_regles_se_disent() {
+        let atelier = ephemere("adresse");
+        let fichier = atelier.0.join("acces.bin");
+        ams_fichier::poser(
+            &fichier,
+            &ams_config::encode_access(&[ams_config::AccessRule {
+                login: std::string::String::from("jean"),
+                mode: ams_config::AccessMode::Enforce,
+                networks: std::vec![ams_guard::Network::parse("192.0.2.0/24").expect("un réseau")],
+            }])
+            .expect("encodable"),
+        )
+        .expect("posé");
+        let api = monter(&atelier, Some(atelier.0.join("appareils.bin")))
+            .avec_domaine(b"mail.example.com")
+            .avec_acces(Arc::new(
+                crate::acces::Acces::ouvrir(fichier).expect("ouvert"),
+            ));
+        let juste = signer(7, b"mail.example.com");
+        assert_eq!(
+            api.verify_device("jean", &identifiant(7), 10, DEFI, &juste, DEHORS),
+            echec(Motif::AdresseRefusee, Compte::Connu)
+        );
+
+        let illisible = atelier.0.join("illisible.bin");
+        std::fs::write(&illisible, b"n'importe quoi").expect("écrit");
+        let api = monter(&atelier, Some(atelier.0.join("appareils2.bin")))
+            .avec_domaine(b"mail.example.com")
+            .avec_acces(Arc::new(
+                crate::acces::Acces::ouvrir(illisible).expect("ouvert"),
+            ));
+        assert_eq!(
+            essayer(&api, "jean", &identifiant(7), 10, &juste),
+            echec(Motif::ReglesIllisibles, Compte::Connu)
+        );
+    }
+
+    /// **UN MOT DE PASSE REFUSÉ DIT SI LE COMPTE EXISTE** — au journal, jamais
+    /// au client.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_mot_de_passe_refuse_dit_son_motif() {
+        let atelier = ephemere("mot-de-passe");
+        let api = monter(&atelier, None);
+        assert_eq!(
+            api.authenticate("jean", b"faux", DEDANS),
+            Err(Echec {
+                motif: Motif::MotDePasseRefuse,
+                compte: Compte::Connu
+            })
+        );
+        // Par son adresse aussi.
+        assert_eq!(
+            api.authenticate("jean@example.com", b"faux", DEDANS),
+            Err(Echec {
+                motif: Motif::MotDePasseRefuse,
+                compte: Compte::Connu
+            })
+        );
+        assert_eq!(
+            api.authenticate("thierry.delhaise", b"faux", DEDANS),
+            Err(Echec {
+                motif: Motif::CompteInconnu,
+                compte: Compte::Inconnu
+            })
         );
     }
 }

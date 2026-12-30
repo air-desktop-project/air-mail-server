@@ -3,7 +3,9 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant as SystemInstant;
 
-use ams_guard::{Event, Guard, Instant, Key, Slot, Source, Thresholds, Verdict};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ams_guard::{Decision, Event, Guard, Instant, Key, Plafond, Slot, Source, Thresholds, Verdict};
 
 /// L'état que les connexions se partagent.
 struct Etat {
@@ -30,6 +32,12 @@ struct Etat {
 pub struct SharedGuard {
     origine: SystemInstant,
     etat: Mutex<Etat>,
+    /// Le plafond du journal des refus d'authentification : voir
+    /// [`SharedGuard::refus_d_authentification`].
+    ///
+    /// **UN VERROU À PART** : écrire une ligne au journal ne doit pas faire
+    /// attendre le videur, que chaque connexion consulte.
+    plafond: Mutex<Plafond>,
 }
 
 impl SharedGuard {
@@ -45,6 +53,10 @@ impl SharedGuard {
                 slots: vec![Slot::EMPTY; capacity],
                 thresholds,
             }),
+            plafond: Mutex::new(Plafond::new(
+                thresholds.ipv4_prefix_bits,
+                thresholds.ipv6_prefix_bits,
+            )),
         }
     }
 
@@ -104,6 +116,64 @@ impl SharedGuard {
     }
 
     /// L'instant courant, en millisecondes depuis l'ouverture du garde.
+    /// Écrit au journal du service la ligne de ce refus d'authentification —
+    /// **si le plafond de sa source le permet**, précédée de ce qu'il a tu.
+    ///
+    /// # CE QUI PART SUR LE RÉSEAU N'EN DÉPEND PAS
+    ///
+    /// Le client reçoit le même `401`, avec le même corps, que la ligne
+    /// s'écrive ou non. Le journal est pour l'exploitant.
+    ///
+    /// # LA SORTIE D'ERREUR, C'EST LE JOURNAL
+    ///
+    /// Sous systemd, la sortie d'erreur du service va à journald : c'est là
+    /// que le serveur écrit déjà ce qui doit se lire (`air-mail-server : …`).
+    pub fn refus_d_authentification(&self, source: Source, refus: &ams_api::Refus<'_>) {
+        for ligne in self.lignes_du_refus(source, refus) {
+            eprintln!("{ligne}");
+        }
+    }
+
+    /// Les lignes que [`Self::refus_d_authentification`] écrit, dans l'ordre.
+    #[must_use]
+    pub fn lignes_du_refus(&self, source: Source, refus: &ams_api::Refus<'_>) -> Vec<String> {
+        let maintenant = self.maintenant();
+        let decision = self
+            .plafond
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observer(source, maintenant);
+        let adresse = adresse(source);
+        let Decision::Ecrire {
+            tus_source,
+            tus_global,
+        } = decision
+        else {
+            return Vec::new();
+        };
+        let mut lignes = Vec::with_capacity(3);
+        if tus_global > 0 {
+            lignes.push(
+                ams_api::Tus {
+                    nombre: tus_global,
+                    source: None,
+                }
+                .to_string(),
+            );
+        }
+        if tus_source > 0 {
+            lignes.push(
+                ams_api::Tus {
+                    nombre: tus_source,
+                    source: Some(adresse),
+                }
+                .to_string(),
+            );
+        }
+        lignes.push(refus.ligne(adresse).to_string());
+        lignes
+    }
+
     fn maintenant(&self) -> Instant {
         let ecoule = self.origine.elapsed().as_millis();
         Instant::from_millis(u64::try_from(ecoule).unwrap_or(u64::MAX))
@@ -118,5 +188,135 @@ impl SharedGuard {
     /// récupère.
     fn verrou(&self) -> std::sync::MutexGuard<'_, Etat> {
         self.etat.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// L'adresse qu'une source désigne, pour l'écrire.
+fn adresse(source: Source) -> IpAddr {
+    match source {
+        Source::V4(octets) => IpAddr::V4(Ipv4Addr::from(octets)),
+        Source::V6(octets) => IpAddr::V6(Ipv6Addr::from(octets)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ams_api::{Appareil, Compte, Motif, Refus};
+    use ams_guard::{PLAFOND_PAR_SOURCE, Source, Thresholds};
+    use ams_proto_http::Method;
+
+    use super::SharedGuard;
+
+    const ICI: Source = Source::V4([203, 0, 113, 9]);
+
+    fn refus(appareil: &str, motif: Motif) -> Refus<'_> {
+        Refus {
+            method: Method::Post,
+            gabarit: ams_api::gabarit(Method::Post, b"/v1/sessions"),
+            compte: Compte::Inconnu,
+            appareil: Appareil::lire(appareil),
+            motif,
+        }
+    }
+
+    /// **UNE LIGNE PAR REFUS, PUIS LE PLAFOND, PUIS LE COMPTE DE CE QUI A ÉTÉ
+    /// TU** — à la fenêtre suivante, que cet essai n'attend pas : il vérifie que
+    /// le sixième refus se tait.
+    #[test]
+    fn le_journal_ecrit_puis_se_tait() {
+        let garde = SharedGuard::new(16, Thresholds::default());
+        let un = refus("3fa2b4c5d6e7f809", Motif::CompteInconnu);
+        for _ in 0..PLAFOND_PAR_SOURCE {
+            let lignes = garde.lignes_du_refus(ICI, &un);
+            assert_eq!(
+                lignes,
+                [
+                    "air-mail-server : API refus d'authentification — POST /v1/sessions, compte \
+                  inconnu, appareil 3fa2b4c5d6e7, motif compte-inconnu, source 203.0.113.9"
+                ]
+            );
+        }
+        assert!(garde.lignes_du_refus(ICI, &un).is_empty());
+        // Une autre source, IPv6, n'en souffre pas.
+        let ailleurs = Source::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let lignes = garde.lignes_du_refus(ailleurs, &un);
+        assert_eq!(lignes.len(), 1);
+        assert!(lignes[0].ends_with("source 2001:db8::1"), "{lignes:?}");
+    }
+
+    /// **CE QUI A ÉTÉ TU SE DIT AVANT LA LIGNE SUIVANTE** : le compte global,
+    /// puis celui de la source, puis le refus.
+    #[test]
+    fn les_tus_precedent_la_ligne() {
+        let mut garde = SharedGuard::new(16, Thresholds::default());
+        // **UNE MINUTE ET DEMIE PLUS TÔT**, sans l'attendre : l'horloge du garde
+        // part de son origine, qu'on recule.
+        garde.origine = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(90))
+            .expect("l'horloge monotone remonte à 90 s");
+        {
+            let mut plafond = garde.plafond.lock().expect("verrou");
+            let avant = ams_guard::Instant::from_millis(0);
+            // Cette source : cinq lignes, puis deux refus tus.
+            for _ in 0..PLAFOND_PAR_SOURCE + 2 {
+                let _ = plafond.observer(ICI, avant);
+            }
+            // D'autres sources épuisent le global, et trois refus de plus s'y
+            // taisent.
+            let reste = ams_guard::PLAFOND_GLOBAL - PLAFOND_PAR_SOURCE + 3;
+            for rang in 0..reste {
+                let octets = u16::try_from(rang).expect("petit").to_be_bytes();
+                let _ = plafond.observer(Source::V4([10, 0, octets[0], octets[1]]), avant);
+            }
+        }
+        let lignes = garde.lignes_du_refus(ICI, &refus("", Motif::Rejeu));
+        assert_eq!(
+            lignes,
+            [
+                "air-mail-server : API refus d'authentification — 3 refus de plus tus (plafond \
+                 global, ou source chassée de la table)",
+                "air-mail-server : API refus d'authentification — 2 refus de plus tus pour la \
+                 source 203.0.113.9",
+                "air-mail-server : API refus d'authentification — POST /v1/sessions, compte \
+                 inconnu, appareil illisible, motif rejeu, source 203.0.113.9",
+            ]
+        );
+    }
+
+    /// **PROPRIÉTÉ : RIEN DE CE QUE LE PAIR A ÉCRIT N'ENTRE AU JOURNAL**, hormis
+    /// douze chiffres hexadécimaux de l'identifiant d'appareil.
+    #[test]
+    fn propriete_aucun_texte_hostile_au_journal() {
+        let mut alea = 0xD1B5_4A32_D192_ED03_u64;
+        let mut suivant = move || {
+            alea ^= alea << 13;
+            alea ^= alea >> 7;
+            alea ^= alea << 17;
+            alea
+        };
+        const SIGNES: &[char] = &[
+            'a', '0', 'f', 'Z', '\n', '\r', '\u{1b}', '"', 'é', '\u{202e}', '%', '/', ' ',
+        ];
+        for tour in 0..5_000_u32 {
+            // Une source neuve par tour, pour ne pas buter sur le plafond.
+            let garde = SharedGuard::new(4, Thresholds::default());
+            let longueur = usize::try_from(suivant() % 70).unwrap_or(0);
+            let hostile: String = (0..longueur)
+                .map(|_| SIGNES[usize::try_from(suivant() % 13).unwrap_or(0)])
+                .collect();
+            let motif = Motif::TOUS[usize::try_from(suivant() % 19).unwrap_or(0)];
+            let lignes = garde.lignes_du_refus(ICI, &refus(&hostile, motif));
+            assert_eq!(lignes.len(), 1);
+            let ligne = &lignes[0];
+            assert!(
+                ligne
+                    .chars()
+                    .all(|signe| !signe.is_control() && signe != '\u{202e}'),
+                "tour {tour} : {ligne:?}"
+            );
+            if hostile.chars().count() > ams_api::APPAREIL_HEX {
+                assert!(!ligne.contains(hostile.as_str()), "tour {tour}");
+            }
+        }
     }
 }
