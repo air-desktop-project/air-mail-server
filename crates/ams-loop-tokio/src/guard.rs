@@ -3,6 +3,7 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant as SystemInstant;
 
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ams_guard::{Decision, Event, Guard, Instant, Key, Plafond, Slot, Source, Thresholds, Verdict};
@@ -115,7 +116,6 @@ impl SharedGuard {
         Guard::new(&mut etat.slots, thresholds).tracked()
     }
 
-    /// L'instant courant, en millisecondes depuis l'ouverture du garde.
     /// Écrit au journal du service la ligne de ce refus d'authentification —
     /// **si le plafond de sa source le permet**, précédée de ce qu'il a tu.
     ///
@@ -129,8 +129,12 @@ impl SharedGuard {
     /// Sous systemd, la sortie d'erreur du service va à journald : c'est là
     /// que le serveur écrit déjà ce qui doit se lire (`air-mail-server : …`).
     pub fn refus_d_authentification(&self, source: Source, refus: &ams_api::Refus<'_>) {
+        // **`eprintln!` PANIQUE SI L'ÉCRITURE ÉCHOUE** (sortie d'erreur fermée,
+        // `EPIPE`) : un journal perdu ne doit pas faire tomber la connexion qui
+        // refusait. L'erreur est donc ignorée, sciemment.
+        let mut sortie = std::io::stderr().lock();
         for ligne in self.lignes_du_refus(source, refus) {
-            eprintln!("{ligne}");
+            let _ = writeln!(sortie, "{ligne}");
         }
     }
 
@@ -174,6 +178,17 @@ impl SharedGuard {
         lignes
     }
 
+    /// Combien de sources le journal des refus suit en ce moment — ce qui dit,
+    /// sans lire la sortie d'erreur, qu'un refus y est passé.
+    #[must_use]
+    pub fn sources_des_refus(&self) -> usize {
+        self.plafond
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .suivies()
+    }
+
+    /// L'instant courant, en millisecondes depuis l'ouverture du garde.
     fn maintenant(&self) -> Instant {
         let ecoule = self.origine.elapsed().as_millis();
         Instant::from_millis(u64::try_from(ecoule).unwrap_or(u64::MAX))

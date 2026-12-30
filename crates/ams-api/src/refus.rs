@@ -231,8 +231,11 @@ impl<'a> Appareil<'a> {
     pub const AUCUN: Self = Self(None);
 
     /// Garde les [`APPAREIL_HEX`] premiers caractères de cet identifiant,
-    /// **s'ils sont tous des chiffres hexadécimaux minuscules** — sinon,
-    /// l'appareil est dit illisible et rien de ce qu'il portait n'est gardé.
+    /// **s'il en a au moins autant et qu'ils sont tous des chiffres
+    /// hexadécimaux minuscules**. Sinon — vide, plus court que
+    /// [`APPAREIL_HEX`], majuscules, tout autre signe, ou un caractère
+    /// multi-octet coupé à la douzième position —, l'appareil est dit
+    /// « illisible » et rien de ce qu'il portait n'est gardé.
     #[must_use]
     pub fn lire(identifiant: &'a str) -> Self {
         let tete = identifiant.get(..APPAREIL_HEX).filter(|tete| {
@@ -267,8 +270,14 @@ pub fn gabarit_de(resource: Resource<'_>) -> &'static str {
 /// Ce que [`gabarit`] rend d'un chemin qui ne désigne aucune ressource.
 pub const HORS_CATALOGUE: &str = "(route inconnue)";
 
-/// La place qu'il faut pour relire un chemin : celle que la session lui donne.
-const CHEMIN_OCTETS: usize = 2 * 1024;
+/// La place qu'un chemin décodé occupe — **une seule constante** pour la
+/// session, qui la découpe dans son tampon, et pour [`ressource`], qui relit
+/// le chemin d'un refus. Deux valeurs pourraient diverger : un chemin que la
+/// session résout, et que le journal dirait « route inconnue ».
+///
+/// Le chemin le plus long qu'on serve fait quelques dizaines d'octets ; deux
+/// kibioctets laissent la place à des noms de boîte entiers.
+pub const CHEMIN_OCTETS: usize = 2 * 1024;
 
 /// La ressource qu'un chemin désigne, s'il en désigne une.
 ///

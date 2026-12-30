@@ -1106,8 +1106,11 @@ service. Constaté en service le 2026-12-30 : une session par clef d'appareil
 refusée, dont la cause — un nom de compte que l'application envoyait à tort —
 ne s'est trouvée qu'en rejouant l'échange à la main.
 
-Depuis 0.2.93, chaque refus laisse **une ligne**, sans rien changer à ce que le
-client reçoit (le même `401`, avec le même corps, pour toutes les causes) :
+Depuis 0.2.93, chaque `401` de l'API laisse **une ligne** — dans la limite du
+plafond décrit plus bas —, sans rien changer à ce que le client reçoit (le même
+`401`, avec le même corps, pour toutes les causes). Les refus d'une autre
+nature (attestation refusée, appareil déjà enrôlé, clef d'enrôlement mal
+formée) n'en laissent pas :
 
 ```
 air-mail-server : API refus d'authentification — POST /v1/sessions, compte inconnu, appareil 3fa2b4c5d6e7, motif compte-inconnu, source 203.0.113.9
@@ -1133,18 +1136,34 @@ invitation, ni corps de requête.
 Les motifs, une liste fermée : `compte-inconnu`, `appareil-inconnu`, `rejeu`,
 `signature-illisible`, `domaine-absent`, `ne-correspond-pas`, `adresse-refusee`,
 `regles-illisibles`, `magasin`, `appareils-non-servis` (session par clef ou
-appairage) ; `mot-de-passe-refuse`, `identifiants-illisibles` (`/v1/tokens`) ;
+appairage ; `adresse-refusee` et `regles-illisibles` aussi sur `/v1/devices`,
+quand l'invitation est juste mais l'adresse non permise) ; `mot-de-passe-refuse`, `identifiants-illisibles` (`/v1/tokens`) ;
 `defi-refuse`, `defi-expire`, `defi-d-un-autre-compte` (défis) ;
 `enrolement-refuse` (`/v1/devices` : corps illisible **ou** invitation non
 vérifiée — la session ne les distingue pas, la ligne non plus) ; `jeton-refuse`,
 `jeton-expire`, `session-fermee` (jeton porteur sur toute autre route).
 
-**Plafonné**, pour qu'un attaquant ne puisse pas inonder le journal : au plus
-5 lignes par source (un `/64` en IPv6, comme le videur) et par minute, 60 en
-tout, 256 sources suivies. Chaque refus tu est compté, et le compte se dit à la
-ligne suivante qui s'écrit — « *n* refus de plus tus ». Une source qui se tait
-pour de bon garde son compte jusqu'à son retour, ou jusqu'à ce qu'une autre
-prenne sa place dans la table, qui le verse alors au compte global.
+**Plafonné**, pour qu'un attaquant ne puisse pas inonder le journal, sur une
+fenêtre **fixe** d'une minute :
+
+- au plus **5 lignes par source** (un `/64` en IPv6, comme le videur) ;
+- au plus **60 lignes en tout**, dont **20 réservées aux premières lignes**
+  des sources : une source qui a déjà écrit ne peut plus écrire une fois 40
+  lignes parties — douze sources bavardes ne font donc pas taire la treizième ;
+- **256 sources suivies**, sans allocation. Une table pleine n'empêche pas une
+  source neuve d'écrire : elle prend sur ce qui reste des 60 lignes.
+
+Chaque refus tu est compté, et le compte se dit à la ligne suivante qui
+s'écrit — « *n* refus de plus tus ». Une ligne de refus peut donc être précédée
+de deux lignes de compte : **jusqu'à 180 lignes par minute**, et le double sur
+deux fenêtres à cheval, puisque la fenêtre est fixe.
+
+**Ce que le plafond ne garantit pas** : un pair qui tient au moins 60 sources
+(des `/64` d'un même `/56`, des adresses IPv4 distinctes) épuise les 60 lignes,
+réserve comprise ; les autres refus de la minute ne se disent alors que par
+leur nombre. Et une source qui se tait pour de bon garde son compte jusqu'à
+son retour, ou jusqu'à ce qu'une autre prenne sa place dans la table, qui le
+verse alors au compte global.
 
 ### Le journal : une ligne par remise sortante, réussie ou non (0.2.77)
 

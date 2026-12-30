@@ -1092,12 +1092,10 @@ impl Http {
     }
 }
 
-/// Ce que le chemin décodé occupe dans le tampon de sortie.
-///
-/// Le chemin le plus long qu'on serve fait quelques dizaines d'octets ; deux
-/// kibioctets laissent la place à des noms de boîte entiers sans jamais mordre
-/// sur ce que la réponse a besoin d'écrire.
-const CHEMIN_OCTETS: usize = 2 * 1024;
+/// Ce que le chemin décodé occupe dans le tampon de sortie : **la constante
+/// d'`ams-api`**, que le journal des refus emploie aussi pour relire un chemin.
+/// Deux valeurs pourraient diverger.
+const CHEMIN_OCTETS: usize = ams_api::CHEMIN_OCTETS;
 
 /// Écrit `valeur` en chiffres décimaux, et rend combien.
 ///

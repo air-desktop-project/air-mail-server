@@ -587,32 +587,32 @@ impl ApiMaildir {
 
     /// La preuve était-elle bonne ET l'adresse permise ? Note le refus sinon — un seul, et le bon.
     ///
-    /// Rend ce qu'on sait du compte, ou le motif du refus : **POUR LE JOURNAL
-    /// DU SERVEUR SEULEMENT**, le client lisant le même `401` dans tous les cas.
+    /// Rend le motif du refus : **POUR LE JOURNAL DU SERVEUR SEULEMENT**, le
+    /// client lisant le même `401` dans tous les cas.
     fn ouvrir_d_ici(
         &self,
-        prouve: Result<ams_api::Compte, ams_api::Echec>,
+        prouve: Result<(), ams_api::Echec>,
         compte: &str,
         source: ams_guard::Source,
         preuve: &'static str,
-    ) -> Result<ams_api::Compte, ams_api::Echec> {
+    ) -> Result<(), ams_api::Echec> {
         use crate::acces::Issue;
         let echec = match prouve {
-            Ok(etat) => {
+            Ok(()) => {
                 let motif = match self.d_ou(compte, source, preuve) {
-                    Issue::Passe => return Ok(etat),
+                    Issue::Passe => return Ok(()),
                     // Déjà noté, sous son propre nom.
                     Issue::Adresse => {
                         return Err(ams_api::Echec {
                             motif: ams_api::Motif::AdresseRefusee,
-                            compte: etat,
+                            compte: self.etat_du_compte(compte),
                         });
                     }
                     Issue::Illisible => ams_api::Motif::ReglesIllisibles,
                 };
                 ams_api::Echec {
                     motif,
-                    compte: etat,
+                    compte: self.etat_du_compte(compte),
                 }
             }
             Err(echec) => echec,
@@ -1996,7 +1996,7 @@ impl ApiMaildir {
     /// 2026-12-30, un refus en service n'a laissé aucune trace, et sa cause — un
     /// nom de compte que l'application envoyait à tort — ne s'est trouvée qu'en
     /// rejouant l'échange. L'exploitant lit désormais le motif ; le client, rien
-    /// de plus qu'avant. En cas de succès, rend ce qu'on sait du compte.
+    /// de plus qu'avant.
     ///
     /// **COMPTE INCONNU ET APPAREIL INCONNU NE CHANGENT PAS LE CHEMIN** : on
     /// cherche l'appareil comme avant, et c'est seulement quand il manque que
@@ -2010,23 +2010,31 @@ impl ApiMaildir {
         issued_at_ms: u64,
         challenge: &str,
         signature: &str,
-    ) -> Result<ams_api::Compte, ams_api::Echec> {
+    ) -> Result<(), ams_api::Echec> {
         use ams_api::Motif;
-        let compte = self.etat_du_compte(account);
-        let refus = |motif| ams_api::Echec { motif, compte };
+        // **LE COMPTE NE SE CHERCHE QU'EN CAS DE REFUS** : le chemin d'une
+        // signature acceptée ne paie rien pour le journal.
+        let refus = |motif| ams_api::Echec {
+            motif,
+            compte: self.etat_du_compte(account),
+        };
         let magasin = self
             .appareils
             .as_ref()
-            .ok_or(refus(Motif::AppareilsNonServis))?;
+            .ok_or_else(|| refus(Motif::AppareilsNonServis))?;
         let connu = magasin
             .du_compte(account)
             .into_iter()
             .find(|appareil| appareil.id == device)
             .ok_or_else(|| {
-                refus(match compte {
-                    ams_api::Compte::Inconnu => Motif::CompteInconnu,
-                    _ => Motif::AppareilInconnu,
-                })
+                let echec = refus(Motif::AppareilInconnu);
+                match echec.compte {
+                    ams_api::Compte::Inconnu => ams_api::Echec {
+                        motif: Motif::CompteInconnu,
+                        ..echec
+                    },
+                    _ => echec,
+                }
             })?;
 
         // **LE REJEU SE REFUSE AVANT LA CRYPTOGRAPHIE**, et cet ordre a une
@@ -2056,18 +2064,16 @@ impl ApiMaildir {
             return Err(refus(Motif::DomaineAbsent));
         }
         let condensat = ams_api::digest(geste, &self.domaine, challenge.as_bytes());
-        ams_auth::verifier(&connu.public_key, &condensat, lue)
-            .map(|()| compte)
-            .map_err(|faute| {
-                refus(match faute {
-                    ams_auth::Refus::NeCorrespondPas => Motif::NeCorrespondPas,
-                    // Une taille fausse ou un `r`/`s` hors domaine : la
-                    // signature ne se lit pas comme une signature.
-                    ams_auth::Refus::TailleDeSignature
-                    | ams_auth::Refus::ValeurHorsDomaine
-                    | ams_auth::Refus::CleIrrecevable => Motif::SignatureIllisible,
-                })
+        ams_auth::verifier(&connu.public_key, &condensat, lue).map_err(|faute| {
+            refus(match faute {
+                ams_auth::Refus::NeCorrespondPas => Motif::NeCorrespondPas,
+                // Une taille fausse ou un `r`/`s` hors domaine : la
+                // signature ne se lit pas comme une signature.
+                ams_auth::Refus::TailleDeSignature
+                | ams_auth::Refus::ValeurHorsDomaine
+                | ams_auth::Refus::CleIrrecevable => Motif::SignatureIllisible,
             })
+        })
     }
 
     /// Consomme le défi d'un appareil, et fait ce qu'il autorise, **dans la
@@ -2144,7 +2150,7 @@ impl ApiMaildir {
             challenge,
             signature,
         );
-        let compte = self.ouvrir_d_ici(prouve, account, source, "device")?;
+        self.ouvrir_d_ici(prouve, account, source, "device")?;
         if let Err(raison) = self.consommer(device, issued_at_ms, |_| Ok(())) {
             let motif = match raison {
                 Refus::Magasin(quoi) => {
@@ -2157,7 +2163,10 @@ impl ApiMaildir {
                 Refus::Preuve | Refus::Doublon | Refus::Plein => ams_api::Motif::AppareilInconnu,
             };
             self.noter_le_refus(account, "device", source);
-            return Err(ams_api::Echec { motif, compte });
+            return Err(ams_api::Echec {
+                motif,
+                compte: self.etat_du_compte(account),
+            });
         }
         // **LA MÊME PORTÉE QU'UN MOT DE PASSE, ET JAMAIS `admin`.** Une clef
         // d'appareil n'est pas une autorité d'exploitation : elle prouve qu'on
@@ -2185,7 +2194,24 @@ impl ApiMaildir {
         // la moindre autre réponse — un corps refusé, un appareil déjà là — le
         // dirait à qui n'a pas à le savoir. Il lit donc ce que rend une
         // invitation fausse, et le garde ne compte ni l'une ni l'autre.
-        if self.d_ou(account, source, "enrol") != crate::acces::Issue::Passe {
+        let motif = match self.d_ou(account, source, "enrol") {
+            crate::acces::Issue::Passe => None,
+            crate::acces::Issue::Adresse => Some(ams_api::Motif::AdresseRefusee),
+            crate::acces::Issue::Illisible => Some(ams_api::Motif::ReglesIllisibles),
+        };
+        if let Some(motif) = motif {
+            // **LE REFUS SE JOURNALISE COMME LES AUTRES**, plafonné, sans le
+            // nom du compte que l'invitation désignait.
+            self.guard.refus_d_authentification(
+                source,
+                &ams_api::Refus {
+                    method: Method::Post,
+                    gabarit: ams_api::gabarit_de(Resource::Devices),
+                    compte: ams_api::Compte::NonVerifie,
+                    appareil: ams_api::Appareil::AUCUN,
+                    motif,
+                },
+            );
             return probleme(
                 ams_api::Reason::BadToken,
                 ams_api::Reason::BadToken.status(),
@@ -3983,7 +4009,7 @@ impl Api for ApiMaildir {
             None => (ams_api::Compte::Inconnu, ams_api::Motif::CompteInconnu),
         };
         let prouve = match ouvre {
-            true => Ok(etat),
+            true => Ok(()),
             false => Err(ams_api::Echec {
                 motif,
                 compte: etat,
@@ -3992,7 +4018,7 @@ impl Api for ApiMaildir {
         // **UN MOT DE PASSE N'OUVRE PAS L'ADMINISTRATION.** Voir l'en-tête du
         // module : la limite est dans le code, et non dans une configuration.
         self.ouvrir_d_ici(prouve, compte, source, "password")
-            .map(|_| (String::from(compte), PORTEE_DE_SESSION))
+            .map(|()| (String::from(compte), PORTEE_DE_SESSION))
     }
 
     /// # L'ALÉA VIENT DU NOYAU, ET SE RELIT À CHAQUE JETON
@@ -8871,6 +8897,23 @@ mod refus_motives {
             api.verify_device("jean", &identifiant(7), 10, DEFI, &juste, DEHORS),
             echec(Motif::AdresseRefusee, Compte::Connu)
         );
+
+        // **L'ENRÔLEMENT REFUSÉ POUR SON ADRESSE PASSE AU JOURNAL AUSSI** : le
+        // plafond du journal suit désormais cette source. Le client, lui, lit
+        // le `401` d'une invitation fausse.
+        assert_eq!(api.guard.sources_des_refus(), 0);
+        let mut sortie = std::vec![0_u8; 4096];
+        let servi = api.enrol(
+            "jean",
+            "clef",
+            "nom",
+            "invitation",
+            None,
+            DEHORS,
+            &mut sortie,
+        );
+        assert_eq!(servi.status, ams_proto_http::StatusCode::UNAUTHORIZED);
+        assert_eq!(api.guard.sources_des_refus(), 1);
 
         let illisible = atelier.0.join("illisible.bin");
         std::fs::write(&illisible, b"n'importe quoi").expect("écrit");

@@ -4,7 +4,7 @@
 
 //! Le plafond : combien il écrit, ce qu'il tait, et qu'il le dit.
 
-use super::{CASES, Decision, FENETRE_MS, GLOBAL, PAR_SOURCE, Plafond};
+use super::{CASES, Decision, FENETRE_MS, GLOBAL, PAR_SOURCE, Plafond, RESERVE_NOUVELLES};
 use crate::Source;
 use crate::guard::Instant;
 
@@ -94,8 +94,8 @@ fn le_plafond_global_tient() {
     );
 }
 
-/// **LA MÉMOIRE EST BORNÉE** : une table pleine de sources vivantes compte la
-/// suivante au global, sans l'inscrire.
+/// **LA MÉMOIRE EST BORNÉE** : une table pleine de sources vivantes n'inscrit
+/// pas la suivante — et, le global épuisé, la compte.
 #[test]
 fn la_table_pleine_compte_au_global() {
     let mut plafond = Plafond::new(32, 64);
@@ -207,4 +207,69 @@ fn propriete_tout_refus_est_ecrit_ou_compte() {
         + u64::from(plafond.tus_global);
     assert_eq!(ecrits + dits + en_attente, tours);
     assert!(ecrits > 0);
+}
+
+/// **REMPLIR LA TABLE NE FAIT PAS TAIRE UNE SOURCE NEUVE** : sans case, elle
+/// écrit sur ce qui reste du plafond global, et seul le global la borne.
+#[test]
+fn une_table_pleine_laisse_ecrire_sur_le_global() {
+    let mut plafond = Plafond::new(32, 64);
+    // A ouvre la fenêtre globale à 0 ; 255 autres remplissent la table à 50 s.
+    assert_eq!(plafond.observer(v4_rang(0), a(0)), RIEN);
+    for rang in 1..CASES {
+        let _ = plafond.observer(v4_rang(rang), a(50_000));
+    }
+    assert_eq!(plafond.suivies(), CASES);
+    let tus = u32::try_from(CASES).unwrap_or(0) - GLOBAL;
+    // À 60 s, A rouvre la fenêtre globale ; toutes les cases vivent encore.
+    assert_eq!(
+        plafond.observer(v4_rang(0), a(FENETRE_MS)),
+        Decision::Ecrire {
+            tus_source: 0,
+            tus_global: tus
+        }
+    );
+    // Une source neuve, table pleine : elle écrit, sans case.
+    assert_eq!(plafond.observer(v4_rang(CASES), a(FENETRE_MS + 1)), RIEN);
+    assert_eq!(plafond.suivies(), CASES);
+    // Le global la borne : 60 lignes, puis le silence compté.
+    for rang in 0..GLOBAL - 2 {
+        let rang = CASES + 1 + usize::try_from(rang).unwrap_or(0);
+        assert_eq!(plafond.observer(v4_rang(rang), a(FENETRE_MS + 2)), RIEN);
+    }
+    assert_eq!(
+        plafond.observer(v4_rang(CASES + 500), a(FENETRE_MS + 3)),
+        Decision::Taire
+    );
+    assert_eq!(plafond.tus_global, 1);
+}
+
+/// **DOUZE SOURCES BAVARDES NE FONT PLUS TAIRE LA TREIZIÈME** : leurs lignes
+/// répétées s'arrêtent à `GLOBAL - RESERVE_NOUVELLES`, et la réserve va aux
+/// premières lignes.
+#[test]
+fn la_reserve_garde_la_place_des_sources_neuves() {
+    let mut plafond = Plafond::new(32, 64);
+    let mut ecrites = 0_u32;
+    for rang in 0..12 {
+        for _ in 0..PAR_SOURCE {
+            if plafond.observer(v4_rang(rang), a(7)) != Decision::Taire {
+                ecrites += 1;
+            }
+        }
+    }
+    // Huit sources pleines (40), puis une seule ligne pour chacune des quatre
+    // suivantes.
+    assert_eq!(GLOBAL - RESERVE_NOUVELLES, 40);
+    assert_eq!(ecrites, 44);
+    // La treizième écrit sa première ligne — en disant les quatre répétitions
+    // tues de la douzième —, mais pas la deuxième.
+    assert_eq!(
+        plafond.observer(v4_rang(12), a(8)),
+        Decision::Ecrire {
+            tus_source: 0,
+            tus_global: PAR_SOURCE - 1
+        }
+    );
+    assert_eq!(plafond.observer(v4_rang(12), a(8)), Decision::Taire);
 }
