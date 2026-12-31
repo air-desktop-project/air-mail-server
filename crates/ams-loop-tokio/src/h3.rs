@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use ams_api::Scope;
+use ams_api::{Resource, Scope};
 use ams_guard::{Event as GuardEvent, Source};
 use ams_h3::{Http3, Reponse, Transport};
 use ams_proto_http::{Method, RequestHead, StatusCode};
@@ -198,10 +198,21 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
             Admission::Open => tour.allow(),
             _ => &[],
         };
+        crate::http::noter_le_refus_du_tour(self.guard, self.source, tete, &tour, admission);
         let (status, media, a_ecrire) = match tour.next() {
             Next::Respond => (tour.status(), tour.media(), tour.body()),
             Next::CheckCredentials { login, password } => {
                 let accorde = self.api.authenticate(login, password, self.source);
+                if let Err(echec) = accorde {
+                    crate::http::noter_l_echec(
+                        self.guard,
+                        self.source,
+                        Resource::Tokens,
+                        echec,
+                        ams_api::Appareil::AUCUN,
+                    );
+                }
+                let accorde = accorde.ok();
                 // **LE JETON ET LA SESSION PORTENT LE COMPTE**, et non ce qui a
                 // été tapé : une adresse peut changer de main, un compte non.
                 let compte = accorde.as_ref().map_or(login, |ouvert| ouvert.0.as_str());
@@ -253,6 +264,16 @@ impl<A: Api> ams_h3::Service for ServiceH3<'_, A> {
                     signature,
                     self.source,
                 );
+                if let Err(echec) = accorde {
+                    crate::http::noter_l_echec(
+                        self.guard,
+                        self.source,
+                        Resource::Sessions,
+                        echec,
+                        ams_api::Appareil::lire(device),
+                    );
+                }
+                let accorde = accorde.ok();
                 let identifiant = self.api.nonce();
                 let suite = self.session.on_credentials(
                     accorde.is_some(),

@@ -133,8 +133,11 @@ impl Api for ApiEssai {
         _challenge: &str,
         _signature: &str,
         _source: ams_guard::Source,
-    ) -> Option<Scope> {
-        None
+    ) -> Result<Scope, ams_api::Echec> {
+        Err(ams_api::Echec {
+            motif: ams_api::Motif::AppareilInconnu,
+            compte: ams_api::Compte::Connu,
+        })
     }
 
     fn authenticate(
@@ -142,11 +145,16 @@ impl Api for ApiEssai {
         login: &str,
         password: &[u8],
         _source: ams_guard::Source,
-    ) -> Option<(String, Scope)> {
-        (matches!(login, "marc" | "horloge" | "gros") && password == b"secret").then(|| {
-            let portee = Scope::one(Area::Mail, Rights::Read).with(Area::Observe, Rights::Read);
-            (String::from(login), portee)
-        })
+    ) -> Result<(String, Scope), ams_api::Echec> {
+        (matches!(login, "marc" | "horloge" | "gros") && password == b"secret")
+            .then(|| {
+                let portee = Scope::one(Area::Mail, Rights::Read).with(Area::Observe, Rights::Read);
+                (String::from(login), portee)
+            })
+            .ok_or(ams_api::Echec {
+                motif: ams_api::Motif::MotDePasseRefuse,
+                compte: ams_api::Compte::Connu,
+            })
     }
 
     fn nonce(&self) -> u64 {

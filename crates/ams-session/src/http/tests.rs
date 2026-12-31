@@ -192,6 +192,8 @@ fn sans_jeton_on_refuse_et_l_on_dit_comment() {
         "un 401 sans `WWW-Authenticate` laisse le client deviner"
     );
     assert!(texte(tour.body()).contains("/problems/unauthorized"));
+    // **LA RAISON VA AU JOURNAL DU SERVEUR**, pas sur le fil.
+    assert_eq!(tour.raison(), Some(ams_api::Reason::BadToken));
 }
 
 /// **UN JETON QUI N'OUVRE PAS LA PORTÉE NE PASSE PAS**, et la réponse ne dit pas
@@ -239,6 +241,11 @@ fn un_jeton_expire_se_dit() {
     let session = une_session();
     let tour = session.request(&tete, &[], MAINTENANT + HEURE, &mut place);
     assert_eq!(tour.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(tour.raison(), Some(ams_api::Reason::TokenExpired));
+    // Le même jeton, à l'heure : aucune faute à dire.
+    let mut place = [0_u8; PLACE];
+    let servi = session.request(&tete, &[], MAINTENANT, &mut place);
+    assert_eq!(servi.raison(), None);
 }
 
 /// **UN 405 PORTE CE QU'IL FAUT POUR SE CORRIGER** (§15.5.6).

@@ -3313,6 +3313,19 @@ fn identifiant_de(graine: u8) -> String {
         .collect()
 }
 
+/// Attend que le serveur ait écrit cette ligne — le journal se recopie par un
+/// fil, et une requête rendue n'y est pas toujours déjà.
+fn attendre_au_journal(serveur: &Serveur, attendu: &str) {
+    let depart = Instant::now();
+    while depart.elapsed() < Duration::from_secs(10) {
+        if serveur.journal().contains(attendu) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{attendu:?} absent du journal : {}", serveur.journal());
+}
+
 /// **UNE CLEF ENRÔLÉE OUVRE UNE SESSION, ET LE DÉFI NE SERT QU'UNE FOIS.**
 ///
 /// # CE QUE CET ESSAI ÉPROUVE, ET QU'AUCUN AUTRE NE PEUT
@@ -3534,6 +3547,83 @@ fn une_clef_enrolee_ouvre_une_session_et_le_defi_ne_sert_qu_une_fois() {
         code, "401",
         "une signature d'un AUTRE défi ne doit pas passer"
     );
+
+    // ── CHAQUE REFUS A LAISSÉ SA LIGNE AU JOURNAL, ET RIEN DE SECRET ────────
+    //
+    // Le 2026-12-30, un `401` en service n'a laissé AUCUNE trace : le journal
+    // d'audit n'écrit pas pour un compte inconnu. Les trois refus ci-dessus
+    // doivent désormais se lire, chacun avec son motif — et ni le défi, ni la
+    // signature, ni le nom de compte inconnu ne doivent y figurer.
+    let tete = appareil.get(..12).expect("un identifiant de 64 chiffres");
+    let rejeu = format!(
+        "air-mail-server : API refus d'authentification — POST /v1/sessions, compte connu, \
+         appareil {tete}, motif rejeu, source 127.0.0.1"
+    );
+    let inconnu_ligne = "air-mail-server : API refus d'authentification — POST /v1/sessions, \
+                         compte inconnu, appareil illisible, motif compte-inconnu, source 127.0.0.1";
+    let faux = format!(
+        "air-mail-server : API refus d'authentification — POST /v1/sessions, compte connu, \
+         appareil {tete}, motif ne-correspond-pas, source 127.0.0.1"
+    );
+    attendre_au_journal(&serveur, &faux);
+    let journal = serveur.journal();
+    assert!(journal.contains(&rejeu), "{journal}");
+    assert!(journal.contains(inconnu_ligne), "{journal}");
+
+    // Un mot de passe faux, puis un jeton porteur forgé : leur motif propre.
+    let (_, code) = poster(
+        "/v1/tokens",
+        r#"{"login":"marie","password":"pas-le-bon"}"#,
+        None,
+    );
+    assert_eq!(code, "401");
+    attendre_au_journal(
+        &serveur,
+        "POST /v1/tokens, compte connu, appareil aucun, motif mot-de-passe-refuse, source 127.0.0.1",
+    );
+    let (_, code) = poster(
+        "/v1/drafts",
+        "{}",
+        Some("Authorization: Bearer forge-jeton-secret"),
+    );
+    assert_eq!(code, "401");
+    attendre_au_journal(
+        &serveur,
+        "POST /v1/drafts, compte non vérifié, appareil aucun, motif jeton-refuse, source 127.0.0.1",
+    );
+
+    // **LE PLAFOND** : cinq lignes par source et par minute — le sixième refus
+    // se tait, et ne se dit qu'à la fenêtre suivante.
+    let (_, code) = poster(
+        "/v1/tokens",
+        r#"{"login":"compte-tu","password":"x"}"#,
+        None,
+    );
+    assert_eq!(code, "401");
+    std::thread::sleep(Duration::from_millis(300));
+    let journal = serveur.journal();
+    assert!(
+        !journal.contains("compte inconnu, appareil aucun, motif compte-inconnu"),
+        "le sixième refus devait être tu : {journal}"
+    );
+
+    // **RIEN DE CE QUE LE PAIR A ENVOYÉ** hormis douze chiffres d'appareil.
+    for secret in [
+        defi.as_str(),
+        frais.as_str(),
+        inconnu.as_str(),
+        signature.as_str(),
+        "compte-qui-n-existe-pas",
+        "compte-tu",
+        "pas-le-bon",
+        "forge-jeton-secret",
+        appareil.as_str(),
+    ] {
+        assert!(
+            !journal.contains(secret),
+            "{secret:?} au journal : {journal}"
+        );
+    }
 
     // ── L'ABONNEMENT AUX NOTIFICATIONS, PAR LA SESSION DE L'APPAREIL ──────
     //

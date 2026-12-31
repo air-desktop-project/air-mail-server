@@ -92,8 +92,11 @@ impl ams_loop_tokio::http::Api for ApiEssai {
         _challenge: &str,
         _signature: &str,
         _source: ams_guard::Source,
-    ) -> Option<ams_api::Scope> {
-        None
+    ) -> Result<ams_api::Scope, ams_api::Echec> {
+        Err(ams_api::Echec {
+            motif: ams_api::Motif::AppareilInconnu,
+            compte: ams_api::Compte::Connu,
+        })
     }
 
     fn authenticate(
@@ -101,12 +104,17 @@ impl ams_loop_tokio::http::Api for ApiEssai {
         login: &str,
         password: &[u8],
         _source: ams_guard::Source,
-    ) -> Option<(String, ams_api::Scope)> {
-        (login == "marc" && password == b"secret").then(|| {
-            let portee = ams_api::Scope::one(ams_api::Area::Mail, ams_api::Rights::Read)
-                .with(ams_api::Area::Observe, ams_api::Rights::Read);
-            (String::from(login), portee)
-        })
+    ) -> Result<(String, ams_api::Scope), ams_api::Echec> {
+        (login == "marc" && password == b"secret")
+            .then(|| {
+                let portee = ams_api::Scope::one(ams_api::Area::Mail, ams_api::Rights::Read)
+                    .with(ams_api::Area::Observe, ams_api::Rights::Read);
+                (String::from(login), portee)
+            })
+            .ok_or(ams_api::Echec {
+                motif: ams_api::Motif::MotDePasseRefuse,
+                compte: ams_api::Compte::Connu,
+            })
     }
 
     fn nonce(&self) -> u64 {

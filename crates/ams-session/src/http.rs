@@ -408,6 +408,10 @@ pub struct Turn<'o> {
     body: &'o [u8],
     /// La suite.
     next: Next<'o>,
+    /// La faute, quand cette réponse en dit une. **POUR LE JOURNAL DU
+    /// SERVEUR SEULEMENT** : elle ne change rien de ce qui part sur le fil, et
+    /// c'est ce qui permet au conducteur de dire pourquoi il a rendu un `401`.
+    raison: Option<Reason>,
 }
 
 impl<'o> Turn<'o> {
@@ -431,6 +435,7 @@ impl<'o> Turn<'o> {
             fields: champs_ordinaires(status, alt_svc, type_annonce(status, declare, body), ajouts),
             body,
             next,
+            raison: None,
         }
     }
 
@@ -504,6 +509,16 @@ impl<'o> Turn<'o> {
     #[must_use]
     pub const fn next(&self) -> Next<'o> {
         self.next
+    }
+
+    /// La faute que cette réponse dit, si elle en dit une.
+    ///
+    /// **POUR LE JOURNAL DU SERVEUR** : c'est ce qui permet de dire pourquoi un
+    /// `401` est parti — jeton illisible ou périmé, défi refusé — sans rien
+    /// changer à ce que le client reçoit.
+    #[must_use]
+    pub const fn raison(&self) -> Option<Reason> {
+        self.raison
     }
 }
 
@@ -1077,12 +1092,10 @@ impl Http {
     }
 }
 
-/// Ce que le chemin décodé occupe dans le tampon de sortie.
-///
-/// Le chemin le plus long qu'on serve fait quelques dizaines d'octets ; deux
-/// kibioctets laissent la place à des noms de boîte entiers sans jamais mordre
-/// sur ce que la réponse a besoin d'écrire.
-const CHEMIN_OCTETS: usize = 2 * 1024;
+/// Ce que le chemin décodé occupe dans le tampon de sortie : **la constante
+/// d'`ams-api`**, que le journal des refus emploie aussi pour relire un chemin.
+/// Deux valeurs pourraient diverger.
+const CHEMIN_OCTETS: usize = ams_api::CHEMIN_OCTETS;
 
 /// Écrit `valeur` en chiffres décimaux, et rend combien.
 ///
@@ -1662,7 +1675,10 @@ fn refus<'o>(alt_svc: &'o [u8], raison: Reason, sortie: &'o mut [u8]) -> Turn<'o
     // ce que toute réponse porte, et l'ajouter une seconde fois donnerait deux
     // fois le même champ à un client qui n'en attend qu'un.
     match problem(raison, sortie) {
-        Ok(corps) => Turn::nouveau(status, alt_svc, Corps::Probleme(corps), &[], Next::Respond),
+        Ok(corps) => Turn {
+            raison: Some(raison),
+            ..Turn::nouveau(status, alt_svc, Corps::Probleme(corps), &[], Next::Respond)
+        },
         // Le tampon ne suffit même pas pour dire la faute : on rend le code seul,
         // ce qui reste vrai.
         Err(_) => Turn::nouveau(

@@ -48,7 +48,9 @@ use ams_proto_h2::{
     Settings as H2Settings,
 };
 use ams_proto_http::{Limits, Method, RequestHead, StatusCode};
-use ams_session::http::{BODY_OCTETS_MAX, Http, MESSAGE_OCTETS_MAX, Next, SCRATCH_OCTETS_MIN};
+use ams_session::http::{
+    BODY_OCTETS_MAX, Http, MESSAGE_OCTETS_MAX, Next, SCRATCH_OCTETS_MIN, Turn,
+};
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
@@ -368,9 +370,12 @@ pub trait Api {
     /// ce qui tue le défi qu'on vient d'employer. Une acceptation qui n'écrirait
     /// pas cette date rendrait le défi rejouable pendant soixante secondes.
     ///
-    /// `None` refuse, et **d'une seule façon pour toutes les causes** : dire
-    /// laquelle apprendrait à qui essaie si cet appareil existe. L'adresse du
-    /// pair peut en être une.
+    /// `Err` refuse, et le client l'apprend **d'une seule façon pour toutes
+    /// les causes** : dire laquelle apprendrait à qui essaie si cet appareil
+    /// existe. L'adresse du pair peut en être une.
+    ///
+    /// **LE MOTIF EST POUR LE JOURNAL DU SERVEUR**, et pour lui seul : la boucle
+    /// l'écrit, plafonné, et rend le même `401` quel qu'il soit.
     fn verify_device(
         &self,
         account: &str,
@@ -379,24 +384,31 @@ pub trait Api {
         challenge: &str,
         signature: &str,
         source: Source,
-    ) -> Option<Scope>;
+    ) -> Result<Scope, ams_api::Echec>;
 
     /// Ces identifiants ouvrent-ils une session, et sur quelle portée ?
     ///
-    /// `None` refuse. **LE TEMPS QUE PREND UN REFUS NE DOIT PAS DIRE POURQUOI IL
+    /// `Err` refuse, avec un motif que seul le journal du serveur lit. **LE
+    /// TEMPS QUE PREND UN REFUS NE DOIT PAS DIRE POURQUOI IL
     /// REFUSE** : un compte absent doit coûter le même travail qu'un mot de passe
     /// faux, comme `ams_auth::authenticate` le fait déjà pour SMTP — et un mot de
     /// passe juste présenté d'une adresse non permise aussi.
     ///
-    /// **LE REFUS SE JOURNALISE ICI, ET NON DANS LA BOUCLE** : elle seule ne
-    /// sait pas lequel c'était. Ce qui s'écrit ne doit pas se voir au temps de
-    /// la réponse, et un compte inconnu ne s'écrit pas du tout.
+    /// **LE JOURNAL D'AUDIT DU COMPTE S'ÉCRIT ICI** : la boucle ne sait pas
+    /// lequel c'était. Ce qui s'écrit ne doit pas se voir au temps de la
+    /// réponse, et un compte inconnu ne s'y écrit pas du tout. **LA LIGNE DU
+    /// JOURNAL DU SERVICE, ELLE, S'ÉCRIT DANS LA BOUCLE** (0.2.93), à partir du
+    /// motif rendu ici — sans jamais le nom de compte.
     ///
     /// **CE QUI EST RENDU EST LE NOM DU COMPTE**, et non `login` : un compte
     /// s'ouvre aussi sous ses adresses, et c'est le compte que le jeton, la
     /// session et le journal désignent ensuite.
-    fn authenticate(&self, login: &str, password: &[u8], source: Source)
-    -> Option<(String, Scope)>;
+    fn authenticate(
+        &self,
+        login: &str,
+        password: &[u8],
+        source: Source,
+    ) -> Result<(String, Scope), ams_api::Echec>;
 
     /// Un identifiant qui distingue ce jeton des autres du même compte.
     ///
@@ -513,6 +525,75 @@ pub(crate) const fn raison_du_refus(admission: Admission) -> ams_api::Reason {
         Admission::Elsewhere => ams_api::Reason::BadToken,
         _ => ams_api::Reason::SessionClosed,
     }
+}
+
+// ── LE JOURNAL DES REFUS D'AUTHENTIFICATION ───────────────────────────────
+//
+// Un `401` partait sans laisser de trace : le journal d'audit n'écrit pas pour
+// un compte inconnu, et la boucle n'écrivait rien. Le 2026-12-30, une session
+// par clef refusée en service ne s'est expliquée qu'en rejouant l'échange à la
+// main. Ces deux fonctions écrivent une ligne par refus, plafonnée par source
+// — voir `ams_guard::Plafond` —, et **ne changent rien à ce qui part sur le
+// fil**. Les deux conducteurs les appellent aux mêmes endroits.
+
+/// Journalise le refus que ce tour porte, s'il en porte un : un `401` que la
+/// session a rendu d'elle-même (jeton, défi, corps d'identifiants ou
+/// d'enrôlement), ou une session que le registre n'admet plus.
+pub(crate) fn noter_le_refus_du_tour(
+    guard: &SharedGuard,
+    source: Source,
+    tete: &RequestHead<'_>,
+    tour: &Turn<'_>,
+    admission: Admission,
+) {
+    let motif = match tour.next() {
+        Next::Respond => tour.raison().and_then(|raison| {
+            ams_api::ressource(tete.method(), tete.path())
+                .and_then(|ressource| ams_api::Motif::de_la_session(raison, ressource))
+        }),
+        Next::Serve { .. } | Next::RespondTo { .. } => match admission {
+            Admission::Closed => Some(ams_api::Motif::SessionFermee),
+            Admission::Elsewhere => Some(ams_api::Motif::AdresseRefusee),
+            Admission::Open | Admission::Throttled => None,
+        },
+        _ => None,
+    };
+    let Some(motif) = motif else {
+        return;
+    };
+    guard.refus_d_authentification(
+        source,
+        &ams_api::Refus {
+            method: tete.method(),
+            gabarit: ams_api::gabarit(tete.method(), tete.path()),
+            // **LE COMPTE N'A PAS ÉTÉ CHERCHÉ** : le refus tombe avant, ou le
+            // registre ne dit pas lequel des cas l'a fermé.
+            compte: ams_api::Compte::NonVerifie,
+            appareil: ams_api::Appareil::AUCUN,
+            motif,
+        },
+    );
+}
+
+/// Journalise une preuve que le serveur a refusée — mot de passe sur
+/// `/v1/tokens`, signature d'appareil sur `/v1/sessions`.
+pub(crate) fn noter_l_echec(
+    guard: &SharedGuard,
+    source: Source,
+    ressource: Resource<'_>,
+    echec: ams_api::Echec,
+    appareil: ams_api::Appareil<'_>,
+) {
+    guard.refus_d_authentification(
+        source,
+        &ams_api::Refus {
+            method: Method::Post,
+            gabarit: ams_api::gabarit_de(ressource),
+            compte: echec.compte,
+            appareil,
+            motif: echec.motif,
+        },
+    );
 }
 
 /// Ce qu'une connexion a fait.
@@ -717,6 +798,7 @@ where
             Admission::Open => tour.allow(),
             _ => &[],
         };
+        noter_le_refus_du_tour(service.guard, source, &demande.tete, &tour, admission);
         let (status, media, corps_a_ecrire) = match tour.next() {
             // **LE TYPE VENAIT D'ICI, ET IL ÉTAIT FAUX.** Ce bras écrivait
             // `PROBLEM_MEDIA_TYPE` pour tout `Next::Respond`, sur la foi que
@@ -725,6 +807,16 @@ where
             Next::Respond => (tour.status(), tour.media(), tour.body()),
             Next::CheckCredentials { login, password } => {
                 let accorde = api.authenticate(login, password, source);
+                if let Err(echec) = accorde {
+                    noter_l_echec(
+                        service.guard,
+                        source,
+                        Resource::Tokens,
+                        echec,
+                        ams_api::Appareil::AUCUN,
+                    );
+                }
+                let accorde = accorde.ok();
                 // **LE JETON ET LA SESSION PORTENT LE COMPTE**, et non ce qui a
                 // été tapé : une adresse peut changer de main, un compte non.
                 let compte = accorde.as_ref().map_or(login, |ouvert| ouvert.0.as_str());
@@ -774,6 +866,16 @@ where
             } => {
                 let accorde =
                     api.verify_device(account, device, issued_at_ms, challenge, signature, source);
+                if let Err(echec) = accorde {
+                    noter_l_echec(
+                        service.guard,
+                        source,
+                        Resource::Sessions,
+                        echec,
+                        ams_api::Appareil::lire(device),
+                    );
+                }
+                let accorde = accorde.ok();
                 let identifiant = api.nonce();
                 let suite = service.session.on_credentials(
                     accorde.is_some(),
