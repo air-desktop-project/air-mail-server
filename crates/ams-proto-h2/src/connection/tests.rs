@@ -2407,3 +2407,33 @@ fn le_corps_ignore_reste_soumis_aux_regles_des_cadres() {
         "le crédit de la connexion part"
     );
 }
+
+/// **DES FLUX REFUSÉS SANS FIN NE SONT PAS UN PROGRÈS** : chacun coûte un
+/// décodage et une annulation. Au-delà de la borne des cadres de service, la
+/// connexion est congédiée.
+#[test]
+fn des_refus_en_rafale_epuisent_la_borne() {
+    let mut connexion = ouverte_avec(Settings {
+        max_concurrent_streams: Some(0),
+        ..nos_reglages()
+    });
+    let mut issue = None;
+    for tour in 0..=SERVICE_FRAMES_MAX {
+        let id = tour.saturating_mul(2).saturating_add(1);
+        if let Err(faute) = connexion.receive(
+            entete(FrameKind::Headers, END_HEADERS, id, 0),
+            &[],
+            &mut [0_u8; 16],
+            &mut [0_u8; 64],
+        ) {
+            issue = Some((tour, faute));
+            break;
+        }
+    }
+    let (tour, faute) = issue.expect("la borne tombe");
+    // Le `SETTINGS` du client a déjà compté une fois : la borne tombe au
+    // deux-centième refus, qui fait le deux cent unième cadre sans progrès.
+    assert_eq!(tour.saturating_add(1), SERVICE_FRAMES_MAX);
+    assert_eq!(faute.cause(), Cause::TooManyServiceFrames);
+    assert!(faute.is_fatal());
+}

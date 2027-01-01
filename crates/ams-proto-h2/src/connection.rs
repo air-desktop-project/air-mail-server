@@ -709,8 +709,17 @@ impl Connection {
             BlockState::Complete(octets) => {
                 let flux = entete.stream();
                 let fin = self.bloc.end_stream();
-                self.progres();
                 let refus = self.refus.take();
+                // **UN FLUX REFUSÉ NE PROGRESSE PAS.** Il coûte un décodage et
+                // une annulation, et ne sert rien : le compter comme un progrès
+                // laisserait un pair enchaîner sans fin des `HEADERS` qu'on
+                // refuse — la même famille que *Rapid Reset*, l'annulation
+                // venant cette fois de nous. Il compte donc comme un cadre de
+                // service, et un flux servi remet le compte à zéro.
+                match refus {
+                    Some(_) => self.service()?,
+                    None => self.progres(),
+                }
                 let mut poses = 0;
                 match refus {
                     // Le flux est refusé : on le dit tout de suite, et on rend
