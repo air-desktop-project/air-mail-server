@@ -33,6 +33,19 @@ use crate::flow::Window;
 /// taille de la table. §5.1.2 recommande de ne pas descendre sous cent.
 pub const MAX_CONCURRENT_STREAMS: u32 = 128;
 
+/// Combien de flux annulés PAR NOUS la table se rappelle.
+///
+/// §5.1 : après avoir envoyé `RST_STREAM`, un point d'extrémité « MUST ignore
+/// frames that it receives on closed streams » — le pair a pu les envoyer
+/// avant de lire notre annulation. Sans ce souvenir, un `DATA` parti avant le
+/// refus se confondrait avec un `DATA` sur un flux que le PAIR a annulé, que
+/// la même section fait traiter en `STREAM_CLOSED`.
+///
+/// Trente-deux : un client qui ouvre d'un coup plus de flux que nous n'en
+/// servons en voit au plus autant refusés avant d'avoir lu nos réglages. Un
+/// flux sorti de ce souvenir retombe sur la règle ordinaire, qui est stricte.
+pub const LOCALLY_RESET_REMEMBERED: usize = 32;
+
 /// L'état d'un flux (§5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
@@ -99,6 +112,18 @@ pub struct Streams {
     /// dit** : ses cadres peuvent précéder son `SETTINGS`, et attendre pour
     /// compter reviendrait à ne pas compter.
     fenetre_pair: u32,
+    /// Combien de flux vivent À LA FOIS, au plus : ce qu'on a ANNONCÉ.
+    ///
+    /// **LA TABLE A CENT VINGT-HUIT PLACES, L'ANNONCE PEUT EN DIRE MOINS.**
+    /// Jusqu'à la 0.2.93, l'écoute annonçait un flux et la table en acceptait
+    /// cent vingt-huit : un client qui en ouvrait quatre de front les voyait
+    /// tous acceptés, et l'écoute, qui n'en suivait qu'un, perdait les autres
+    /// — et avec eux l'ordre de la table HPACK. Une limite annoncée qu'on ne
+    /// tient pas est pire qu'aucune : le pair se fie à elle, nous non.
+    limite: u32,
+    /// Les derniers flux que NOUS avons annulés : voir
+    /// [`LOCALLY_RESET_REMEMBERED`].
+    annules: [u32; LOCALLY_RESET_REMEMBERED],
 }
 
 impl Streams {
@@ -110,7 +135,30 @@ impl Streams {
             dernier_recu: 0,
             fenetre_initiale,
             fenetre_pair: crate::flow::INITIAL_WINDOW_SIZE,
+            limite: MAX_CONCURRENT_STREAMS,
+            annules: [0; LOCALLY_RESET_REMEMBERED],
         }
+    }
+
+    /// La même table, bornée à ce qu'on a annoncé dans
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS`.
+    ///
+    /// `None` — rien d'annoncé — laisse la taille de la table ; une annonce
+    /// plus grande que la table est ramenée à elle, puisqu'on ne saurait pas
+    /// tenir davantage.
+    #[must_use]
+    pub const fn limited_to(mut self, annonce: Option<u32>) -> Self {
+        self.limite = match annonce {
+            Some(annonce) if annonce < MAX_CONCURRENT_STREAMS => annonce,
+            _ => MAX_CONCURRENT_STREAMS,
+        };
+        self
+    }
+
+    /// Combien de flux vivent à la fois, au plus.
+    #[must_use]
+    pub const fn limit(&self) -> u32 {
+        self.limite
     }
 
     /// Combien de flux vivent.
@@ -174,10 +222,20 @@ impl Streams {
                 Cause::BadStreamId,
             ));
         }
-        // §5.1.2 : au-delà de ce qu'on traite, `REFUSED_STREAM` — et ce code est
-        // une PROMESSE (§8.7) : le client peut réémettre sans risque, parce
+        // §5.1.2 : au-delà de ce qu'on a ANNONCÉ, `REFUSED_STREAM` — et ce code
+        // est une PROMESSE (§8.7) : le client peut réémettre sans risque, parce
         // qu'on n'a rien commencé.
-        let Some(place) = self.ouverts.iter_mut().find(|place| place.is_none()) else {
+        //
+        // **LE NUMÉRO EST EMPLOYÉ QUAND MÊME.** Le flux est passé d'oisif à
+        // fermé (§5.1) : le laisser oisif ferait prendre le `DATA` qui suit son
+        // `HEADERS` pour une faute de CONNEXION, et un client qui n'avait pas
+        // encore lu nos réglages perdrait, pour un flux refusé, tous les autres.
+        let libre = match self.len() < self.limite {
+            true => self.ouverts.iter_mut().find(|place| place.is_none()),
+            false => None,
+        };
+        let Some(place) = libre else {
+            self.dernier_recu = id;
             return Err(Error::stream(
                 ErrorCode::RefusedStream,
                 Cause::TooManyStreams,
@@ -246,6 +304,26 @@ impl Streams {
                 *place = None;
             }
         }
+    }
+
+    /// Ferme un flux que NOUS annulons, et s'en souvient : voir
+    /// [`LOCALLY_RESET_REMEMBERED`].
+    pub fn reset_locally(&mut self, id: u32) {
+        self.close(id);
+        // Un anneau sans indice : le plus ancien sort par la droite, le neuf
+        // entre à gauche. Aucune branche, aucun indice hors borne possible.
+        self.annules.rotate_right(1);
+        let [premier, ..] = &mut self.annules;
+        *premier = id;
+    }
+
+    /// Ce flux est-il de ceux que NOUS avons annulés récemment ?
+    ///
+    /// Le flux zéro n'en est jamais un : c'est la connexion, et la table vide
+    /// n'est faite que de zéros.
+    #[must_use]
+    pub fn was_reset_locally(&self, id: u32) -> bool {
+        id != 0 && self.annules.contains(&id)
     }
 
     /// La fenêtre de réception d'un flux vivant.

@@ -29,8 +29,18 @@
 //! demande de retenir autant de requêtes à demi lues que de flux ouverts, donc de
 //! laisser le pair décider combien de mémoire on garde.
 //!
-//! C7 tranche : la sécurité avant la vitesse. **Le pair sait à quoi s'en tenir**,
-//! puisqu'il reçoit le réglage avant sa première requête.
+//! C7 tranche : la sécurité avant la vitesse. **Le pair sait à quoi s'en tenir**
+//! — mais pas forcément avant sa première requête : §3.4 lui permet d'envoyer
+//! ses `HEADERS` sans attendre nos réglages, et un client pressé en envoie
+//! plusieurs. **La limite se tient donc pour de vrai** : la connexion refuse
+//! tout flux de trop par `REFUSED_STREAM`, qui lui promet qu'il peut réémettre
+//! sans risque (§8.7), et son bloc d'en-têtes se décode quand même, à son rang,
+//! pour que la table HPACK reste celle du pair. Jusqu'à la 0.2.93, la limite
+//! n'était qu'annoncée : voir `lire_une_requete`.
+//!
+//! Servir ces flux de front plutôt que les refuser est une suite possible, pas
+//! une évidence : il faudrait retenir autant de têtes décodées et de corps que
+//! de flux ouverts, et décider qui borne cette mémoire.
 //!
 //! # CE QUE CETTE ÉCOUTE NE FAIT PAS
 //!
@@ -757,8 +767,10 @@ where
             &mut ecriture,
         )
         .await?;
-        let Some(demande) = lue else {
-            return Ok(());
+        let demande = match lue {
+            Some(Lue::Demande(demande)) => demande,
+            Some(Lue::Rien) => continue,
+            None => return Ok(()),
         };
         service.guard.observe(source, GuardEvent::Command);
         let corps_lu = corps.get(..demande.corps).unwrap_or_default();
@@ -1125,9 +1137,211 @@ where
     }
 }
 
+/// Ce que la lecture d'une requête a donné.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "une valeur par requête, rendue puis défaite aussitôt : la mettre \
+              en boîte coûterait une allocation par requête pour n'épargner \
+              qu'une copie sur la pile."
+)]
+enum Lue<'t> {
+    /// Une requête entière, à servir.
+    Demande(Demande<'t>),
+    /// Le flux suivi n'ira pas jusqu'au bout — annulé par le pair, requête
+    /// malformée, remorques refusées. **LA CONNEXION CONTINUE** (§8.1.1 : une
+    /// requête malformée ne condamne que son flux), et l'on relit.
+    Rien,
+}
+
+/// Un écart de protocole, à écrire au journal — **EN VALEURS FERMÉES**.
+///
+/// Un numéro de flux, un code de §7, une cause tirée d'une énumération : rien
+/// de ce que le pair a écrit dans ses en-têtes ni dans son corps, et donc
+/// aucun jeton. La source est ajoutée par le garde, qui plafonne les lignes.
+enum Ecart {
+    /// Un flux refusé dès son `HEADERS`.
+    Refuse {
+        /// Le flux.
+        stream: u32,
+        /// Le code de l'annulation partie.
+        code: ErrorCode,
+        /// Combien de flux de front on a annoncés.
+        limite: u32,
+    },
+    /// Une requête bien décomprimée qui n'en est pas une.
+    Malformee {
+        /// Le flux.
+        stream: u32,
+        /// Ce qui manquait.
+        faute: ams_proto_h2::Error,
+    },
+    /// La connexion elle-même est fermée par un `GOAWAY`.
+    Congediee {
+        /// Pourquoi.
+        faute: ams_proto_h2::Error,
+    },
+}
+
+impl core::fmt::Display for Ecart {
+    fn fmt(&self, sortie: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Refuse {
+                stream,
+                code: ErrorCode::RefusedStream,
+                limite,
+            } => write!(
+                sortie,
+                "flux {stream} refusé (RST_STREAM RefusedStream) : {limite} flux de front \
+                 annoncé(s), et le client peut réémettre sans risque (§8.7)"
+            ),
+            Self::Refuse { stream, code, .. } => {
+                write!(sortie, "flux {stream} refusé (RST_STREAM {code:?})")
+            }
+            Self::Malformee { stream, faute } => write!(
+                sortie,
+                "flux {stream} annulé (RST_STREAM ProtocolError) : {faute} ; la connexion continue"
+            ),
+            Self::Congediee { faute } => write!(
+                sortie,
+                "connexion fermée (GOAWAY {:?}) : {faute}",
+                faute.code()
+            ),
+        }
+    }
+}
+
+/// Lit le prochain cadre ENTIER, et le rend avec sa charge.
+///
+/// Rend `None` quand le pair s'en va.
+async fn prochain_cadre<S>(
+    flux: &mut S,
+    connexion: &mut Connection,
+    service: &HttpService<'_>,
+    source: Source,
+    (tampon, remplis): (&mut [u8], &mut usize),
+    ecriture: &mut [u8],
+) -> Result<Option<(ams_proto_h2::FrameHeader, Vec<u8>)>, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let besoin = FrameReader::poll(
+            tampon.get(..*remplis).unwrap_or_default(),
+            connexion.settings().max_frame_size,
+        );
+        match besoin {
+            Ok(Need::Complete(entete)) => {
+                let charge = tampon
+                    .get(FRAME_HEADER_OCTETS..entete.total())
+                    .unwrap_or_default()
+                    .to_vec();
+                return Ok(Some((entete, charge)));
+            }
+            Ok(Need::More) => {
+                let avant = *remplis;
+                *remplis = remplir(flux, tampon, *remplis, service).await?;
+                if *remplis == avant {
+                    return Ok(None);
+                }
+            }
+            Err(faute) => {
+                service.guard.observe(source, GuardEvent::InvalidFrame);
+                return Err(fermer(flux, connexion, ecriture, service, source, faute).await);
+            }
+        }
+    }
+}
+
+/// Présente un cadre à la connexion, envoie ce qu'il faut répondre, et rend
+/// l'événement.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "le cadre, sa charge, l'accumulateur et la sortie ont chacun leur \
+              durée de vie ; l'événement rendu emprunte la charge."
+)]
+async fn recevoir<'c, S>(
+    flux: &mut S,
+    connexion: &mut Connection,
+    service: &HttpService<'_>,
+    source: Source,
+    entete: ams_proto_h2::FrameHeader,
+    charge: &'c [u8],
+    entetes: &mut [u8],
+    ecriture: &mut [u8],
+) -> Result<Event<'c>, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (evenement, ecrits) = match connexion.receive(entete, charge, entetes, ecriture) {
+        Ok(rendu) => rendu,
+        Err(faute) => {
+            service.guard.observe(source, GuardEvent::InvalidFrame);
+            return Err(fermer(flux, connexion, ecriture, service, source, faute).await);
+        }
+    };
+    if ecrits > 0 {
+        let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
+        ecrire(flux, &sortie, service).await?;
+    }
+    Ok(evenement)
+}
+
+/// Décode le bloc d'un flux qu'on ne servira pas, le jette, et le dit.
+///
+/// **LE DÉCODAGE N'EST PAS FACULTATIF** : voir [`decoder_et_jeter`]. Une faute
+/// de COMPRESSION condamne la connexion, et se rend comme telle.
+async fn refuser_un_bloc<S>(
+    flux: &mut S,
+    connexion: &mut Connection,
+    service: &HttpService<'_>,
+    source: Source,
+    entetes: &[u8],
+    (stream, octets, code): (u32, usize, ErrorCode),
+    ecriture: &mut [u8],
+) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Err(faute) = decoder_et_jeter(connexion, service, entetes, octets) {
+        service.guard.observe(source, GuardEvent::InvalidFrame);
+        return Err(fermer(flux, connexion, ecriture, service, source, faute).await);
+    }
+    let limite = connexion.streams().limit();
+    service.guard.ecart_de_protocole(
+        source,
+        &Ecart::Refuse {
+            stream,
+            code,
+            limite,
+        },
+    );
+    Ok(())
+}
+
 /// Lit des cadres jusqu'à ce qu'une requête soit entière.
 ///
 /// Rend `None` quand le pair s'en va.
+///
+/// # CHAQUE BLOC SE DÉCODE À SON ARRIVÉE, DANS L'ORDRE DE LA CONNEXION
+///
+/// La table dynamique HPACK est commune à la connexion, et chaque bloc la met
+/// à jour dans l'ordre où il ARRIVE (§4.3 de RFC 9113). **JUSQU'À LA 0.2.93,
+/// LE BLOC D'UNE REQUÊTE NE SE DÉCODAIT QU'À LA FIN DE SON FLUX** : un client
+/// qui envoyait le `HEADERS` du flux 1, puis celui du flux 3, puis le corps du
+/// flux 1, voyait le bloc 3 décodé AVANT le bloc 1 — ou le bloc 1 jamais, son
+/// accumulateur écrasé par le suivant. La table se décalait, la requête
+/// suivante se lisait de travers, partait en `PROTOCOL_ERROR`, et la connexion
+/// se fermait sans un mot au journal. C'est ce qu'Air Courrier a rencontré le
+/// 2027-01-01 : plusieurs `POST /v1/sessions/challenge` de front, tous perdus.
+///
+/// La lecture se fait donc en trois temps, et le décodage est au milieu :
+///
+/// 1. des cadres jusqu'au bloc COMPLET d'un flux accepté ; les blocs refusés
+///    rencontrés en chemin se décodent et se jettent aussitôt ;
+/// 2. **ce bloc se décode tout de suite**, avant qu'aucun autre cadre soit lu ;
+/// 3. son corps, jusqu'à `END_STREAM`. Pendant ce temps, tout autre flux est
+///    refusé par la connexion — nos réglages n'en admettent qu'un —, et son
+///    bloc se décode et se jette à son tour, à sa place dans l'ordre.
 #[expect(
     clippy::too_many_arguments,
     reason = "chaque tampon a une durée de vie distincte, et les regrouper dans \
@@ -1144,114 +1358,75 @@ async fn lire_une_requete<'t, S>(
     tete_place: &'t mut [u8],
     corps: &mut Vec<u8>,
     ecriture: &mut [u8],
-) -> Result<Option<Demande<'t>>, Error>
+) -> Result<Option<Lue<'t>>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut ouverte: Option<(u32, usize)> = None;
-    let mut tete_lue: Option<(u32, usize)> = None;
-
-    loop {
-        let besoin = FrameReader::poll(
-            lecture.get(..*remplis).unwrap_or_default(),
-            connexion.settings().max_frame_size,
-        );
-        let entete = match besoin {
-            Ok(Need::Complete(entete)) => entete,
-            Ok(Need::More) => {
-                let avant = *remplis;
-                *remplis = remplir(flux, lecture, *remplis, service).await?;
-                if *remplis == avant {
-                    return Ok(None);
-                }
-                continue;
-            }
-            Err(faute) => {
-                service.guard.observe(source, GuardEvent::InvalidFrame);
-                return fermer(flux, connexion, ecriture, service, faute.code()).await;
-            }
+    // ── 1. JUSQU'AU BLOC D'UN FLUX ACCEPTÉ ─────────────────────────────────
+    let (stream, octets, mut fini) = loop {
+        let Some((entete, charge)) = prochain_cadre(
+            flux,
+            connexion,
+            service,
+            source,
+            (&mut *lecture, &mut *remplis),
+            ecriture,
+        )
+        .await?
+        else {
+            return Ok(None);
         };
-        let total = entete.total();
-        let charge = lecture
-            .get(FRAME_HEADER_OCTETS..total)
-            .unwrap_or_default()
-            .to_vec();
-
-        let issue = connexion.receive(entete, &charge, entetes, ecriture);
-        let (evenement, ecrits) = match issue {
-            Ok(rendu) => rendu,
-            Err(faute) => {
-                service.guard.observe(source, GuardEvent::InvalidFrame);
-                return fermer(flux, connexion, ecriture, service, faute.code()).await;
-            }
-        };
-        if ecrits > 0 {
-            let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
-            ecrire(flux, &sortie, service).await?;
-        }
-
-        let mut fini = false;
-        match evenement {
-            Event::Nothing => {}
+        let evenement = recevoir(
+            flux, connexion, service, source, entete, &charge, entetes, ecriture,
+        )
+        .await?;
+        let accepte = match evenement {
             Event::Head {
                 stream,
                 octets,
                 end_stream,
-                refused,
-            } => {
-                // **LE BLOC SE DÉCODE MÊME QUAND LE FLUX EST REFUSÉ** : la table
-                // HPACK est commune à la connexion, et sauter un bloc décalerait
-                // tous les blocs suivants — le pair et nous ne liraient plus les
-                // mêmes en-têtes, sans qu'un seul cadre soit fautif.
-                match refused {
-                    Some(_) => {
-                        tete_lue = None;
-                        if let Err(faute) = decoder_et_jeter(connexion, service, entetes, octets) {
-                            service.guard.observe(source, GuardEvent::InvalidFrame);
-                            return fermer(flux, connexion, ecriture, service, faute.code()).await;
-                        }
-                    }
-                    None => {
-                        tete_lue = Some((stream, octets));
-                        ouverte = Some((stream, 0));
-                        fini = end_stream;
-                    }
-                }
-            }
-            Event::Data {
+                refused: None,
+            } => Some((stream, octets, end_stream)),
+            Event::Head {
                 stream,
-                payload,
-                end_stream,
+                octets,
+                refused: Some(code),
+                ..
             } => {
-                if let Some((ouvert, lu)) = ouverte.filter(|(ouvert, _)| *ouvert == stream) {
-                    let apres = pousser(corps, lu, payload);
-                    ouverte = Some((ouvert, apres));
-                    fini = end_stream;
-                }
-            }
-            Event::Reset { stream, .. } => {
-                if ouverte.is_some_and(|(ouvert, _)| ouvert == stream) {
-                    ouverte = None;
-                    tete_lue = None;
-                }
+                refuser_un_bloc(
+                    flux,
+                    connexion,
+                    service,
+                    source,
+                    entetes,
+                    (stream, octets, code),
+                    ecriture,
+                )
+                .await?;
+                None
             }
             // §6.8 : le pair s'en va. On finit ce qui est commencé, et l'on
             // n'accepte plus rien — ici, il n'y a rien de commencé.
             Event::GoAway { .. } => return Ok(None),
-        }
-
-        consommer(lecture, remplis, total);
-
-        if !fini {
-            continue;
-        }
-        let (Some((stream, octets)), Some((_, lu))) = (tete_lue, ouverte) else {
-            continue;
+            Event::Nothing | Event::Data { .. } | Event::Reset { .. } => None,
         };
-        // Le bloc est encore dans `entetes` : rien ne l'a écrasé depuis, puisque
-        // seul un `HEADERS` y écrit et qu'on n'en a pas relu.
-        let bloc = entetes.get(..octets).unwrap_or_default().to_vec();
-        let Ok(tete) = connexion.read_head(&bloc, tete_place, &service.limits) else {
+        consommer(lecture, remplis, entete.total());
+        if let Some(accepte) = accepte {
+            break accepte;
+        }
+    };
+
+    // ── 2. LE BLOC SE DÉCODE MAINTENANT, AVANT TOUT AUTRE CADRE ────────────
+    let bloc = entetes.get(..octets).unwrap_or_default().to_vec();
+    let tete = match connexion.read_head(&bloc, tete_place, &service.limits) {
+        Ok(tete) => tete,
+        // Une faute de COMPRESSION : la table n'est plus celle du pair, et
+        // plus rien ne se lirait juste sur cette connexion.
+        Err(faute) if faute.is_fatal() => {
+            service.guard.observe(source, GuardEvent::InvalidFrame);
+            return Err(fermer(flux, connexion, ecriture, service, source, faute).await);
+        }
+        Err(faute) => {
             service.guard.observe(source, GuardEvent::InvalidFrame);
             // §8.1.1 : une requête malformée ne condamne que son flux.
             let ecrits = connexion
@@ -1259,14 +1434,92 @@ where
                 .map_err(|_| Error::Http)?;
             let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
             ecrire(flux, &sortie, service).await?;
+            service
+                .guard
+                .ecart_de_protocole(source, &Ecart::Malformee { stream, faute });
+            return Ok(Some(Lue::Rien));
+        }
+    };
+
+    // ── 3. SON CORPS, JUSQU'À `END_STREAM` ─────────────────────────────────
+    let mut recu = 0_usize;
+    while !fini {
+        let Some((entete, charge)) = prochain_cadre(
+            flux,
+            connexion,
+            service,
+            source,
+            (&mut *lecture, &mut *remplis),
+            ecriture,
+        )
+        .await?
+        else {
             return Ok(None);
         };
-        return Ok(Some(Demande {
-            stream,
-            tete,
-            corps: lu,
-        }));
+        let evenement = recevoir(
+            flux, connexion, service, source, entete, &charge, entetes, ecriture,
+        )
+        .await?;
+        let mut abandon = false;
+        match evenement {
+            Event::Data {
+                stream: de,
+                payload,
+                end_stream,
+            } if de == stream => {
+                recu = pousser(corps, recu, payload);
+                fini = end_stream;
+            }
+            Event::Head {
+                stream: autre,
+                octets,
+                refused,
+                ..
+            } => {
+                // La connexion refuse d'elle-même tout second flux : nos
+                // réglages n'en admettent qu'un, et celui qu'on lit est ouvert.
+                // S'il en passait un quand même, on le refuserait ici — il
+                // resterait sinon ouvert pour personne.
+                let code = match refused {
+                    Some(code) => code,
+                    None => {
+                        let ecrits = connexion
+                            .write_reset(autre, ErrorCode::RefusedStream, ecriture)
+                            .map_err(|_| Error::Http)?;
+                        let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
+                        ecrire(flux, &sortie, service).await?;
+                        ErrorCode::RefusedStream
+                    }
+                };
+                refuser_un_bloc(
+                    flux,
+                    connexion,
+                    service,
+                    source,
+                    entetes,
+                    (autre, octets, code),
+                    ecriture,
+                )
+                .await?;
+                // Un second `HEADERS` sur NOTRE flux — des remorques — l'a fait
+                // annuler par la connexion : il n'y a plus rien à servir.
+                abandon = autre == stream;
+            }
+            Event::Reset { stream: annule, .. } => abandon = annule == stream,
+            // §6.8 : le pair s'en va, mais finit ce qu'il a commencé — et nous
+            // aussi.
+            Event::Nothing | Event::Data { .. } | Event::GoAway { .. } => {}
+        }
+        consommer(lecture, remplis, entete.total());
+        if abandon {
+            return Ok(Some(Lue::Rien));
+        }
     }
+    Ok(Some(Lue::Demande(Demande {
+        stream,
+        tete,
+        corps: recu,
+    })))
 }
 
 /// Écrit une réponse.
@@ -1472,7 +1725,7 @@ where
             }
             Err(faute) => {
                 service.guard.observe(source, GuardEvent::InvalidFrame);
-                return congedier(flux, connexion, ecriture, service, faute.code()).await;
+                return congedier(flux, connexion, ecriture, service, source, faute).await;
             }
         };
         let total = entete.total();
@@ -1485,7 +1738,7 @@ where
             Ok(rendu) => rendu,
             Err(faute) => {
                 service.guard.observe(source, GuardEvent::InvalidFrame);
-                return congedier(flux, connexion, ecriture, service, faute.code()).await;
+                return congedier(flux, connexion, ecriture, service, source, faute).await;
             }
         };
         if ecrits > 0 {
@@ -1504,28 +1757,31 @@ where
                 refused,
                 ..
             } => {
-                if decoder_et_jeter(connexion, service, lu.entetes, octets).is_err() {
-                    service.guard.observe(source, GuardEvent::InvalidFrame);
-                    return congedier(
-                        flux,
-                        connexion,
-                        ecriture,
-                        service,
-                        ErrorCode::CompressionError,
-                    )
-                    .await;
-                }
-                if refused.is_none() {
-                    // Nos réglages ne laissent qu'un flux ouvert, et c'est celui
-                    // qu'on sert : un second ne passe pas `open`. Si cela
-                    // arrivait quand même, on le refuse ici — il resterait
-                    // sinon ouvert pour personne.
-                    let ecrits = connexion
-                        .write_reset(autre, ErrorCode::RefusedStream, ecriture)
-                        .map_err(|_| Error::Http)?;
-                    let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
-                    ecrire(flux, &sortie, service).await?;
-                }
+                // Nos réglages ne laissent qu'un flux ouvert, et c'est celui
+                // qu'on sert : un second ne passe pas `open`. Si cela arrivait
+                // quand même, on le refuse ici — il resterait sinon ouvert pour
+                // personne.
+                let code = match refused {
+                    Some(code) => code,
+                    None => {
+                        let ecrits = connexion
+                            .write_reset(autre, ErrorCode::RefusedStream, ecriture)
+                            .map_err(|_| Error::Http)?;
+                        let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
+                        ecrire(flux, &sortie, service).await?;
+                        ErrorCode::RefusedStream
+                    }
+                };
+                refuser_un_bloc(
+                    flux,
+                    connexion,
+                    service,
+                    source,
+                    lu.entetes,
+                    (autre, octets, code),
+                    ecriture,
+                )
+                .await?;
             }
             Event::Reset { stream: annule, .. } if annule == stream => {
                 rendue = Some(Attente::Annule);
@@ -1545,14 +1801,14 @@ async fn congedier<S>(
     connexion: &mut Connection,
     ecriture: &mut [u8],
     service: &HttpService<'_>,
-    code: ErrorCode,
+    source: Source,
+    faute: ams_proto_h2::Error,
 ) -> Result<Attente, Error>
 where
     S: AsyncWrite + Unpin,
 {
-    fermer::<S, ()>(flux, connexion, ecriture, service, code)
-        .await
-        .map(|_| Attente::Fin)
+    let _ = fermer(flux, connexion, ecriture, service, source, faute).await;
+    Ok(Attente::Fin)
 }
 
 /// Décode un bloc d'en-têtes qu'on ne servira pas, et le jette.
@@ -1665,23 +1921,34 @@ where
     .map_err(Error::Io)
 }
 
-/// Dit au pair pourquoi l'on s'en va, puis s'en va.
-async fn fermer<S, T>(
+/// Dit au pair pourquoi l'on s'en va, le dit au journal, et rend l'erreur
+/// qui ferme la connexion.
+///
+/// **LA LIGNE AU JOURNAL N'EST PAS UN LUXE.** Une connexion fermée sur une
+/// faute du pair ne laissait, au mieux, que « le pair parle mal HTTP/2 » — sans
+/// le code envoyé, sans la cause : l'enquête du 2027-01-01 a dû rejouer
+/// l'échange depuis le journal du client. La cause est une valeur fermée
+/// (une [`ams_proto_h2::Cause`]), jamais ce que le pair a écrit.
+async fn fermer<S>(
     flux: &mut S,
     connexion: &mut Connection,
     ecriture: &mut [u8],
     service: &HttpService<'_>,
-    code: ErrorCode,
-) -> Result<Option<T>, Error>
+    source: Source,
+    faute: ams_proto_h2::Error,
+) -> Error
 where
     S: AsyncWrite + Unpin,
 {
+    service
+        .guard
+        .ecart_de_protocole(source, &Ecart::Congediee { faute });
     // §6.8 : le lui taire le laisserait chercher la faute chez lui.
-    if let Ok(ecrits) = connexion.write_goaway(code, ecriture) {
+    if let Ok(ecrits) = connexion.write_goaway(faute.code(), ecriture) {
         let sortie = ecriture.get(..ecrits).unwrap_or_default().to_vec();
         let _ = ecrire(flux, &sortie, service).await;
     }
-    Err(Error::Http)
+    Error::Http
 }
 
 /// Sert HTTP/2 sur ce port, jusqu'à l'arrêt.
@@ -1817,6 +2084,48 @@ mod tests {
     /// prouvait la fidélité de l'aller-retour, jamais la valeur que ce serveur
     /// annonce. Celle-ci était à UN, et §6.5.2 ordonne alors au client de
     /// raccrocher — l'API REST n'était joignable par aucun client conforme.
+    /// **CE QUE LE JOURNAL DIT D'UN ÉCART, MOT POUR MOT** — et rien qui vienne
+    /// du pair : un numéro, un code, une cause.
+    #[test]
+    fn un_ecart_se_dit_en_valeurs_fermees() {
+        use super::Ecart;
+        use ams_proto_h2::{Cause, Error, ErrorCode};
+
+        let refuse = Ecart::Refuse {
+            stream: 3,
+            code: ErrorCode::RefusedStream,
+            limite: 1,
+        };
+        assert_eq!(
+            refuse.to_string(),
+            "flux 3 refusé (RST_STREAM RefusedStream) : 1 flux de front annoncé(s), et le \
+             client peut réémettre sans risque (§8.7)"
+        );
+        let ferme = Ecart::Refuse {
+            stream: 5,
+            code: ErrorCode::StreamClosed,
+            limite: 1,
+        };
+        assert_eq!(ferme.to_string(), "flux 5 refusé (RST_STREAM StreamClosed)");
+        let malformee = Ecart::Malformee {
+            stream: 7,
+            faute: Error::stream(ErrorCode::ProtocolError, Cause::MalformedRequest),
+        };
+        assert_eq!(
+            malformee.to_string(),
+            "flux 7 annulé (RST_STREAM ProtocolError) : la liste d'en-têtes ne fait pas une \
+             requête (flux, ProtocolError) ; la connexion continue"
+        );
+        let congediee = Ecart::Congediee {
+            faute: Error::connection(ErrorCode::CompressionError, Cause::BadIndex),
+        };
+        assert_eq!(
+            congediee.to_string(),
+            "connexion fermée (GOAWAY CompressionError) : un index HPACK qui ne désigne rien \
+             (connexion, CompressionError)"
+        );
+    }
+
     #[test]
     fn nos_reglages_n_annoncent_pas_la_poussee() {
         let nous = super::reglages();

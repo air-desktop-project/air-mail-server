@@ -1165,6 +1165,50 @@ leur nombre. Et une source qui se tait pour de bon garde son compte jusqu'à
 son retour, ou jusqu'à ce qu'une autre prenne sa place dans la table, qui le
 verse alors au compte global.
 
+### Le journal : une ligne par écart de protocole HTTP/2 (0.2.94)
+
+**Jusqu'à 0.2.93, une connexion de l'API pouvait se fermer sans un mot.** Le
+2027-01-01, Air Courrier a envoyé d'un coup, sur une connexion neuve, les
+`POST /v1/sessions/challenge` de plusieurs comptes. Le serveur annonçait un
+seul flux à la fois mais en acceptait cent vingt-huit, ne décodait le bloc
+d'en-têtes d'une requête qu'à la fin de son corps, et laissait sans décodage les
+blocs qu'un flux suivant écrasait. La table HPACK se décalait, la requête
+servie partait en `RST_STREAM PROTOCOL_ERROR`, et la connexion se fermait —
+sans qu'aucune ligne ne parte au journal.
+
+Depuis 0.2.94, la limite annoncée se tient : un flux de trop reçoit
+`RST_STREAM REFUSED_STREAM`, ce qui promet au client qu'il peut réémettre sans
+risque (§8.7 de RFC 9113) ; son bloc d'en-têtes est quand même décodé, à son
+rang ; son corps est ignoré en comptant pour la fenêtre de la connexion. Une
+requête malformée n'annule plus que son flux, et la connexion continue. Chacun
+de ces écarts laisse **une ligne**, comme la fermeture d'une connexion par
+`GOAWAY` :
+
+```
+air-mail-server : API HTTP/2 — flux 3 refusé (RST_STREAM RefusedStream) : 1 flux de front annoncé(s), et le client peut réémettre sans risque (§8.7), source 203.0.113.9
+air-mail-server : API HTTP/2 — flux 7 annulé (RST_STREAM ProtocolError) : la liste d'en-têtes ne fait pas une requête (flux, ProtocolError) ; la connexion continue, source 2001:db8::42
+air-mail-server : API HTTP/2 — connexion fermée (GOAWAY CompressionError) : un index HPACK qui ne désigne rien (connexion, CompressionError), source 192.0.2.7
+```
+
+```sh
+journalctl -u air-mail-server -g "API HTTP/2"
+```
+
+Elle ne porte que des **valeurs fermées** : le numéro du flux, le code de §7
+envoyé, la cause (une liste fermée), et la source. **Jamais** un chemin, un
+en-tête, un jeton ni un corps. Le compte n'y figure pas : à cet étage, aucun
+en-tête n'a encore été lu.
+
+**Plafonné comme les refus d'authentification** (5 lignes par source et 60 en
+tout par minute, « *n* écart(s) de plus tus » ensuite), mais **sur un plafond
+à part** : un client qui voit trois flux refusés à chaque connexion ne fait pas
+taire les refus d'authentification de la même source.
+
+Un client qui ouvre plusieurs flux de front avant d'avoir lu les réglages du
+serveur en verra donc refuser tous sauf un à chaque connexion neuve, et ces
+lignes sont **attendues** : c'est la réémission qui compte. Servir ces flux de
+front plutôt que les refuser est une suite possible, pas encore faite.
+
 ### Le journal : une ligne par remise sortante, réussie ou non (0.2.77)
 
 **Jusqu'à 0.2.76, une remise sortante ne laissait aucune trace.** Un message

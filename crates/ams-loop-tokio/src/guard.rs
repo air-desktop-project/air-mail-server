@@ -39,6 +39,14 @@ pub struct SharedGuard {
     /// **UN VERROU À PART** : écrire une ligne au journal ne doit pas faire
     /// attendre le videur, que chaque connexion consulte.
     plafond: Mutex<Plafond>,
+    /// Le plafond du journal des écarts de protocole HTTP/2 : voir
+    /// [`SharedGuard::ecart_de_protocole`].
+    ///
+    /// **UN PLAFOND À PART, ET NON CELUI DES REFUS D'AUTHENTIFICATION** : un
+    /// client qui ouvre quatre flux de front en voit trois refusés à chaque
+    /// connexion, et ces lignes-là ne doivent pas faire taire celles qui disent
+    /// qu'un mot de passe a été essayé.
+    plafond_h2: Mutex<Plafond>,
 }
 
 impl SharedGuard {
@@ -55,6 +63,10 @@ impl SharedGuard {
                 thresholds,
             }),
             plafond: Mutex::new(Plafond::new(
+                thresholds.ipv4_prefix_bits,
+                thresholds.ipv6_prefix_bits,
+            )),
+            plafond_h2: Mutex::new(Plafond::new(
                 thresholds.ipv4_prefix_bits,
                 thresholds.ipv6_prefix_bits,
             )),
@@ -178,6 +190,63 @@ impl SharedGuard {
         lignes
     }
 
+    /// Écrit au journal du service la ligne d'un écart de protocole HTTP/2 —
+    /// un flux refusé ou malformé, une connexion congédiée — **si le plafond de
+    /// sa source le permet**, précédée de ce qu'il a tu.
+    ///
+    /// # QUI, QUAND, D'OÙ — ET RIEN D'AUTRE
+    ///
+    /// La date est celle de journald, la source est l'adresse du pair. Le
+    /// « qui » n'existe pas encore à cet étage : aucun en-tête n'a été lu, et
+    /// c'est voulu. `ecart` ne porte que des valeurs fermées — un numéro de
+    /// flux, un code, une cause —, jamais un octet venu du pair : ni chemin, ni
+    /// jeton, ni corps.
+    ///
+    /// # CE QUI PART SUR LE RÉSEAU N'EN DÉPEND PAS
+    ///
+    /// Comme pour les refus d'authentification : le pair reçoit les mêmes
+    /// cadres, que la ligne s'écrive ou non.
+    pub fn ecart_de_protocole(&self, source: Source, ecart: &dyn core::fmt::Display) {
+        // `eprintln!` panique si l'écriture échoue : voir plus haut.
+        let mut sortie = std::io::stderr().lock();
+        for ligne in self.lignes_de_l_ecart(source, ecart) {
+            let _ = writeln!(sortie, "{ligne}");
+        }
+    }
+
+    /// Les lignes que [`Self::ecart_de_protocole`] écrit, dans l'ordre.
+    #[must_use]
+    pub fn lignes_de_l_ecart(&self, source: Source, ecart: &dyn core::fmt::Display) -> Vec<String> {
+        let maintenant = self.maintenant();
+        let decision = self
+            .plafond_h2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observer(source, maintenant);
+        let adresse = adresse(source);
+        let Decision::Ecrire {
+            tus_source,
+            tus_global,
+        } = decision
+        else {
+            return Vec::new();
+        };
+        let mut lignes = Vec::with_capacity(3);
+        if tus_global > 0 {
+            lignes.push(format!(
+                "{PREFIXE_H2}{tus_global} écart(s) de plus tus (plafond global, ou source \
+                 chassée de la table)"
+            ));
+        }
+        if tus_source > 0 {
+            lignes.push(format!(
+                "{PREFIXE_H2}{tus_source} écart(s) de plus tus pour la source {adresse}"
+            ));
+        }
+        lignes.push(format!("{PREFIXE_H2}{ecart}, source {adresse}"));
+        lignes
+    }
+
     /// Combien de sources le journal des refus suit en ce moment — ce qui dit,
     /// sans lire la sortie d'erreur, qu'un refus y est passé.
     #[must_use]
@@ -206,6 +275,9 @@ impl SharedGuard {
     }
 }
 
+/// Le début de chaque ligne du journal des écarts HTTP/2.
+const PREFIXE_H2: &str = "air-mail-server : API HTTP/2 — ";
+
 /// L'adresse qu'une source désigne, pour l'écrire.
 fn adresse(source: Source) -> IpAddr {
     match source {
@@ -232,6 +304,28 @@ mod tests {
             appareil: Appareil::lire(appareil),
             motif,
         }
+    }
+
+    /// **LES ÉCARTS HTTP/2 ONT LEUR PLAFOND, ET IL NE TOUCHE PAS À CELUI DES
+    /// REFUS** : trois flux refusés à chaque connexion d'un client pressé ne
+    /// doivent pas faire taire le mot de passe essayé qui suit.
+    #[test]
+    fn les_ecarts_h2_ont_leur_propre_plafond() {
+        let garde = SharedGuard::new(16, Thresholds::default());
+        let ecart = "flux 3 refusé";
+        for _ in 0..PLAFOND_PAR_SOURCE {
+            assert_eq!(
+                garde.lignes_de_l_ecart(ICI, &ecart),
+                ["air-mail-server : API HTTP/2 — flux 3 refusé, source 203.0.113.9"]
+            );
+        }
+        assert!(garde.lignes_de_l_ecart(ICI, &ecart).is_empty(), "plafonné");
+        let un = refus("3fa2b4c5d6e7f809", Motif::CompteInconnu);
+        assert_eq!(
+            garde.lignes_du_refus(ICI, &un).len(),
+            1,
+            "le journal des refus n'a rien perdu"
+        );
     }
 
     /// **UNE LIGNE PAR REFUS, PUIS LE PLAFOND, PUIS LE COMPTE DE CE QUI A ÉTÉ

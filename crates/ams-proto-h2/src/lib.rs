@@ -66,4 +66,4 @@ pub use frame::{
 };
 pub use preface::{PREFACE, Preface, read_preface};
 pub use settings::{SETTINGS_ENTRY_OCTETS, Setting, Settings, SettingsReader};
-pub use stream::{MAX_CONCURRENT_STREAMS, StreamState, Streams};
+pub use stream::{LOCALLY_RESET_REMEMBERED, MAX_CONCURRENT_STREAMS, StreamState, Streams};

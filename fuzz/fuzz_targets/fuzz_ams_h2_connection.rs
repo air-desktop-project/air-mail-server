@@ -145,7 +145,19 @@ fn verifier_sortie(connexion: &ams_proto_h2::Connection, ecrit: &[u8]) {
 
 fuzz_target!(|donnees: &[u8]| {
     let mut sortie = [0_u8; SORTIE];
-    let poignee = Handshake::new(nos_reglages());
+    // **DEUX ANNONCES, CELLE DE LA PRODUCTION COMPRISE** : l'écoute annonce UN
+    // flux, et c'est sous cette limite que le refus et le corps ignoré d'un flux
+    // de trop s'exercent. La parité de la longueur choisit, sans rien prendre
+    // aux octets : les entrées du corpus restent des suites de cadres, et la
+    // moitié d'entre elles s'exerce désormais sous la limite de la production.
+    let reglages = match donnees.len() % 2 {
+        0 => nos_reglages(),
+        _ => Settings {
+            max_concurrent_streams: Some(1),
+            ..nos_reglages()
+        },
+    };
+    let poignee = Handshake::new(reglages);
     // Le préambule d'abord : sans lui, il n'y a pas de connexion — c'est dans le
     // type, et le fuzz ne peut pas l'oublier.
     let Ok((Some(mut connexion), poses)) = poignee.open(PREFACE, &mut sortie) else {
@@ -197,10 +209,18 @@ fuzz_target!(|donnees: &[u8]| {
 
         // 4. La table des flux tient ce qu'on a annoncé, et les numéros ne
         //    reculent pas.
+        //    **CE QU'ON ANNONCE, ET NON LA TAILLE DE LA TABLE** : jusqu'à la
+        //    0.2.93, l'écoute annonçait un flux et la table en acceptait cent
+        //    vingt-huit, et cet invariant, qui comparait à la table, ne pouvait
+        //    pas le voir.
         let flux = connexion.streams();
+        let annonce = connexion
+            .settings()
+            .max_concurrent_streams
+            .unwrap_or(MAX_CONCURRENT_STREAMS);
         assert!(
-            flux.len() <= MAX_CONCURRENT_STREAMS,
-            "{} flux ouverts pour {MAX_CONCURRENT_STREAMS} annoncés",
+            flux.len() <= annonce,
+            "{} flux ouverts pour {annonce} annoncés",
             flux.len()
         );
         assert!(

@@ -1693,3 +1693,244 @@ async fn une_reponse_qui_remplit_le_transport_part_entiere() {
     let _ = serveur.await;
     let _ = std::fs::remove_dir_all(&repertoire);
 }
+
+// ── DES FLUX DE FRONT, ET LA TABLE HPACK (0.2.94) ─────────────────────────
+//
+// Le 2027-01-01, Air Courrier a envoyé sur une connexion neuve, d'un coup, les
+// `POST /v1/sessions/challenge` de plusieurs comptes : tous les `HEADERS`, puis
+// tous les corps. La 0.2.93 ne suivait qu'un flux, n'en décodait le bloc qu'à
+// la fin de son corps, et laissait les blocs écrasés sans décodage : la table
+// HPACK se décalait, la requête servie partait en `PROTOCOL_ERROR`, et la
+// connexion se fermait sans un mot. Ces essais rejouent cet ordre, avec des
+// en-têtes INDEXÉS DANS LA TABLE DYNAMIQUE : un bloc sauté, ou décodé hors de
+// son rang, fait lire un autre index — ou aucun, et la connexion tombe en
+// `COMPRESSION_ERROR`.
+
+/// `PROTOCOL_ERROR` (§7).
+const PROTOCOL_ERROR: u32 = 0x1;
+
+/// Un champ en représentation littérale **avec indexation incrémentale**
+/// (§6.2.1 de RFC 7541) : il entre dans la table dynamique, en tête, et
+/// repousse d'un rang tout ce qui y était.
+fn champ_indexe(nom: &[u8], valeur: &[u8], out: &mut Vec<u8>) {
+    out.push(0x40);
+    out.push(u8::try_from(nom.len()).expect("un nom court"));
+    out.extend_from_slice(nom);
+    out.push(u8::try_from(valeur.len()).expect("une valeur courte"));
+    out.extend_from_slice(valeur);
+}
+
+/// Un champ tout entier désigné par son index (§6.1 de RFC 7541). Les index
+/// dynamiques commencent à 62, juste après la table statique.
+fn par_index(index: u8, out: &mut Vec<u8>) {
+    assert!(index < 0x7f, "un index sur un octet");
+    out.push(0x80 | index);
+}
+
+/// Le début commun d'un bloc de requête `POST`, sans indexation.
+fn debut_post() -> Vec<u8> {
+    let mut bloc = Vec::new();
+    champ(b":method", b"POST", &mut bloc);
+    champ(b":scheme", b"https", &mut bloc);
+    champ(b":authority", b"localhost", &mut bloc);
+    bloc
+}
+
+/// Un `HEADERS` SANS `END_STREAM` : un corps suivra.
+fn headers_sans_fin(flux: u32, bloc: &[u8]) -> Vec<u8> {
+    let mut octets = entete(bloc.len(), 0x01, 0x04, flux);
+    octets.extend_from_slice(bloc);
+    octets
+}
+
+/// Un `DATA` qui finit son flux.
+fn donnees_finales(flux: u32, corps: &[u8]) -> Vec<u8> {
+    let mut octets = entete(corps.len(), 0x00, 0x01, flux);
+    octets.extend_from_slice(corps);
+    octets
+}
+
+/// Le corps d'une demande de jeton que l'API d'essai accorde.
+const IDENTIFIANTS: &[u8] = br#"{"login":"marc","password":"secret"}"#;
+
+/// Le bloc du premier flux : `:path` puis `content-type` ENTRENT dans la table.
+/// Après lui : 62 = `content-type`, 63 = `:path`.
+fn bloc_qui_remplit_la_table() -> Vec<u8> {
+    let mut bloc = debut_post();
+    champ_indexe(b":path", b"/v1/tokens", &mut bloc);
+    champ_indexe(b"content-type", b"application/json", &mut bloc);
+    bloc
+}
+
+/// Un bloc qui LIT la table telle que `rang` blocs refusés l'ont laissée, puis
+/// y ajoute sa propre entrée — `x-essai: <rang>` —, qui repousse les autres.
+///
+/// Après le premier bloc et `rang` blocs comme celui-ci, la table vaut :
+/// 62..62+rang-1 = les `x-essai`, du plus récent au plus ancien, puis
+/// `content-type`, puis `:path`.
+fn bloc_qui_lit_puis_ajoute(rang: u8) -> Vec<u8> {
+    let mut bloc = debut_post();
+    par_index(63_u8.saturating_add(rang), &mut bloc); // `:path`
+    par_index(62_u8.saturating_add(rang), &mut bloc); // `content-type`
+    champ_indexe(b"x-essai", &[b'0'.saturating_add(rang)], &mut bloc);
+    bloc
+}
+
+/// Rejoue l'ordre d'Air Courrier avec `refuses` flux de trop, puis demande un
+/// dernier jeton par des index qui n'existent que si TOUS les blocs ont été
+/// décodés, et dans l'ordre.
+async fn des_flux_de_front(refuses: u8) {
+    let Some((repertoire, adresse, arret, tache)) = monter(&format!("front-{refuses}")).await
+    else {
+        return;
+    };
+    let mut flux = connecter(adresse).await;
+    let (mut tampon, mut decodeur) = (Vec::new(), ams_proto_h2::hpack::Decoder::new());
+
+    // Le préambule et des réglages, puis TOUS les `HEADERS`, puis TOUS les
+    // corps — sans attendre nos réglages, comme le fait un client pressé.
+    let mut sortie = preambule();
+    sortie.extend_from_slice(&headers_sans_fin(1, &bloc_qui_remplit_la_table()));
+    let trop: Vec<u32> = (1..=u32::from(refuses))
+        .map(|rang| rang.saturating_mul(2).saturating_add(1))
+        .collect();
+    for (rang, id) in (0_u8..).zip(&trop) {
+        sortie.extend_from_slice(&headers_sans_fin(*id, &bloc_qui_lit_puis_ajoute(rang)));
+    }
+    sortie.extend_from_slice(&donnees_finales(1, IDENTIFIANTS));
+    for id in &trop {
+        sortie.extend_from_slice(&donnees_finales(*id, IDENTIFIANTS));
+    }
+    flux.write_all(&sortie).await.expect("écriture");
+
+    // Le flux 1 est servi ENTIER ; chacun des autres reçoit `REFUSED_STREAM`.
+    let mut vu = Vu::default();
+    let attendu = trop.len();
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            1,
+            true,
+            &mut vu,
+            |vu| vu.fini && vu.annulations.len() >= attendu,
+            DELAI,
+        )
+        .await,
+        "le flux 1 doit être servi et les autres refusés : {vu:?}"
+    );
+    assert_eq!(vu.statut, Some(201), "le jeton du flux 1 : {vu:?}");
+    let refus: Vec<(u32, u32)> = trop.iter().map(|id| (*id, REFUSED_STREAM)).collect();
+    assert_eq!(vu.annulations, refus);
+
+    // **LA CONNEXION RESTE UTILISABLE, ET LA TABLE EST JUSTE** : le flux
+    // suivant ne se lit que si chaque bloc refusé a pris sa place.
+    let suivant = u32::from(refuses)
+        .saturating_add(1)
+        .saturating_mul(2)
+        .saturating_add(1);
+    let mut bloc = debut_post();
+    par_index(63_u8.saturating_add(refuses), &mut bloc); // `:path`
+    par_index(62_u8.saturating_add(refuses), &mut bloc); // `content-type`
+    if refuses > 0 {
+        par_index(62, &mut bloc); // le dernier `x-essai`
+    }
+    let mut sortie = headers_sans_fin(suivant, &bloc);
+    sortie.extend_from_slice(&donnees_finales(suivant, IDENTIFIANTS));
+    flux.write_all(&sortie).await.expect("écriture");
+    let mut servi = Vu::default();
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            suivant,
+            true,
+            &mut servi,
+            |vu| vu.fini || !vu.annulations.is_empty(),
+            DELAI,
+        )
+        .await,
+        "le flux {suivant} doit recevoir une réponse : {servi:?}"
+    );
+    assert!(servi.annulations.is_empty(), "rien d'annulé : {servi:?}");
+    assert_eq!(
+        servi.statut,
+        Some(201),
+        "la table HPACK a dérivé : {servi:?}"
+    );
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
+
+/// **L'ORDRE D'AIR COURRIER, À DEUX FLUX** : `HEADERS` 1, `HEADERS` 3, `DATA` 1,
+/// `DATA` 3. Le flux 1 est servi, le 3 est refusé sans risque, et le flux 5
+/// — qui lit la table laissée par les deux blocs — est servi à son tour.
+#[tokio::test]
+async fn deux_flux_de_front_l_un_servi_l_autre_refuse_la_table_juste() {
+    des_flux_de_front(1).await;
+}
+
+/// **À QUATRE FLUX**, comme les quatre comptes d'onyx : trois refus, et une
+/// table qui porte les entrées des trois blocs refusés.
+#[tokio::test]
+async fn quatre_flux_de_front_trois_refus_et_la_table_juste() {
+    des_flux_de_front(3).await;
+}
+
+/// **SANS CONCURRENCE, RIEN NE CHANGE** : la même chaîne d'index, sans flux de
+/// trop, est servie deux fois.
+#[tokio::test]
+async fn un_seul_flux_a_la_fois_reste_servi() {
+    des_flux_de_front(0).await;
+}
+
+/// **UNE REQUÊTE MALFORMÉE NE CONDAMNE QUE SON FLUX** (§8.1.1) — et la
+/// connexion, qui se fermait sans un mot jusqu'à la 0.2.93, continue.
+#[tokio::test]
+async fn une_requete_malformee_n_emporte_pas_la_connexion() {
+    let Some((repertoire, adresse, arret, tache)) = monter("malformee").await else {
+        return;
+    };
+    let mut flux = connecter(adresse).await;
+    let (mut tampon, mut decodeur) = (Vec::new(), ams_proto_h2::hpack::Decoder::new());
+
+    // Un bloc sans `:path`, qui entre pourtant une entrée dans la table : elle
+    // doit y être pour la requête suivante.
+    let mut bloc = debut_post();
+    champ_indexe(b"content-type", b"application/json", &mut bloc);
+    let mut sortie = preambule();
+    sortie.extend_from_slice(&headers_sans_fin(1, &bloc));
+    sortie.extend_from_slice(&donnees_finales(1, IDENTIFIANTS));
+    let mut bloc = debut_post();
+    champ(b":path", b"/v1/tokens", &mut bloc);
+    par_index(62, &mut bloc); // `content-type`, du bloc malformé
+    sortie.extend_from_slice(&headers_sans_fin(3, &bloc));
+    sortie.extend_from_slice(&donnees_finales(3, IDENTIFIANTS));
+    flux.write_all(&sortie).await.expect("écriture");
+
+    let mut vu = Vu::default();
+    assert!(
+        lire_jusqu_a(
+            &mut flux,
+            &mut tampon,
+            &mut decodeur,
+            3,
+            true,
+            &mut vu,
+            |vu| vu.fini,
+            DELAI,
+        )
+        .await,
+        "le flux 3 doit être servi : {vu:?}"
+    );
+    assert_eq!(vu.annulations, [(1, PROTOCOL_ERROR)]);
+    assert_eq!(vu.statut, Some(201));
+
+    let _ = arret.send(());
+    let _ = tache.await;
+    let _ = std::fs::remove_dir_all(&repertoire);
+}
