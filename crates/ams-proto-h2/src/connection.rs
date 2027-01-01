@@ -260,7 +260,9 @@ impl Connection {
             pair: Settings::DEFAULT,
             premier_reglage: true,
             acquitte: false,
-            flux: Streams::new(nous.initial_window_size),
+            // **LA TABLE TIENT CE QU'ON ANNONCE**, et non sa propre taille : voir
+            // [`Streams::limited_to`].
+            flux: Streams::new(nous.initial_window_size).limited_to(nous.max_concurrent_streams),
             // §6.9.2 : LA FENÊTRE DE LA CONNEXION NE SUIT PAS
             // `SETTINGS_INITIAL_WINDOW_SIZE`. Elle part de la valeur de §6.9.1,
             // et seul un `WINDOW_UPDATE` la change. Lui appliquer le réglage
@@ -715,7 +717,7 @@ impl Connection {
                     // sa place. Le bloc, lui, remonte pour être décodé.
                     Some(code) => {
                         poses = self.ecrire_annulation(flux, code, sortie)?;
-                        self.flux.close(flux);
+                        self.flux.reset_locally(flux);
                     }
                     // Le pair a tout dit : le flux passe en demi-fermé. Rien
                     // n'a pu s'intercaler depuis le `HEADERS` (§4.3), et le
@@ -759,6 +761,21 @@ impl Connection {
         }
         let longueur = entete.length();
         self.reception.consume(longueur)?;
+        // **UN FLUX QUE NOUS AVONS ANNULÉ REÇOIT ENCORE CE QUI ÉTAIT PARTI**
+        // (§5.1 : « MUST ignore frames that it receives on closed streams
+        // after it has sent a RST_STREAM frame »). Le cas ordinaire : un client
+        // ouvre plusieurs flux avant d'avoir lu nos réglages, on en refuse, et
+        // leurs corps arrivent derrière. Le cadre a compté pour la connexion
+        // — on la recharge —, mais il ne progresse pas : il compte comme un
+        // cadre de service, ce qui borne qui s'en servirait pour inonder.
+        if self.flux.state(entete.stream()) == Some(StreamState::Closed)
+            && self.flux.was_reset_locally(entete.stream())
+        {
+            Padded::strip(charge, entete.flags().padded())?;
+            self.service()?;
+            let poses = self.recharger_connexion(sortie)?;
+            return Ok((Event::Nothing, poses));
+        }
         self.flux.consume(entete.stream(), longueur)?;
         let sans_remplissage = Padded::strip(charge, entete.flags().padded())?;
         self.progres();
@@ -967,7 +984,7 @@ impl Connection {
         sortie: &mut [u8],
     ) -> Result<usize, Error> {
         let poses = self.ecrire_annulation(stream, code, sortie)?;
-        self.flux.close(stream);
+        self.flux.reset_locally(stream);
         Ok(poses)
     }
 

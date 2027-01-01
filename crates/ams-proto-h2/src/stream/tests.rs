@@ -93,12 +93,69 @@ fn au_dela_de_ce_qu_on_traite_on_refuse_sans_commencer() {
     assert_eq!(issue.code(), ErrorCode::RefusedStream);
     assert!(!issue.is_fatal(), "un flux refusé ne tue pas la connexion");
 
-    // Une place libérée en rend une.
+    // **LE NUMÉRO REFUSÉ EST EMPLOYÉ** : il est fermé, et ne se rouvre pas.
+    let refuse = MAX_CONCURRENT_STREAMS.saturating_mul(2).saturating_add(1);
+    assert_eq!(flux.state(refuse), Some(StreamState::Closed));
+    assert_eq!(flux.last_received(), refuse);
+
+    // Une place libérée en rend une, au numéro suivant.
     flux.close(1);
     assert!(
-        flux.open(MAX_CONCURRENT_STREAMS.saturating_mul(2).saturating_add(1))
-            .is_ok()
+        flux.open(refuse).is_err(),
+        "§5.1.1 : un numéro ne sert qu'une fois"
     );
+    assert!(flux.open(refuse.saturating_add(2)).is_ok());
+}
+
+/// **LA TABLE TIENT CE QU'ON ANNONCE, ET NON SA TAILLE.** Jusqu'à la 0.2.93,
+/// l'écoute annonçait un flux et la table en acceptait cent vingt-huit.
+#[test]
+fn la_limite_annoncee_se_tient() {
+    let mut flux = neuve().limited_to(Some(1));
+    assert_eq!(flux.limit(), 1);
+    flux.open(1).expect("le premier");
+    let issue = flux.open(3).expect_err("un second, de front");
+    assert_eq!(issue.code(), ErrorCode::RefusedStream);
+    assert!(!issue.is_fatal());
+    assert_eq!(flux.state(3), Some(StreamState::Closed));
+    assert_eq!(flux.len(), 1);
+
+    // Le premier fini des deux côtés, la place revient.
+    flux.end_remote(1);
+    flux.end_local(1);
+    flux.open(5).expect("le suivant");
+
+    // Rien d'annoncé, ou plus que la table : la table.
+    assert_eq!(neuve().limited_to(None).limit(), MAX_CONCURRENT_STREAMS);
+    assert_eq!(
+        neuve().limited_to(Some(u32::MAX)).limit(),
+        MAX_CONCURRENT_STREAMS
+    );
+    // Zéro : tout flux est refusé, ce que §5.1.2 permet d'annoncer.
+    let mut aucun = neuve().limited_to(Some(0));
+    assert!(aucun.open(1).is_err());
+}
+
+/// **CE QUE NOUS ANNULONS, NOUS NOUS EN SOUVENONS** — et d'un nombre borné.
+#[test]
+fn les_annulations_locales_se_retiennent_un_temps() {
+    let mut flux = neuve();
+    flux.open(1).expect("ouvert");
+    flux.open(3).expect("ouvert");
+    flux.reset_locally(1);
+    flux.close(3);
+    assert!(flux.was_reset_locally(1));
+    assert!(!flux.was_reset_locally(3), "le pair l'a annulé, pas nous");
+    assert!(!flux.was_reset_locally(0), "le flux zéro est la connexion");
+    assert_eq!(flux.state(1), Some(StreamState::Closed));
+
+    // Le souvenir est un anneau : le plus ancien sort.
+    let total = u32::try_from(super::LOCALLY_RESET_REMEMBERED).expect("petit");
+    for tour in 0..total {
+        flux.reset_locally(tour.saturating_mul(2).saturating_add(101));
+    }
+    assert!(!flux.was_reset_locally(1), "sorti de l'anneau");
+    assert!(flux.was_reset_locally(101));
 }
 
 /// **UN FLUX DONT LE PAIR A FINI NE REÇOIT PLUS** : le tolérer laisserait un

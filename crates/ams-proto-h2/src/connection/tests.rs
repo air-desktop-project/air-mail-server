@@ -2194,3 +2194,216 @@ fn le_decodage_veut_de_la_place() {
         .expect_err("pas la place");
     assert_eq!(issue.cause(), Cause::BufferTooSmall);
 }
+
+/// **LA LIMITE ANNONCÉE SE TIENT, ET CE QUI SUIT UN REFUS NE TUE RIEN.**
+///
+/// Le cas de la production, le 2026-12-31 : un client ouvre plusieurs flux de
+/// front avant d'avoir lu nos réglages, chacun avec un corps. Avec un flux
+/// annoncé, le second est refusé dès son `HEADERS` — l'annulation part, le bloc
+/// remonte pour être décodé —, et son `DATA`, parti avant que le client lise le
+/// refus, est ignoré en comptant pour la connexion. Le premier flux, lui, n'en
+/// sait rien.
+#[test]
+fn un_flux_de_trop_est_refuse_et_son_corps_ignore() {
+    let mut connexion = ouverte_avec(Settings {
+        max_concurrent_streams: Some(1),
+        ..nos_reglages()
+    });
+    assert_eq!(connexion.streams().limit(), 1);
+    ouvrir(&mut connexion, 1);
+
+    let mut bloc = [0_u8; 64];
+    let mut sortie = [0_u8; 64];
+    let (evenement, poses) = connexion
+        .receive(
+            entete(FrameKind::Headers, END_HEADERS, 3, 2),
+            &[0x82, 0x84],
+            &mut bloc,
+            &mut sortie,
+        )
+        .expect("refusé, mais lu");
+    assert_eq!(
+        evenement,
+        Event::Head {
+            stream: 3,
+            octets: 2,
+            end_stream: false,
+            refused: Some(ErrorCode::RefusedStream),
+        }
+    );
+    assert_eq!(poses, FRAME_HEADER_OCTETS.saturating_add(CODE_OCTETS));
+    assert_eq!(
+        sortie.get(FRAME_HEADER_OCTETS..poses),
+        Some(ErrorCode::RefusedStream.value().to_be_bytes().as_slice())
+    );
+    assert_eq!(connexion.streams().state(3), Some(StreamState::Closed));
+
+    // Son corps arrive quand même : ignoré, mais compté pour la connexion.
+    let avant = connexion.receive_window().available();
+    let (evenement, _) = connexion
+        .receive(
+            entete(FrameKind::Data, END_STREAM, 3, 2),
+            b"{}",
+            &mut [],
+            &mut sortie,
+        )
+        .expect("ignoré, pas une faute");
+    assert_eq!(evenement, Event::Nothing);
+    assert_eq!(connexion.receive_window().available(), avant - 2);
+
+    // Le premier flux continue comme si de rien n'était.
+    let (evenement, _) = connexion
+        .receive(
+            entete(FrameKind::Data, END_STREAM, 1, 2),
+            b"{}",
+            &mut [],
+            &mut sortie,
+        )
+        .expect("le corps du premier");
+    assert_eq!(
+        evenement,
+        Event::Data {
+            stream: 1,
+            payload: b"{}",
+            end_stream: true,
+        }
+    );
+
+    // Un `DATA` sur un flux que le PAIR a annulé reste une faute de flux : le
+    // souvenir ne vaut que pour nos propres annulations.
+    let mut connexion = ouverte();
+    ouvrir(&mut connexion, 7);
+    connexion
+        .receive(
+            entete(FrameKind::RstStream, 0, 7, CODE_LONGUEUR),
+            &ErrorCode::Cancel.value().to_be_bytes(),
+            &mut [],
+            &mut sortie,
+        )
+        .expect("annulé par le pair");
+    let issue = connexion
+        .receive(entete(FrameKind::Data, 0, 7, 1), &[0], &mut [], &mut sortie)
+        .expect_err("fermé par le pair");
+    assert_eq!(issue.code(), ErrorCode::StreamClosed);
+}
+
+/// **UN FLUX QUE NOUS ANNULONS NOUS-MÊMES** (`write_reset`, une requête
+/// malformée) est retenu de la même façon : son corps ne coûte pas la
+/// connexion.
+#[test]
+fn le_corps_d_un_flux_que_nous_annulons_est_ignore() {
+    let mut connexion = ouverte();
+    ouvrir(&mut connexion, 1);
+    let mut sortie = [0_u8; 64];
+    connexion
+        .write_reset(1, ErrorCode::ProtocolError, &mut sortie)
+        .expect("annulé");
+    let (evenement, _) = connexion
+        .receive(entete(FrameKind::Data, 0, 1, 1), &[0], &mut [], &mut sortie)
+        .expect("ignoré");
+    assert_eq!(evenement, Event::Nothing);
+}
+
+/// Le corps d'un flux refusé reste un `DATA` : son remplissage se vérifie, il
+/// compte parmi les cadres qui ne progressent pas, et son crédit veut de la
+/// place. Trois fautes, chacune à son endroit.
+#[test]
+fn le_corps_ignore_reste_soumis_aux_regles_des_cadres() {
+    let refuse = || {
+        let mut connexion = ouverte_avec(Settings {
+            max_concurrent_streams: Some(0),
+            ..nos_reglages()
+        });
+        let (evenement, _) = connexion
+            .receive(
+                entete(FrameKind::Headers, END_HEADERS, 1, 0),
+                &[],
+                &mut [0_u8; 16],
+                &mut [0_u8; 64],
+            )
+            .expect("refusé");
+        assert!(matches!(
+            evenement,
+            Event::Head {
+                refused: Some(ErrorCode::RefusedStream),
+                ..
+            }
+        ));
+        connexion
+    };
+
+    // Un remplissage plus long que le cadre : faute de CONNEXION (§6.1).
+    let issue = refuse()
+        .receive(
+            entete(FrameKind::Data, PADDED, 1, 1),
+            &[9],
+            &mut [],
+            &mut [0_u8; 64],
+        )
+        .expect_err("remplissage fautif");
+    assert!(issue.is_fatal());
+
+    // Des cadres ignorés sans fin : la borne des cadres de service.
+    let mut connexion = refuse();
+    let mut issue = None;
+    for _ in 0..=SERVICE_FRAMES_MAX {
+        if let Err(faute) = connexion.receive(
+            entete(FrameKind::Data, 0, 1, 0),
+            &[],
+            &mut [],
+            &mut [0_u8; 64],
+        ) {
+            issue = Some(faute);
+            break;
+        }
+    }
+    assert_eq!(
+        issue.map(|faute| faute.cause()),
+        Some(Cause::TooManyServiceFrames)
+    );
+
+    // La fenêtre de la connexion se recharge, et le crédit veut de la place.
+    let mut connexion = refuse();
+    let plein = connexion.settings().max_frame_size;
+    let charge = [0_u8; 16_384];
+    let (_, poses) = connexion
+        .receive(
+            entete(FrameKind::Data, 0, 1, plein),
+            &charge,
+            &mut [],
+            &mut [0_u8; 64],
+        )
+        .expect("ignoré");
+    assert_eq!(poses, 0, "la moitié de la fenêtre n'est pas encore passée");
+    let issue = connexion
+        .receive(
+            entete(FrameKind::Data, 0, 1, plein),
+            &charge,
+            &mut [],
+            &mut [0_u8; 4],
+        )
+        .expect_err("pas la place du crédit");
+    assert_eq!(issue.cause(), Cause::BufferTooSmall);
+    let mut connexion = refuse();
+    connexion
+        .receive(
+            entete(FrameKind::Data, 0, 1, plein),
+            &charge,
+            &mut [],
+            &mut [0_u8; 64],
+        )
+        .expect("ignoré");
+    let (_, poses) = connexion
+        .receive(
+            entete(FrameKind::Data, 0, 1, plein),
+            &charge,
+            &mut [],
+            &mut [0_u8; 64],
+        )
+        .expect("ignoré");
+    assert_eq!(
+        poses,
+        FRAME_HEADER_OCTETS.saturating_add(CODE_OCTETS),
+        "le crédit de la connexion part"
+    );
+}
