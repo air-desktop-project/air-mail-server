@@ -638,6 +638,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ams-tri"
+version = "0.2.94"
+dependencies = [
+ "ams-api",
+]
+
+[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

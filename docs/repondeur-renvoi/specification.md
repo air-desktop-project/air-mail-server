@@ -416,6 +416,12 @@ et la question du sceau ARC.
 - Sieve et ManageSieve : aucune règle programmable.
 - Le choix de la langue de la réponse selon celle du correspondant.
 - Les règles de tri (dossier selon l'expéditeur) et les filtres.
+  *Renvoi daté du 2027-01-02* : elles sont décidées par l'ADR-281 du projet Air
+  (accepté le 2027-01-01), hors de ce module, qui ne change pas. Aucune action
+  de règle n'envoie, ne répond ni ne transfère : le renvoi et le répondeur
+  restent ceux de ce module, avec leurs exclusions et leurs plafonds (QRS-16).
+  Un message qu'une règle range dans les Indésirables ou la Corbeille ne
+  déclenchera ni répondeur ni renvoi (QRS-17) — non écrit à ce jour.
 - La réécriture SRS et le sceau ARC sortant (QRR-7, QRR-8).
 - Le verdict coloré du registre (lot 2) : quand il existera, `rouge` s'ajoutera
   à `quarantined` et `suspicious` sans rien changer d'autre (QRR-10).
