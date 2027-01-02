@@ -2256,7 +2256,8 @@ async fn servir(fichier: &Path) -> Result<(), String> {
         // ouverts à la première demande. Les parcourir tous à chaque démarrage
         // coûterait un `readdir` par dossier et par compte, pour un contrôle qui
         // n'a de sens qu'une fois — le jour de la migration. C'est
-        // `docs/migration/verifier.sh` qui l'y fait, dossier par dossier.
+        // le script de vérification de la migration qui l'y fait, dossier par dossier
+        // (documentation d'exploitation privée, hors de ce dépôt).
         if resume.unreadable != 0 {
             eprintln!(
                 "air-mail-server : ATTENTION — boîte de `{}` : {} fichier(s) dont le NOM ne se \
@@ -3855,8 +3856,8 @@ mod tests {
     /// parce que personne ne pense à éprouver un texte d'aide.
     #[test]
     fn le_conseil_du_postmaster_mene_a_un_serveur_qui_demarre() {
-        let domaine = "mail.narro.ch";
-        let postmaster = "postmaster@mail.narro.ch";
+        let domaine = "mail.example.org";
+        let postmaster = "postmaster@mail.example.org";
         let contact = Account {
             login: String::from("contact"),
             hash: String::from(ams_auth::DUMMY_HASH),
@@ -3864,7 +3865,7 @@ mod tests {
         };
 
         // ── Le domaine du serveur n'est PAS annoncé ─────────────────────────
-        let heberges = vec![String::from("narro.ch")];
+        let heberges = vec![String::from("example.org")];
         let conseil = conseil_postmaster(postmaster, domaine, &heberges);
 
         // N'OBÉIR QU'À MOITIÉ EMPÊCHE LE DÉMARRAGE : c'est le piège lui-même.
@@ -3875,16 +3876,16 @@ mod tests {
 
         // DONC LE CONSEIL DOIT NOMMER LES DEUX GESTES.
         assert!(
-            conseil.contains("--hosted mail.narro.ch"),
+            conseil.contains("--hosted mail.example.org"),
             "le conseil doit dire d'annoncer le domaine : {conseil}"
         );
         assert!(
-            conseil.contains("--address postmaster@mail.narro.ch"),
+            conseil.contains("--address postmaster@mail.example.org"),
             "le conseil doit dire d'ajouter l'adresse : {conseil}"
         );
 
         // ET CE QU'IL PRESCRIT MARCHE : on applique les deux, ça démarre.
-        let comme_conseille = vec![String::from("narro.ch"), String::from(domaine)];
+        let comme_conseille = vec![String::from("example.org"), String::from(domaine)];
         assert!(
             verifier_les_domaines(std::slice::from_ref(&contact), &comme_conseille).is_ok(),
             "en suivant le conseil en ENTIER, le démarrage doit passer"

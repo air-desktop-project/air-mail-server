@@ -41,7 +41,7 @@ set -euo pipefail
 # en `fr_FR.UTF-8`, le trait d'union compte à peine, et `ams-tls-systeme` se
 # range APRÈS `ams-tlsrpt` — ordre que `comm` juge ensuite non trié, et ce
 # contrôle échouait sur une crate parfaitement rangée (2026-12-12). La locale
-# `C` donne le même ordre partout : sur le Mac, sur carbon et en CI.
+# `C` donne le même ordre partout : sur le Mac, sur Linux et en CI.
 export LC_ALL=C
 
 racine=$(cd "$(dirname "$0")/.." && pwd)

@@ -16,7 +16,7 @@
 //!
 //! Celui qui démarre vise `127.0.0.1:1` — un port du bouclage sous 1024, où
 //! personne n'écoute et où aucun autre essai ne peut se lier. Sans cela, un
-//! `cargo test` ouvrirait des connexions vers nitrogen et argon, ce qu'un banc
+//! `cargo test` ouvrirait des connexions vers les vraies racines ASL, ce qu'un banc
 //! n'a aucun droit de faire.
 
 use std::path::{Path, PathBuf};

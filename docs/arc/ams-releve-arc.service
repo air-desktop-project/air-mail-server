@@ -6,7 +6,7 @@ Wants=air-mail-server.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/ams-releve-arc /var/lib/air-mail/air-mail.conf narro.ch thierry.delhaise@narro.ch thierry.delhaise /etc/air-mail/releve-arc.secret
+ExecStart=/usr/local/bin/ams-releve-arc /var/lib/air-mail/air-mail.conf example.org releve@example.org releve /etc/air-mail/releve-arc.secret
 # EN LECTURE SEULE : il compte le registre et remet un message. Rien d'autre.
 ProtectSystem=strict
 ProtectHome=yes

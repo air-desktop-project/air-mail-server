@@ -651,7 +651,7 @@ fn sans_adresse_recevable_le_resultat_s_ecrit_seul() {
     let trop_longue = [&[b'x'; 64], b"@".as_slice(), &[b'x'; 256]].concat();
     for adresse in [
         b"".as_slice(),
-        b"ofrou-sierre",
+        b"capteurs",
         b"@example.com",
         b"jean@",
         b".jean@example.com",

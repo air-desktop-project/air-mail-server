@@ -195,7 +195,7 @@ Priority: optional
 Architecture: $architecture
 Depends: $depends
 Installed-Size: $taille
-Maintainer: Thierry Delhaise <thierry.delhaise@gmail.com>
+Maintainer: Thierry Delhaise <thierry.delhaise@air-desktop.org>
 Homepage: https://github.com/air-desktop-project/air-mail-server
 Description: serveur de courrier autonome, écrit en Rust
  SMTP, IMAP4rev2 et POP3, avec SPF, DKIM, DMARC, DANE et MTA-STS. Aucune

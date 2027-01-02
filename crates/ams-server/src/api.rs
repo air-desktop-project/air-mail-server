@@ -8803,7 +8803,7 @@ mod refus_motives {
         let juste = signer(7, b"mail.example.com");
         let id = identifiant(7);
 
-        // Le cas de xenon : un nom de compte que le serveur ne connaît pas.
+        // Le cas vu en production : un nom de compte que le serveur ne connaît pas.
         assert_eq!(
             essayer(&api, "thierry.delhaise", &id, 10, &juste),
             echec(Motif::CompteInconnu, Compte::Inconnu)

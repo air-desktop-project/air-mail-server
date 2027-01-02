@@ -1603,7 +1603,7 @@ bascule d'Air Courrier.
     du vocabulaire fermé (`ams-proto-imap/src/flags.rs`) ; elle doit dire comment
     IMAP et l'API les partagent.
 47. **Quotas et règles de tri : conception à part.** Aucun des deux n'existe ;
-    [`migration/bascule.md`](migration/bascule.md) dit aux migrants « il n'y en
+    le manuel de bascule (documentation d'exploitation privée, hors de ce dépôt) dit aux migrants « il n'y en
     aura plus », et D5 prévoit de les consulter : la conception des quotas lève
     cet écart ; celle des règles de tri dit si le serveur les applique ou si Air
     Courrier le fait par `move`.

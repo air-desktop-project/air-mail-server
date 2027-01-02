@@ -377,7 +377,7 @@ async fn un_remetteur_se_presente_a_qui_l_annonce() {
 
 // ── LA LIGNE DE JOURNAL DE LA REMISE (0.2.77) ───────────────────────────────
 //
-// Sur onyx, le 2026-12-17, une remise par `smtp.resend.com:465` n'a laissé que
+// Sur un MX de production, le 2026-12-17, une remise par `smtp.resend.com:465` n'a laissé que
 // la ligne de session « 1 message accepté » : ni succès, ni code. Ces essais
 // lisent la ligne que la remise laisse désormais, et vérifient qu'elle ne
 // recopie ni l'objet, ni le corps, ni une adresse.
@@ -544,7 +544,7 @@ async fn un_relais_injoignable_laisse_sa_ligne() {
 /// l'appel au journal dans `Spool::remettre_a`, rien n'est recueilli et cet
 /// essai échoue.
 ///
-/// C'est le chemin d'onyx — soumis, déposé en file, remis par le relais — en
+/// C'est le chemin de la production — soumis, déposé en file, remis par le relais — en
 /// entier, de la file au relais.
 #[tokio::test]
 async fn la_file_ecrit_une_ligne_par_remise_au_relais() {

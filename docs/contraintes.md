@@ -2139,7 +2139,7 @@ le message aligné qui suit passe.
 >
 > **Même version, défaut M6** : `decode_encoded_words` relançait à chaque `=?` la
 > recherche de `?=` jusqu'au bout de la valeur — `=?a?B?x` répété sur les 256 Kio
-> d'un champ coûtait 2,8 s par lecture (mesuré en `release` sur carbon, machine
+> d'un champ coûtait 2,8 s par lecture (mesuré en `release` sur un poste Linux, machine
 > au repos), au `SEARCH` d'IMAP comme à l'affichage d'un nom. Le texte d'un mot
 > encodé s'arrête maintenant au premier `?` ou au premier blanc (§2 de RFC 2047
 > n'en admet aucun) : le coût est linéaire — de 1,6 à 2,3 ms sur la même entrée,
@@ -14476,6 +14476,13 @@ DANE ne s'engage pas. Retirer le contrôle la fait tomber, et elle seule.
 lisibles, motivées, et vertes. Il a fallu casser le produit pour découvrir
 qu'elles ne regardaient qu'un des deux contrôles.
 
+> **2027-01-02 — le manuel et les scripts de migration ne vivent plus dans ce
+> dépôt.** `bascule.md`, `etude-narro.md`, `inventaire.sh`, `verifier.sh`,
+> `rapatrier.sh`, `renommer-dossiers.py`, `repeter-la-configuration.sh`,
+> `repetition-generale.sh`, `publier-dkim.sh` et leurs voisins, cités plus bas,
+> étaient sous `docs/migration/` : ils décrivent une infrastructure réelle et
+> relèvent désormais de la documentation d'exploitation privée, hors de ce dépôt.
+> Le récit ci-dessous est conservé tel quel ; seuls les chemins ont été retirés.
 
 ## B3 : un blocage qu'on croyait logistique, et qui était technique
 
@@ -14536,7 +14543,7 @@ Il ne porte que sur l'INBOX : les sous-dossiers sont des `Maildir` à eux, ouver
 à la première demande, et les parcourir tous à chaque démarrage coûterait un
 `readdir` par dossier et par compte pour un contrôle qui n'a de sens qu'une fois.
 
-C'est `docs/migration/verifier.sh` qui fait l'audit complet, dossier par dossier,
+C'est `verifier.sh` qui fait l'audit complet, dossier par dossier,
 et qui compare l'ancien magasin au neuf. **Il refuse la bascule** sur un écart de
 décompte comme sur un seul nom illisible.
 
@@ -14670,7 +14677,7 @@ personne n'a la tête à compter des messages.
 
 ### Le correctif
 
-`docs/migration/rapatrier.sh` compare la **partie unique** du nom Maildir — ce
+`rapatrier.sh` compare la **partie unique** du nom Maildir — ce
 qui précède le premier `,` ou le premier `:`. Elle ne change ni quand on lit un
 message, ni quand on l'étiquette, ni quand un serveur lui donne un UID : c'est la
 seule chose qui identifie le message, et c'est pour cela que Maildir la réserve.
@@ -14732,7 +14739,7 @@ Même format — un nom par ligne — mais `subscriptions` chez Dovecot et
 Sans conversion, `LSUB` ne rend rien. Les clients réglés pour n'afficher QUE les
 dossiers abonnés — c'est le défaut de plusieurs — les montrent tous disparus.
 
-`docs/migration/renommer-dossiers.py` fait les deux. Son décodeur d'UTF-7 modifié
+`renommer-dossiers.py` fait les deux. Son décodeur d'UTF-7 modifié
 a été éprouvé contre un ENCODEUR écrit séparément, sur neuf noms dont
 l'esperluette littérale (`&-`) : l'aller-retour tient. Éprouver un décodeur avec
 son propre encodeur ne dirait rien — les deux se tromperaient ensemble.
@@ -15410,7 +15417,7 @@ relue quatre fois dans la journée en y ajoutant des options ; le port manquant 
 
 ### Le script EXTRAIT la commande, il ne la recopie pas
 
-`docs/migration/repeter-la-configuration.sh` lit `bascule.md`, en tire le bloc
+`repeter-la-configuration.sh` lit `bascule.md`, en tire le bloc
 `config write`, remplace les chemins de production par un arbre jetable, joue la
 commande, puis RELIT la configuration écrite pour vérifier qu'elle porte ce que
 le manuel promet.
@@ -15586,7 +15593,8 @@ Il serait donc apparu le jour où quelqu'un installe pour de bon. C'est-à-dire 
 
 `check-installation.sh` cherche désormais tout `` ` `` NON précédé d'une barre
 oblique inverse à l'intérieur d'une chaîne entre guillemets doubles, dans
-`scripts/*.sh` et `docs/migration/*.sh`, commentaires écartés.
+`scripts/*.sh` (et, à l'époque, dans les scripts de migration, sortis depuis du
+dépôt), commentaires écartés.
 
 **Ce fichier-là est exclu du balayage**, et c'est inévitable : il PORTE le motif,
 donc il se signalerait lui-même. La contrepartie est dite plutôt que cachée — un
@@ -15796,7 +15804,7 @@ de racine à racine, le retour en arrière qui dupliquait, le vérificateur à q
 minutes, le résolveur sans port. Aucun ne vivait DANS une pièce ; tous vivaient
 entre deux.
 
-`docs/migration/repetition-generale.sh` monte un magasin de forme Dovecot,
+`repetition-generale.sh` monte un magasin de forme Dovecot,
 déroule les phases 0.4 à 1, vérifie **par une vraie session IMAP** que le serveur
 sert ce que Dovecot rangeait — boîtes, sous-dossiers, comptes, drapeaux `\Seen`
 et `\Answered` —, puis joue le retour en arrière.
@@ -16035,7 +16043,7 @@ parce qu'un écart inexpliqué un samedi matin ferait chercher une copie ratée.
 Le serveur avertit, au démarrage, quand aucun compte ne reçoit
 `postmaster@<domaine>` — la RFC 5321 §4.5.1 l'exige. Il disait quoi faire :
 
-    air-mail-admin account add … --address postmaster@mail.narro.ch
+    air-mail-admin account add … --address postmaster@mail.example.org
 
 En phase 0, sur la machine de narro.ch, on a suivi ce conseil à la lettre. Le
 démarrage suivant a rendu **code 1** : l'adresse est dans `mail.narro.ch`, que
