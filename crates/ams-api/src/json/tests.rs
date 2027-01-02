@@ -467,3 +467,76 @@ fn on_sait_combien_on_a_ecrit() {
     assert_eq!(json.written(), 8);
     assert_eq!(json.finish().expect("complet").len(), 8);
 }
+
+/// Le mode strict échappe en plus DEL, C1, invisibles et contrôles de sens, et
+/// laisse le reste tel que [`Json::string`] l'écrit.
+#[test]
+fn le_mode_strict_echappe_ce_qui_trompe_l_oeil() {
+    let trompeurs = [
+        ('\u{7f}', "\\u007f"),
+        ('\u{85}', "\\u0085"),
+        ('\u{9b}', "\\u009b"),
+        ('\u{9f}', "\\u009f"),
+        ('\u{200b}', "\\u200b"),
+        ('\u{200f}', "\\u200f"),
+        ('\u{202a}', "\\u202a"),
+        ('\u{202e}', "\\u202e"),
+        ('\u{2060}', "\\u2060"),
+        ('\u{2064}', "\\u2064"),
+        ('\u{2066}', "\\u2066"),
+        ('\u{2069}', "\\u2069"),
+        ('\u{feff}', "\\ufeff"),
+        ('\u{2028}', "\\u2028"),
+        ('\n', "\\n"),
+    ];
+    for (caractere, attendu) in trompeurs {
+        let texte = caractere.to_string();
+        let strict = ecrire(&|json| json.string_strict(&texte)).expect("écrit");
+        assert_eq!(
+            strict,
+            std::format!("\"{attendu}\""),
+            "{:x}",
+            u32::from(caractere)
+        );
+        let champ = ecrire(&|json| {
+            json.begin_object()?;
+            json.field_str_strict("k", &texte)?;
+            json.end_object()
+        })
+        .expect("écrit");
+        assert_eq!(champ, std::format!("{{\"k\":\"{attendu}\"}}"));
+    }
+    // Ce qui ne trompe pas passe tel quel, et le mode ordinaire ne change pas.
+    for caractere in ['a', 'é', '\u{a0}', '\u{2065}', '\u{206a}', '\u{2010}', '𝒜'] {
+        let texte = caractere.to_string();
+        assert_eq!(
+            ecrire(&|json| json.string_strict(&texte)).expect("écrit"),
+            std::format!("\"{caractere}\"")
+        );
+    }
+    let texte = String::from("\u{202e}\u{85}");
+    assert_eq!(
+        ecrire(&|json| json.string(&texte)).expect("écrit"),
+        "\"\u{202e}\u{85}\""
+    );
+    // Un tampon trop petit se refuse en mode strict comme ailleurs.
+    let mut place = [0_u8; 4];
+    let mut json = Json::new(&mut place);
+    assert_eq!(
+        json.string_strict("\u{202e}").map_err(|e| e.reason()),
+        Err(Reason::BufferTooSmall)
+    );
+    // Un champ strict hors d'un objet est refusé dès sa clé.
+    assert_eq!(
+        ecrire(&|json| json.field_str_strict("k", "v")),
+        Err(Reason::BadJson)
+    );
+    // Une chaîne stricte hors de sa place est refusée comme une autre.
+    assert_eq!(
+        ecrire(&|json| {
+            json.begin_object()?;
+            json.string_strict("x")
+        }),
+        Err(Reason::BadJson)
+    );
+}

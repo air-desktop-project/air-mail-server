@@ -33,4 +33,4 @@ extern crate std;
 
 pub mod journal;
 
-pub use journal::{Action, Cible, Issue, Ligne, Regle};
+pub use journal::{Action, Cible, IDENTIFIANT_OCTETS_MAX, Issue, Ligne, MessageId, Regle};

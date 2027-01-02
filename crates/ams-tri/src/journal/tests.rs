@@ -11,7 +11,9 @@ use std::vec::Vec;
 
 use ams_api::{Event, Reader};
 
-use super::{Action, Cible, Issue, Ligne, Regle, ecrire, taille};
+use super::{
+    Action, Cible, IDENTIFIANT_OCTETS_MAX, Issue, Ligne, MessageId, Regle, ecrire, taille,
+};
 
 fn un(valeur: u64) -> NonZeroU64 {
     NonZeroU64::new(valeur).expect("non nul")
@@ -31,7 +33,7 @@ fn ligne<'a>(cible: Cible<'a>, message_id: Option<&'a str>) -> Ligne<'a> {
         quand: 1_798_675_200,
         regle: Regle::nouvelle("r-7", un(3)).expect("identifiant"),
         cible,
-        message_id,
+        message_id: message_id.map(|id| MessageId::nouveau(id).expect("licite")),
         action: Action::Deplacer,
         issue: Issue::Fait,
     }
@@ -153,8 +155,11 @@ impl Alea {
         const ALPHABET: &[char] = &[
             'a', 'f', '0', '9', 'Z', '.', '@', '\n', '\r', '\u{1b}', '"', '\\', 'é', '\u{202e}',
             '\u{200b}', ' ', '%', '{', '}', '\u{0}', '\u{1f}', '\u{7f}', '\u{fffd}', '𝒜',
+            '\u{2028}', '\u{2029}', '\u{85}', '\u{9b}', '\u{2066}', '\u{2069}', '\u{feff}',
         ];
-        let longueur = usize::try_from(self.suivant() % 80).unwrap_or(0).max(1);
+        // Soixante caractères de quatre octets au plus : le nom unique tient
+        // toujours sous la borne.
+        let longueur = usize::try_from(self.suivant() % 60).unwrap_or(0).max(1);
         let taille_alphabet = u64::try_from(ALPHABET.len()).unwrap_or(1);
         (0..longueur)
             .map(|_| {
@@ -164,6 +169,34 @@ impl Alea {
             })
             .collect()
     }
+
+    /// Un `Message-ID` licite : de 1 à 64 octets de `!` à `~`.
+    fn identifiant(&mut self) -> String {
+        let longueur = usize::try_from(self.suivant() % 64).unwrap_or(0).max(1);
+        (0..longueur)
+            .map(|_| {
+                let tire = u8::try_from(self.suivant() % 94).unwrap_or(0);
+                char::from(b'!'.saturating_add(tire))
+            })
+            .collect()
+    }
+}
+
+/// Ce qui ne doit jamais paraître brut dans une ligne : contrôles C0, DEL et
+/// C1, invisibles, contrôles de sens, séparateurs de ligne Unicode.
+fn trompe_l_oeil(caractere: char) -> bool {
+    matches!(
+        caractere,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 /// **QUOI QUE L'EXPÉDITEUR AIT MIS DANS SON `Message-ID`**, et quoi que
@@ -177,7 +210,7 @@ fn aucun_texte_ne_sort_de_son_champ() {
         let id = alea.texte();
         let boite = alea.texte();
         let unique = alea.texte();
-        let message_id = alea.texte();
+        let message_id = alea.identifiant();
         let cible = if tour % 2 == 0 {
             Cible::par_nom_unique(&boite, &unique).expect("non vides")
         } else {
@@ -187,13 +220,23 @@ fn aucun_texte_ne_sort_de_son_champ() {
             quand: alea.suivant(),
             regle: Regle::nouvelle(&id, un(alea.suivant().max(1))).expect("non vide"),
             cible,
-            message_id: (tour % 3 != 0).then_some(message_id.as_str()),
+            message_id: (tour % 3 != 0)
+                .then(|| MessageId::nouveau(&message_id).expect("identifiant licite")),
             action: Action::TOUTES[usize::try_from(tour % 4).unwrap_or(0)],
             issue: Issue::TOUTES[usize::try_from((tour / 4) % 4).unwrap_or(0)],
         };
         let mut place = vec![0_u8; taille(&une)];
         let octets = ecrire(&une, &mut place).expect("la taille suffit");
         assert!(octets.starts_with(br#"{"at":"#));
+        assert!(
+            !octets.contains(&b'\n') && !octets.contains(&b'\r'),
+            "tour {tour}"
+        );
+        let texte = core::str::from_utf8(octets).expect("utf-8");
+        assert!(
+            texte.chars().all(|caractere| !trompe_l_oeil(caractere)),
+            "tour {tour} : {texte}"
+        );
         let chaines = relire(octets);
         let mut attendues: Vec<&str> = vec![&id, &boite];
         if tour % 2 == 0 {
@@ -212,12 +255,14 @@ fn aucun_texte_ne_sort_de_son_champ() {
 #[test]
 fn la_taille_couvre_le_pire_echappement() {
     let pire: String = std::iter::repeat_n('\u{1}', 300).collect();
-    let cible = Cible::par_nom_unique(&pire, &pire).expect("non vides");
+    let pire_unique: String = std::iter::repeat_n('\u{1}', IDENTIFIANT_OCTETS_MAX).collect();
+    let pire_id: String = std::iter::repeat_n('"', IDENTIFIANT_OCTETS_MAX).collect();
+    let cible = Cible::par_nom_unique(&pire, &pire_unique).expect("non vides");
     let une = Ligne {
         quand: u64::MAX,
         regle: Regle::nouvelle(&pire, un(u64::MAX)).expect("non vide"),
         cible,
-        message_id: Some(&pire),
+        message_id: Some(MessageId::nouveau(&pire_id).expect("licite")),
         action: Action::Etiqueter,
         issue: Issue::Suspendu,
     };
@@ -228,4 +273,57 @@ fn la_taille_couvre_le_pire_echappement() {
     let une = Ligne { cible, ..une };
     let mut place = vec![0_u8; taille(&une)];
     assert!(ecrire(&une, &mut place).is_ok());
+}
+
+#[test]
+fn un_message_id_illicite_est_refuse() {
+    let trop_long: String = std::iter::repeat_n('a', IDENTIFIANT_OCTETS_MAX + 1).collect();
+    let au_plus: String = std::iter::repeat_n('a', IDENTIFIANT_OCTETS_MAX).collect();
+    assert_eq!(MessageId::nouveau(""), None);
+    assert_eq!(MessageId::nouveau(&trop_long), None);
+    assert_eq!(
+        MessageId::nouveau(&au_plus).map(|id| id.texte().len()),
+        Some(IDENTIFIANT_OCTETS_MAX)
+    );
+    for illicite in [
+        "a b@x",
+        "a\nb@x",
+        "a\rb@x",
+        "a\u{0}b",
+        "a\u{7f}b",
+        "a\u{85}b",
+        "a\u{202e}b",
+        "é@x",
+        "a\u{200b}b",
+    ] {
+        assert_eq!(MessageId::nouveau(illicite), None, "{illicite:?}");
+    }
+    assert_eq!(
+        MessageId::nouveau("<m1@example.net>").map(|id| id.texte()),
+        Some("<m1@example.net>")
+    );
+}
+
+#[test]
+fn un_nom_unique_trop_long_ne_designe_rien() {
+    let trop_long: String = std::iter::repeat_n('u', IDENTIFIANT_OCTETS_MAX + 1).collect();
+    let au_plus: String = std::iter::repeat_n('u', IDENTIFIANT_OCTETS_MAX).collect();
+    assert_eq!(Cible::par_nom_unique("INBOX", &trop_long), None);
+    assert!(Cible::par_nom_unique("INBOX", &au_plus).is_some());
+}
+
+/// Une boîte au nom trompeur s'écrit échappée, et se relit telle quelle.
+#[test]
+fn un_nom_de_boite_trompeur_est_echappe() {
+    let boite = "Arch\u{202e}ives\u{85}\u{2028}\u{2066}\u{200b}\u{7f}";
+    let cible = Cible::par_nom_unique(boite, "u").expect("cible");
+    let texte = ecrite(&ligne(cible, None));
+    assert!(
+        texte.contains(r#""mailbox":"Arch\u202eives\u0085\u2028\u2066\u200b\u007f""#),
+        "{texte}"
+    );
+    assert_eq!(
+        relire(texte.as_bytes()).get(1).map(String::as_str),
+        Some(boite)
+    );
 }

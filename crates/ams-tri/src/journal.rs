@@ -19,12 +19,23 @@
 //!
 //! Une règle change ; une ligne qui ne citerait que son identifiant se
 //! relirait contre un texte qui n'est plus celui qui a agi. Chaque ligne porte
-//! donc la version de la règle (QRS-14). C'est la version qui dit **qui** l'a
-//! écrite — l'origine et l'appareil sont enregistrés avec elle (QRS-10).
+//! donc la version de la règle (QRS-14). C'est la version qui dira **qui** l'a
+//! écrite : QRS-10 décide que l'origine et l'appareil seront enregistrés avec
+//! elle, dans le magasin des règles — qui n'est pas encore écrit (lot R2).
 //!
-//! **CE QUI N'Y EST PAS** : l'objet, l'expéditeur, le contenu. Le journal dit ce
-//! que le serveur a fait, pas ce que les messages disaient — la règle que tient
-//! déjà le registre de réception.
+//! **CE QUI N'Y EST PAS** : l'objet, l'adresse de l'expéditeur, le contenu. Le
+//! journal dit ce que le serveur a fait, pas ce que les messages disaient — la
+//! règle que tient déjà le registre de réception. **UNE DONNÉE DE L'EXPÉDITEUR
+//! Y EST** : le `Message-ID`, qu'il choisit librement ; c'est pourquoi il
+//! n'entre qu'au travers de [`MessageId`], borné et en ASCII imprimable.
+//!
+//! # CE QU'UN TERMINAL MONTRERAIT
+//!
+//! Un exploitant lit ce journal avec `tail`. Les chaînes y sont écrites par
+//! [`ams_api::Json::string_strict`] : les contrôles C0 et C1, DEL, les
+//! invisibles et les contrôles de sens s'écrivent `\uXXXX`, et une ligne ne
+//! contient ni fin de ligne ni caractère qui change ce que l'œil lit. Le texte
+//! relu est le même.
 //!
 //! La ligne commence par `{"at":`, comme celles du journal d'audit et du
 //! journal des suites, et se lit avec eux par la même machinerie.
@@ -32,6 +43,42 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use ams_api::Json;
+
+/// La longueur au plus d'un `Message-ID` et d'un nom unique Maildir, en octets.
+///
+/// **256** : la borne que le répondeur d'AMS applique déjà au `Message-ID` qu'il
+/// relève (`ams-suites`, `indices.rs`). Un identifiant plus long n'en est pas un
+/// qu'un serveur honnête produit, et il n'a pas à grossir le journal.
+pub const IDENTIFIANT_OCTETS_MAX: usize = 256;
+
+/// Un `Message-ID` tel que le journal l'écrit : non vide, d'au plus
+/// [`IDENTIFIANT_OCTETS_MAX`] octets, en ASCII imprimable sans espace
+/// (`!` à `~`), comme le relève `ams_mime::message_ids`.
+///
+/// **IL EST CHOISI PAR L'EXPÉDITEUR** : ce type est la seule porte par laquelle il
+/// entre dans la ligne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageId<'a>(&'a str);
+
+impl<'a> MessageId<'a> {
+    /// Ce `Message-ID`, s'il en est un que le journal accepte.
+    ///
+    /// `None` s'il est vide, trop long, ou s'il porte un octet hors de `!` à `~`
+    /// (espace, contrôle, UTF-8).
+    #[must_use]
+    pub fn nouveau(id: &'a str) -> Option<Self> {
+        let licite = !id.is_empty()
+            && id.len() <= IDENTIFIANT_OCTETS_MAX
+            && id.bytes().all(|octet| octet.is_ascii_graphic());
+        licite.then_some(Self(id))
+    }
+
+    /// Le texte.
+    #[must_use]
+    pub const fn texte(&self) -> &'a str {
+        self.0
+    }
+}
 
 /// Ce que l'action a fait, ou aurait fait.
 ///
@@ -185,10 +232,11 @@ impl<'a> Cible<'a> {
 
     /// Le message de ce nom unique Maildir, dans cette boîte.
     ///
-    /// `None` si la boîte ou le nom sont vides.
+    /// `None` si la boîte ou le nom sont vides, ou si le nom dépasse
+    /// [`IDENTIFIANT_OCTETS_MAX`].
     #[must_use]
     pub const fn par_nom_unique(boite: &'a str, unique: &'a str) -> Option<Self> {
-        if boite.is_empty() || unique.is_empty() {
+        if boite.is_empty() || unique.is_empty() || unique.len() > IDENTIFIANT_OCTETS_MAX {
             return None;
         }
         Some(Self {
@@ -213,11 +261,11 @@ pub struct Ligne<'a> {
     pub regle: Regle<'a>,
     /// Le message.
     pub cible: Cible<'a>,
-    /// Le `Message-ID` du message, s'il en avait un.
+    /// Le `Message-ID` du message, s'il en avait un que [`MessageId`] accepte.
     ///
-    /// **IL VIENT DE L'EXPÉDITEUR** : il est écrit échappé, comme toute chaîne,
-    /// et ne sert qu'à recouper ; c'est la cible qui désigne le message.
-    pub message_id: Option<&'a str>,
+    /// **IL VIENT DE L'EXPÉDITEUR** : il ne sert qu'à recouper ; c'est la cible
+    /// qui désigne le message.
+    pub message_id: Option<MessageId<'a>>,
     /// L'action.
     pub action: Action,
     /// Son issue.
@@ -240,7 +288,7 @@ pub fn taille(ligne: &Ligne<'_>) -> usize {
         .len()
         .saturating_add(ligne.cible.boite.len())
         .saturating_add(unique)
-        .saturating_add(ligne.message_id.map_or(0, str::len))
+        .saturating_add(ligne.message_id.map_or(0, |id| id.0.len()))
         .saturating_mul(6)
         .saturating_add(256)
 }
@@ -255,9 +303,9 @@ pub fn ecrire<'o>(ligne: &Ligne<'_>, sortie: &'o mut [u8]) -> Result<&'o [u8], a
     let mut json = Json::new(sortie);
     json.begin_object()?;
     json.field_u64("at", ligne.quand)?;
-    json.field_str("rule", ligne.regle.id)?;
+    json.field_str_strict("rule", ligne.regle.id)?;
     json.field_u64("version", ligne.regle.version.get())?;
-    json.field_str("mailbox", ligne.cible.boite)?;
+    json.field_str_strict("mailbox", ligne.cible.boite)?;
     match ligne.cible.message {
         Message::Uid { validite, uid } => {
             json.field_u64("uidValidity", u64::from(validite.get()))?;
@@ -270,12 +318,12 @@ pub fn ecrire<'o>(ligne: &Ligne<'_>, sortie: &'o mut [u8]) -> Result<&'o [u8], a
             json.null()?;
             json.key("uid")?;
             json.null()?;
-            json.field_str("unique", unique)?;
+            json.field_str_strict("unique", unique)?;
         }
     }
     json.key("messageId")?;
     match ligne.message_id {
-        Some(id) => json.string(id)?,
+        Some(id) => json.string_strict(id.0)?,
         None => json.null()?,
     }
     json.field_str("action", ligne.action.nom())?;
