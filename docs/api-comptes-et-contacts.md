@@ -17,6 +17,45 @@ d'abord de l'API, l'en-tête n'étant que le repli des clients IMAP ordinaires
 
 ## 1. Le compte administrateur
 
+> **Note datée du 2027-01-02 — voir [ADR-282 d'Air](https://github.com/air-desktop-project/air/blob/main/docs/adrs/ADR-282-administration-a-distance-d-ams-fr.md).** Ce § 1 dit
+> les décisions D5, D7 et D8 du 2026-12-21 telles qu'elles étaient ce jour-là ;
+> le texte en est gardé pour la trace. ADR-282 (accepté le 2027-01-01, questions
+> QAA-1 à QAA-20 ratifiées par le BDFL) les **amende** :
+>
+> - **l'administrateur n'est plus un compte** (QAA-2) : c'est une **identité à
+>   part**, inscrite au fichier des administrateurs, tenue par une **clef
+>   d'administrateur** P-256 dédiée, distincte de toute clef d'appareil de
+>   courrier, avec un lien facultatif vers un compte pour les alertes. Le rôle
+>   porté par le compte (§ 1.2 point 1) et l'appareil de courrier désigné (§ 1.2
+>   point 3) sont écartés. « Compte administrateur », dans ce document, se lit
+>   désormais « identité d'administrateur ». La **première** inscription reste
+>   sur la machine seule (ADR-282 D2) ;
+> - **l'élévation** `POST /v1/sessions/admin` (§ 1.2 point 4) cède la place à
+>   une session d'administration de 15 minutes non prolongeable, **liée à la
+>   clef** et ouverte sous biométrie (ADR-282 D3, QAA-5, QAA-6 ; routes proposées
+>   au § 2.1 de l'ADR) ;
+> - **la confirmation des écritures** (§ 1.2 point 10) : chaque écriture reste
+>   confirmée, mais sans nouvelle biométrie (QAA-9) ; seuls les **gestes graves**
+>   d'une liste fermée (QAA-8) demandent une présence neuve signée (D4) ;
+> - **la suppression d'un compte** (§ 1.3, D8) n'est plus réservée à la machine :
+>   à distance, elle **suspend** la boîte et programme la purge à 7 jours,
+>   annulable ; la purge immédiate reste à la machine seule (QAA-10) ;
+> - **le secours** : un autre administrateur, ou une autre clef du même
+>   administrateur, peut révoquer et réinviter à distance (QAA-13) ; le jeton de
+>   l'outil local demeure, mais rejoint le registre des sessions et le journal
+>   d'administration sous l'acteur `machine` (QAA-14) ;
+> - **le journal d'administration** (§ 1.2 point 8) reçoit une entrée par
+>   requête, lecture comprise ; un geste dont l'entrée ne s'écrit pas n'est pas
+>   exécuté (ADR-282 D6) ; les adresses permises sont tenues **par
+>   administrateur** (D7 de l'ADR).
+>
+> La liste du § 1.4 reste la liste des textes à réécrire ; la PR qui les
+> réécrit n'est plus celle de l'étape 26, périmée (voir
+> [`analyse-a-la-reception.md`](analyse-a-la-reception.md) § 10), et ADR-282 ne
+> la nomme pas : point ouvert. Rien de ce qui précède n'est écrit dans le code
+> de `main` au 2027-01-02 ; le jeton v2 (S0) est codé sur une branche, non
+> fusionné.
+
 ### 1.1 La règle écrite, et où elle est tenue
 
 - [`contraintes.md:12672-12675`](contraintes.md#ladministration-par-lapi-et-le-jeton-qui-louvre) :
