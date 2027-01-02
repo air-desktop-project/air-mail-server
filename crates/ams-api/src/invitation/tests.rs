@@ -70,6 +70,7 @@ fn un_jeton_ne_passe_pas_pour_une_invitation() {
             scope: Scope::one(Area::Mail, Rights::Read),
             expiry: DANS_UNE_HEURE,
             nonce: 42,
+            holder: crate::token::Holder::Absent,
         },
         MAINTENANT,
         &mut place,

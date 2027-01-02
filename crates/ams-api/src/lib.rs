@@ -99,9 +99,10 @@ pub use refus::{
 pub use route::{ALLOW_OCTETS_MAX, Resolved, Resource, resolve};
 pub use scope::{Area, Rights, Scope};
 pub use token::{
-    ENCODED_OCTETS_MAX, KEY_OCTETS_MIN, Key, KeyProblem, LIFETIME_MAX_US, LOGIN_OCTETS_MAX,
-    MAC_OCTETS, TOKEN_OCTETS_MAX, Token, VERSION as TOKEN_VERSION, authorize, bearer, issue,
-    key_from_hex, verify,
+    ADMIN_KEY_OCTETS, DEVICE_OCTETS_MAX as TOKEN_DEVICE_OCTETS_MAX, ENCODED_OCTETS_MAX, Holder,
+    KEY_OCTETS_MIN, Key, KeyProblem, LIFETIME_MAX_US, LOGIN_OCTETS_MAX, MAC_OCTETS,
+    TOKEN_OCTETS_MAX, Token, VERSION as TOKEN_VERSION, VERSION_V2 as TOKEN_VERSION_V2, authorize,
+    bearer, issue, issue_v2, key_from_hex, verify,
 };
 // **LES NOMS SONT PRÉFIXÉS, ET CE N'EST PAS DE LA COQUETTERIE** : `issue` et
 // `verify` existent des deux côtés, et importer les deux sans les distinguer

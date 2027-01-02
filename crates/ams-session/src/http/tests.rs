@@ -42,6 +42,7 @@ fn jeton(login: &str, scope: Scope) -> String {
             scope,
             expiry: MAINTENANT + HEURE,
             nonce: IDENTIFIANT,
+            holder: ams_api::Holder::Absent,
         },
         MAINTENANT,
         &mut place,
@@ -217,6 +218,80 @@ fn une_portee_insuffisante_repond_comme_une_absence() {
     let absent = session.request(&tete, &[], MAINTENANT, &mut autre);
     assert_eq!(absent.status(), tour.status());
     assert_eq!(texte(absent.body()), texte(tour.body()));
+}
+
+/// Un jeton v2 scellé pour ce compte, cette portée et ce porteur.
+fn jeton_v2(login: &str, scope: Scope, holder: ams_api::Holder<'_>) -> String {
+    let mut place = [0_u8; ams_api::ENCODED_OCTETS_MAX];
+    let ecrit = ams_api::issue_v2(
+        &Key::new(CLEF).expect("trente-deux octets"),
+        &Token {
+            login,
+            scope,
+            expiry: MAINTENANT + HEURE,
+            nonce: IDENTIFIANT,
+            holder,
+        },
+        MAINTENANT,
+        &mut place,
+    )
+    .expect("émissible");
+    let mut valeur = String::from("Bearer ");
+    valeur.push_str(ecrit);
+    valeur
+}
+
+/// **UN JETON TENU PAR UNE CLEF D'ADMINISTRATEUR SE REFUSE, TANT QU'AUCUNE
+/// SESSION NE LE SUIT** (ADR-282 S0).
+///
+/// Un jeton d'administration n'est pas confronté au registre des sessions :
+/// l'admettre maintenant, ce serait ouvrir l'administration sans session ni
+/// journal. Il est refusé comme un jeton faux.
+#[test]
+fn une_clef_d_administrateur_n_ouvre_rien_avant_sa_session() {
+    let empreinte = [0x5a_u8; ams_api::ADMIN_KEY_OCTETS];
+    let porte = jeton_v2(
+        "thierry",
+        Scope::one(Area::Admin, Rights::Write),
+        ams_api::Holder::AdminKey(&empreinte),
+    );
+    let champs = requete(b"GET", b"/v1/accounts", porte.as_bytes());
+    let tete = entete(&champs);
+    let mut place = [0_u8; PLACE];
+    let session = une_session();
+    let tour = session.request(&tete, &[], MAINTENANT, &mut place);
+    assert_eq!(tour.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(tour.raison(), Some(ams_api::Reason::BadToken));
+
+    // Le même droit, par le jeton v1 de l'outil local, passe toujours : ce
+    // refus ne touche que la clef.
+    let porte = jeton("thierry", Scope::one(Area::Admin, Rights::Write));
+    let champs = requete(b"GET", b"/v1/accounts", porte.as_bytes());
+    let tete = entete(&champs);
+    let mut place = [0_u8; PLACE];
+    let session = une_session();
+    let tour = session.request(&tete, &[], MAINTENANT, &mut place);
+    assert_eq!(tour.status(), StatusCode::OK);
+}
+
+/// **LES DEUX VERSIONS SE VÉRIFIENT PENDANT LA TRANSITION** (étape 25) : un
+/// jeton v2 d'appareil ou sans porteur ouvre ce que sa portée ouvre, et passe
+/// ensuite par le registre des sessions comme un v1.
+#[test]
+fn un_jeton_v2_d_appareil_ou_sans_porteur_se_sert() {
+    for holder in [ams_api::Holder::Absent, ams_api::Holder::Device("a1b2")] {
+        let porte = jeton_v2("marc", Scope::one(Area::Mail, Rights::Read), holder);
+        let champs = requete(b"GET", b"/v1/mailboxes", porte.as_bytes());
+        let tete = entete(&champs);
+        let mut place = [0_u8; PLACE];
+        let session = une_session();
+        let tour = session.request(&tete, &[], MAINTENANT, &mut place);
+        assert_eq!(tour.status(), StatusCode::OK, "{holder:?}");
+        let (resource, _, account, nonce, _) = en_ressource(tour.next()).expect("on sert");
+        assert_eq!(resource, Resource::Mailboxes);
+        assert_eq!(account, "marc");
+        assert_eq!(nonce, IDENTIFIANT);
+    }
 }
 
 /// **LA LECTURE NE DONNE PAS L'ÉCRITURE.**
@@ -1104,6 +1179,7 @@ fn un_jeton_ne_s_enrole_pas() {
             scope: Scope::one(Area::Mail, Rights::Read),
             expiry: MAINTENANT + HEURE,
             nonce: 7,
+            holder: ams_api::Holder::Absent,
         },
         MAINTENANT,
         &mut ecrit,

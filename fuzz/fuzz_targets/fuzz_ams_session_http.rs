@@ -150,6 +150,7 @@ fuzz_target!(|entree: Entree| {
                 scope: portee,
                 expiry,
                 nonce: 3,
+                holder: ams_api::Holder::Absent,
             },
             maintenant,
             &mut ecrit,

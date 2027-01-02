@@ -51,6 +51,7 @@ fn jeton_total() -> String {
             scope,
             expiry: MAINTENANT + HEURE,
             nonce: 7,
+            holder: ams_api::Holder::Absent,
         },
         MAINTENANT,
         &mut place,

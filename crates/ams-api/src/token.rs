@@ -13,9 +13,29 @@
 //! vérification, et la confusion `RS256` → `HS256`, qui fait vérifier une
 //! signature avec la clé publique prise pour un secret partagé.
 //!
-//! **Ce jeton n'a pas de champ d'algorithme.** Sa version en fixe un seul, et il
-//! n'y a qu'une version. Il n'existe donc rien à négocier, et par conséquent
-//! rien à confondre.
+//! **Ce jeton n'a pas de champ d'algorithme.** Sa version en fixe un seul — le
+//! même pour les deux versions qui existent, HMAC-SHA-256. Il n'existe donc rien
+//! à négocier, et par conséquent rien à confondre.
+//!
+//! # DEUX VERSIONS, LE TEMPS D'UNE BASCULE (ADR-282 S0, étape 25)
+//!
+//! La version 1 porte le compte, la portée sur huit bits, l'expiration et
+//! l'identifiant. Les huit bits sont pris, et elle ne dit pas QUI tient le
+//! jeton. La version 2 ajoute les deux, **en une seule bascule** :
+//!
+//! - **le porteur** ([`Holder`]) : aucun, un appareil du compte, ou une clef
+//!   d'administrateur (son empreinte de 32 octets) ;
+//! - **la portée sur trente-deux bits**, dont seuls les huit premiers ont un
+//!   sens aujourd'hui. Les vingt-quatre autres sont RÉSERVÉS, et un jeton qui en
+//!   pose un se refuse, même scellé : un domaine qui n'existe pas encore ne
+//!   s'ouvre pas par avance. Leur donner un sens plus tard ne demandera pas de
+//!   troisième version — c'est tout l'objet de les réserver ici.
+//!
+//! Les deux se vérifient pendant la transition ; la première sera retirée à une
+//! date que rien ne fixe encore. **Au 2027-01-02, rien n'émet de version 2** :
+//! ni le serveur, ni l'outil local. Elle existe pour que S1 et S2 aient un
+//! format sur lequel s'appuyer, et elle est refusée au seuil de l'API tant
+//! qu'une session d'administration n'existe pas (voir `ams-session`).
 //!
 //! # ET IL SE VÉRIFIE AVANT DE SE LIRE
 //!
@@ -31,14 +51,34 @@
 
 use crate::base64url;
 use crate::error::{Error, Reason};
-use crate::scope::Scope;
+use crate::scope::{Area, Rights, Scope};
 use ams_sasl::{egales, hmac_sha256};
 
-/// La seule version de jeton qui existe.
+/// La première version du jeton, celle que tout émetteur écrit aujourd'hui.
 ///
 /// **ELLE FIXE L'ALGORITHME**, et c'est tout son objet : une version, un
 /// algorithme, et rien à négocier.
 pub const VERSION: u8 = 0x01;
+
+/// La deuxième version : le porteur, et trente-deux bits de portée.
+///
+/// **`0x04`, ET NON `0x02`** : le jeton, l'invitation (`0x02`) et le défi
+/// (`0x03`) sont scellés par la MÊME clé. Seul leur premier octet les sépare —
+/// réutiliser un numéro ferait lire une invitation comme un jeton.
+pub const VERSION_V2: u8 = 0x04;
+
+/// La taille de l'empreinte d'une clef d'administrateur dans un jeton.
+///
+/// Trente-deux octets, la taille d'un SHA-256. **Ce module ne la calcule pas** :
+/// il la porte. Ce qu'elle condense est fixé par l'incrément qui inscrit les
+/// clefs (ADR-282 S1, S2).
+pub const ADMIN_KEY_OCTETS: usize = 32;
+
+/// Ce qu'un identifiant d'appareil peut faire de long dans un jeton.
+///
+/// La borne du défi et du magasin d'appareils : un identifiant qu'un défi porte
+/// doit tenir dans le jeton qui le suit.
+pub const DEVICE_OCTETS_MAX: usize = crate::challenge::ID_OCTETS_MAX;
 
 pub use ams_sasl::MAC_OCTETS;
 
@@ -64,8 +104,31 @@ pub const LIFETIME_MAX_US: u64 = 12 * 3_600 * 1_000_000;
 /// Version, portées, expiration, identifiant, longueur du nom.
 const ENTETE_OCTETS: usize = 1 + 1 + 8 + 8 + 1;
 
-/// Le plus grand jeton binaire possible.
-pub const TOKEN_OCTETS_MAX: usize = ENTETE_OCTETS + LOGIN_OCTETS_MAX + MAC_OCTETS;
+/// Ce que la partie en clair d'un jeton v2 occupe, sans les noms.
+///
+/// Version, portées (quatre octets), expiration, identifiant, sorte de
+/// porteur, longueur du nom, longueur du porteur.
+const ENTETE_V2_OCTETS: usize = 1 + 4 + 8 + 8 + 1 + 1 + 1;
+
+/// Le plus long porteur : l'identifiant d'appareil le plus long, ou l'empreinte.
+const HOLDER_OCTETS_MAX: usize = if DEVICE_OCTETS_MAX > ADMIN_KEY_OCTETS {
+    DEVICE_OCTETS_MAX
+} else {
+    ADMIN_KEY_OCTETS
+};
+
+/// Le plus grand jeton v2 possible.
+const TOKEN_V2_OCTETS_MAX: usize =
+    ENTETE_V2_OCTETS + LOGIN_OCTETS_MAX + HOLDER_OCTETS_MAX + MAC_OCTETS;
+
+/// Le plus grand jeton binaire possible, toutes versions confondues.
+pub const TOKEN_OCTETS_MAX: usize = TOKEN_V2_OCTETS_MAX;
+
+// La version 2 est la plus grande : sinon `TOKEN_OCTETS_MAX` mentirait.
+const _: () = assert!(TOKEN_V2_OCTETS_MAX > ENTETE_OCTETS + LOGIN_OCTETS_MAX + MAC_OCTETS);
+
+/// Les bits de portée qu'un jeton v2 peut poser : les huit que [`Scope`] connaît.
+const PORTEES_CONNUES: u32 = 0xff;
 
 /// Ce que le même jeton occupe une fois écrit.
 pub const ENCODED_OCTETS_MAX: usize = base64url::encoded_len(TOKEN_OCTETS_MAX);
@@ -117,6 +180,67 @@ impl Key {
     }
 }
 
+/// Qui tient un jeton — ce que la version 2 ajoute.
+///
+/// # UNE LISTE FERMÉE
+///
+/// Trois cas, et aucun « autre » : un porteur qu'on ne sait pas nommer ne se
+/// scelle pas, et un octet de sorte inconnu se refuse à la lecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder<'o> {
+    /// Personne de désigné : un jeton ouvert par mot de passe, ou un jeton v1.
+    Absent,
+    /// Un appareil du compte, par son identifiant (ADR-282 S0, étape 25).
+    Device(&'o str),
+    /// Une clef d'administrateur, par son empreinte (ADR-282 D1, D3).
+    AdminKey(&'o [u8; ADMIN_KEY_OCTETS]),
+}
+
+impl Holder<'_> {
+    /// L'octet qui dit la sorte de porteur dans un jeton v2.
+    const fn sorte(&self) -> u8 {
+        match self {
+            Self::Absent => 0,
+            Self::Device(_) => 1,
+            Self::AdminKey(_) => 2,
+        }
+    }
+
+    /// Les octets qui désignent ce porteur.
+    fn octets(&self) -> &[u8] {
+        match self {
+            Self::Absent => &[],
+            Self::Device(id) => id.as_bytes(),
+            Self::AdminKey(empreinte) => &empreinte[..],
+        }
+    }
+}
+
+/// Cette portée convient-elle à ce porteur ?
+///
+/// # DEUX RÈGLES, TIRÉES DES DÉCISIONS ET NON INVENTÉES ICI
+///
+/// 1. **L'administration n'est ouverte qu'à une clef d'administrateur.** Étape
+///    25 d'`analyse-a-la-reception.md` : « un v2 sans appareil pour une portée
+///    admin → refusé » ; QAA-2 d'ADR-282 : l'administrateur est une identité à
+///    part, tenue par une clef dédiée, et non un appareil de courrier.
+/// 2. **Une clef d'administrateur n'ouvre ni le courrier ni la soumission**
+///    (ADR-282 D3) : elle administre, elle ne lit pas le courrier.
+///
+/// Le jeton de l'outil local (QAA-14) reste donc en version 1 : aucune sorte de
+/// porteur ne le nomme encore (question QAD-8).
+///
+/// **LES DEUX BITS DE CHAQUE DOMAINE SONT REGARDÉS**, et non le seul bit de
+/// lecture : une portée lue d'un jeton peut porter l'écriture sans la lecture.
+fn coherent(scope: Scope, holder: &Holder<'_>) -> bool {
+    let touche = |area| scope.allows(area, Rights::Read) || scope.allows(area, Rights::Write);
+    let administre = touche(Area::Admin);
+    match holder {
+        Holder::AdminKey(_) => !touche(Area::Mail) && !touche(Area::Submit),
+        Holder::Absent | Holder::Device(_) => !administre,
+    }
+}
+
 /// Ce qu'un jeton dit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token<'o> {
@@ -132,6 +256,8 @@ pub struct Token<'o> {
     /// jetons du même compte avec la même expiration seraient identiques, et
     /// l'on ne saurait pas lequel refuser.
     pub nonce: u64,
+    /// Qui le tient. Toujours [`Holder::Absent`] pour un jeton v1.
+    pub holder: Holder<'o>,
 }
 
 /// Écrit un jeton scellé, en base64url.
@@ -203,9 +329,10 @@ pub fn key_from_hex(texte: &str) -> Result<Key, KeyProblem> {
 ///
 /// # Errors
 ///
-/// [`Reason::BadToken`] pour un nom de compte vide ou trop long, ou une
-/// expiration qui dépasse [`LIFETIME_MAX_US`] ; [`Reason::BufferTooSmall`] si
-/// `sortie` ne suffit pas.
+/// [`Reason::BadToken`] pour un nom de compte vide ou trop long, une
+/// expiration qui dépasse [`LIFETIME_MAX_US`], ou un porteur désigné — **la
+/// version 1 ne sait pas l'écrire**, et le taire rendrait un jeton qui ne dit
+/// plus qui le tient ; [`Reason::BufferTooSmall`] si `sortie` ne suffit pas.
 pub fn issue<'o>(
     key: &Key,
     token: &Token<'_>,
@@ -214,6 +341,9 @@ pub fn issue<'o>(
 ) -> Result<&'o str, Error> {
     let login = token.login.as_bytes();
     if login.is_empty() || login.len() > LOGIN_OCTETS_MAX {
+        return Err(Error::new(Reason::BadToken));
+    }
+    if token.holder != Holder::Absent {
         return Err(Error::new(Reason::BadToken));
     }
     // **UNE VIE PLUS LONGUE QUE LA BORNE SE REFUSE À L'ÉMISSION.** La vérifier
@@ -265,6 +395,85 @@ fn ecrire_le_clair(place: &mut [u8], token: &Token<'_>, login: &[u8]) {
     }
 }
 
+/// Écrit un jeton v2 scellé, en base64url.
+///
+/// # Errors
+///
+/// [`Reason::BadToken`] pour un nom de compte vide ou trop long, une expiration
+/// qui dépasse [`LIFETIME_MAX_US`], un identifiant d'appareil vide ou plus long
+/// que [`DEVICE_OCTETS_MAX`], ou une portée qui ne convient pas au porteur
+/// (voir [`Holder`]) ; [`Reason::BufferTooSmall`] si `sortie` ne suffit pas.
+pub fn issue_v2<'o>(
+    key: &Key,
+    token: &Token<'_>,
+    maintenant: u64,
+    sortie: &'o mut [u8],
+) -> Result<&'o str, Error> {
+    let mauvais = Error::new(Reason::BadToken);
+    let login = token.login.as_bytes();
+    if login.is_empty() || login.len() > LOGIN_OCTETS_MAX {
+        return Err(mauvais);
+    }
+    if token.expiry > maintenant.saturating_add(LIFETIME_MAX_US) {
+        return Err(mauvais);
+    }
+    let porteur = token.holder.octets();
+    if let Holder::Device(_) = token.holder
+        && (porteur.is_empty() || porteur.len() > DEVICE_OCTETS_MAX)
+    {
+        return Err(mauvais);
+    }
+    // **LA RÈGLE SE TIENT À L'ÉMISSION COMME À LA LECTURE** : un jeton qu'on
+    // refuserait ensuite ne doit pas sortir d'ici.
+    if !coherent(token.scope, &token.holder) {
+        return Err(mauvais);
+    }
+
+    let mut brut = [0_u8; TOKEN_V2_OCTETS_MAX];
+    // Le nom et le porteur tiennent sous leurs bornes : le total tient sous
+    // celle du jeton, et la découpe est bornée par construction.
+    let longueur = ENTETE_V2_OCTETS
+        .saturating_add(login.len())
+        .saturating_add(porteur.len())
+        .saturating_add(MAC_OCTETS);
+    let (place, _) = brut.split_at_mut(longueur);
+    ecrire_le_clair_v2(place, token, login, porteur);
+
+    let (clair, sceau) = place.split_at_mut(longueur.saturating_sub(MAC_OCTETS));
+    let calcule = hmac_sha256(&key.octets, clair);
+    for (ou, lu) in sceau.iter_mut().zip(calcule.iter()) {
+        *ou = *lu;
+    }
+    let ecrit = base64url::encode(place, sortie)?;
+    // De l'ASCII par construction, comme pour la version 1.
+    Ok(core::str::from_utf8(ecrit).unwrap_or_default())
+}
+
+/// Écrit la partie en clair d'un jeton v2.
+fn ecrire_le_clair_v2(place: &mut [u8], token: &Token<'_>, login: &[u8], porteur: &[u8]) {
+    let portees = u32::from(token.scope.bits()).to_be_bytes();
+    let expiration = token.expiry.to_be_bytes();
+    let identifiant = token.nonce.to_be_bytes();
+    let tete = [VERSION_V2];
+    // Les deux longueurs sont bornées par l'appelant, sous 256.
+    let queue = [
+        token.holder.sorte(),
+        u8::try_from(login.len()).unwrap_or(0),
+        u8::try_from(porteur.len()).unwrap_or(0),
+    ];
+    let tout = tete
+        .iter()
+        .chain(&portees)
+        .chain(&expiration)
+        .chain(&identifiant)
+        .chain(&queue)
+        .chain(login)
+        .chain(porteur);
+    for (ou, lu) in place.iter_mut().zip(tout) {
+        *ou = *lu;
+    }
+}
+
 /// Vérifie un jeton, et rend ce qu'il dit.
 ///
 /// `sortie` reçoit le jeton décodé, et le nom de compte rendu y pointe.
@@ -309,8 +518,12 @@ pub fn verify<'o>(
     // 3. Le sceau, à temps constant — et AVANT de croire quoi que ce soit.
     verifier_le_sceau(key, clair, sceau)?;
 
-    // 4. Maintenant, et seulement maintenant, on lit.
-    lire_le_clair(clair, maintenant)
+    // 4. Maintenant, et seulement maintenant, on lit — selon la version que
+    // le sceau vient d'authentifier.
+    match clair.first() {
+        Some(&VERSION_V2) => lire_le_clair_v2(clair, maintenant),
+        _ => lire_le_clair(clair, maintenant),
+    }
 }
 
 /// Interprète la partie en clair d'un jeton dont le sceau est vérifié.
@@ -346,6 +559,61 @@ fn lire_le_clair(clair: &[u8], maintenant: u64) -> Result<Token<'_>, Error> {
         scope,
         expiry,
         nonce,
+        holder: Holder::Absent,
+    })
+}
+
+/// Interprète la partie en clair d'un jeton v2 dont le sceau est vérifié.
+///
+/// **TOUT CE QUI EST SCELLÉ N'EST PAS ADMIS** : le sceau dit que nous l'avons
+/// écrit, pas que nous aurions dû. Un bit de portée réservé, une sorte de
+/// porteur inconnue, une longueur qui ment ou une portée qui ne convient pas au
+/// porteur se refusent ici comme à l'émission.
+fn lire_le_clair_v2(clair: &[u8], maintenant: u64) -> Result<Token<'_>, Error> {
+    let mauvais = Error::new(Reason::BadToken);
+    let (entete, noms) = clair.split_at_checked(ENTETE_V2_OCTETS).ok_or(mauvais)?;
+    let portees = lire_huit(entete.get(1..5).unwrap_or_default());
+    let expiry = lire_huit(entete.get(5..13).unwrap_or_default());
+    let nonce = lire_huit(entete.get(13..21).unwrap_or_default());
+    let sorte = entete.get(21).copied().unwrap_or(u8::MAX);
+    let taille_du_login = usize::from(entete.get(22).copied().unwrap_or(0));
+    let taille_du_porteur = usize::from(entete.get(23).copied().unwrap_or(0));
+
+    if portees & !u64::from(PORTEES_CONNUES) != 0 {
+        return Err(mauvais);
+    }
+    // Sous 0xff par la garde précédente : la conversion ne peut pas échouer.
+    let scope = Scope::from_bits(u8::try_from(portees).unwrap_or(0));
+
+    if taille_du_login.saturating_add(taille_du_porteur) != noms.len() {
+        return Err(mauvais);
+    }
+    let (login, porteur) = noms.split_at(taille_du_login);
+    if login.is_empty() {
+        return Err(mauvais);
+    }
+    let login = core::str::from_utf8(login).map_err(|_| mauvais)?;
+    let holder = match sorte {
+        0 if porteur.is_empty() => Holder::Absent,
+        1 if !porteur.is_empty() && porteur.len() <= DEVICE_OCTETS_MAX => {
+            Holder::Device(core::str::from_utf8(porteur).map_err(|_| mauvais)?)
+        }
+        2 => Holder::AdminKey(porteur.try_into().map_err(|_| mauvais)?),
+        _ => return Err(mauvais),
+    };
+    if !coherent(scope, &holder) {
+        return Err(mauvais);
+    }
+
+    if maintenant >= expiry {
+        return Err(Error::new(Reason::TokenExpired));
+    }
+    Ok(Token {
+        login,
+        scope,
+        expiry,
+        nonce,
+        holder,
     })
 }
 

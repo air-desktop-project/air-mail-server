@@ -46,8 +46,8 @@
 //! inexprimable, et pas seulement refusée par l'encodeur.
 
 use ams_api::{
-    Error as ApiError, JSON_MEDIA_TYPE, Json, Key, PROBLEM_MEDIA_TYPE, Query, Reason, Resource,
-    Scope, Token, authorize, bearer, parse_query, problem, resolve, split_query, verify,
+    Error as ApiError, Holder, JSON_MEDIA_TYPE, Json, Key, PROBLEM_MEDIA_TYPE, Query, Reason,
+    Resource, Scope, Token, authorize, bearer, parse_query, problem, resolve, split_query, verify,
     verify_invitation,
 };
 use ams_proto_http::{Method, RequestHead, StatusCode};
@@ -1024,7 +1024,19 @@ impl Http {
             .field(b"authorization")
             .ok_or(Reason::BadToken)
             .and_then(|valeur| bearer(valeur).map_err(ApiError::reason))?;
-        verify(&self.clef, porte, maintenant, place).map_err(ApiError::reason)
+        let jeton = verify(&self.clef, porte, maintenant, place).map_err(ApiError::reason)?;
+        // **UNE CLEF D'ADMINISTRATEUR N'A PAS ENCORE DE SESSION** (ADR-282 S0).
+        // Un jeton d'administration n'est pas confronté au registre des
+        // sessions — c'est le régime du jeton de l'outil local. Un jeton v2 tenu
+        // par une clef d'administrateur prendrait ce même chemin, sans session
+        // à consulter ni journal d'administration pour le tracer. Il se refuse
+        // donc ici, comme un jeton faux, jusqu'à l'incrément qui lui donne son
+        // registre et son journal (S2). Rien ne l'émet aujourd'hui : ce refus
+        // garde la porte contre l'émetteur qui viendrait trop tôt.
+        match jeton.holder {
+            Holder::AdminKey(_) => Err(Reason::BadToken),
+            Holder::Absent | Holder::Device(_) => Ok(jeton),
+        }
     }
 
     /// Écrit le jeton d'un échange réussi, ou le refus.
@@ -1055,6 +1067,7 @@ impl Http {
             scope,
             expiry: maintenant.saturating_add(self.duree),
             nonce: identifiant,
+            holder: ams_api::Holder::Absent,
         };
         let mut place = [0_u8; ams_api::ENCODED_OCTETS_MAX];
         // **LA SEULE FAÇON D'ÉCHOUER ICI EST UN NOM DE COMPTE IMPOSSIBLE** —

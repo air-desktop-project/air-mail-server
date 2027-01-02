@@ -33,6 +33,11 @@
 //!    reconnaître ce qu'elle a révoqué.
 //! 7. **UN JETON EXPIRÉ NE SE VÉRIFIE JAMAIS**, quelle que soit l'heure qu'on
 //!    présente.
+//! 8. **LA VERSION 2 FAIT L'ALLER-RETOUR, PORTEUR COMPRIS** (ADR-282 S0), et son
+//!    émetteur ne refuse que ce qu'il annonce : nom, vie, identifiant
+//!    d'appareil, et les deux règles du porteur — l'administration à la seule
+//!    clef d'administrateur, et jamais le courrier ni la soumission à celle-ci.
+//!    Ce qu'il accepte se relit à l'identique ; un octet changé le fait refuser.
 
 #![no_main]
 
@@ -40,8 +45,9 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
 use ams_api::{
-    Area, ENCODED_OCTETS_MAX, Key, LIFETIME_MAX_US, LOGIN_OCTETS_MAX, Reason, Rights, Scope,
-    TOKEN_OCTETS_MAX, Token, authorize, bearer, issue, verify,
+    ADMIN_KEY_OCTETS, Area, ENCODED_OCTETS_MAX, Holder, Key, LIFETIME_MAX_US, LOGIN_OCTETS_MAX,
+    Reason, Rights, Scope, TOKEN_DEVICE_OCTETS_MAX, TOKEN_OCTETS_MAX, Token, authorize, bearer,
+    issue, issue_v2, verify,
 };
 
 /// Ce qu'on soumet.
@@ -66,6 +72,10 @@ struct Entree<'a> {
     abime: u16,
     /// Une valeur de champ `Authorization`.
     entete: &'a [u8],
+    /// La sorte de porteur d'un jeton v2, et de quoi le nommer.
+    sorte: u8,
+    appareil: &'a str,
+    empreinte: [u8; ADMIN_KEY_OCTETS],
 }
 
 fuzz_target!(|entree: Entree| {
@@ -92,11 +102,16 @@ fuzz_target!(|entree: Entree| {
 
     // On émet un jeton, si les champs le permettent.
     let expiry = entree.maintenant.saturating_add(u64::from(entree.vie));
+
+    // PROPRIÉTÉ 8 : la version 2.
+    version_2(&entree, &clef, expiry);
+
     let attendu = Token {
         login: entree.login,
         scope: Scope::from_bits(entree.bits),
         expiry,
         nonce: entree.nonce,
+        holder: Holder::Absent,
     };
     let mut ecrit = [0_u8; ENCODED_OCTETS_MAX];
     let Ok(jeton) = issue(&clef, &attendu, entree.maintenant, &mut ecrit) else {
@@ -213,3 +228,68 @@ fuzz_target!(|entree: Entree| {
         "notre propre en-tête ne se relit pas"
     );
 });
+
+/// La propriété 8 : l'aller-retour d'un jeton v2, et ce que l'émetteur refuse.
+fn version_2(entree: &Entree<'_>, clef: &Key, expiry: u64) {
+    let holder = match entree.sorte % 3 {
+        0 => Holder::Absent,
+        1 => Holder::Device(entree.appareil),
+        _ => Holder::AdminKey(&entree.empreinte),
+    };
+    let attendu = Token {
+        login: entree.login,
+        scope: Scope::from_bits(entree.bits),
+        expiry,
+        nonce: entree.nonce,
+        holder,
+    };
+    // Les deux règles du porteur, réécrites ici à partir des bits : l'écrire
+    // une seconde fois, autrement, est ce qui permet de voir que la première
+    // se trompe.
+    let administre = entree.bits & 0b0000_1100 != 0;
+    let courrier = entree.bits & 0b0011_0011 != 0;
+    let incoherent = match holder {
+        Holder::AdminKey(_) => courrier,
+        Holder::Absent | Holder::Device(_) => administre,
+    };
+    let appareil_impossible = matches!(holder, Holder::Device(id)
+        if id.is_empty() || id.len() > TOKEN_DEVICE_OCTETS_MAX);
+
+    let mut ecrit = [0_u8; ENCODED_OCTETS_MAX];
+    let Ok(jeton) = issue_v2(clef, &attendu, entree.maintenant, &mut ecrit) else {
+        assert!(
+            entree.login.is_empty()
+                || entree.login.len() > LOGIN_OCTETS_MAX
+                || expiry > entree.maintenant.saturating_add(LIFETIME_MAX_US)
+                || appareil_impossible
+                || incoherent,
+            "l'émission v2 a refusé un jeton licite : {attendu:?}"
+        );
+        return;
+    };
+    assert!(
+        !incoherent,
+        "un porteur incohérent a été scellé : {attendu:?}"
+    );
+    let jeton = jeton.as_bytes().to_vec();
+
+    let mut place = [0_u8; TOKEN_OCTETS_MAX];
+    match verify(clef, &jeton, entree.maintenant, &mut place) {
+        Ok(lu) => assert_eq!(lu, attendu, "un aller-retour v2 a changé le jeton"),
+        Err(faute) => assert_eq!(faute.reason(), Reason::TokenExpired),
+    }
+
+    if !jeton.is_empty() {
+        let rang = usize::from(entree.abime) % jeton.len();
+        let mut abime = jeton.clone();
+        abime[rang] = match abime[rang] {
+            b'A' => b'B',
+            _ => b'A',
+        };
+        let mut place = [0_u8; TOKEN_OCTETS_MAX];
+        assert!(
+            verify(clef, &abime, entree.maintenant, &mut place).is_err(),
+            "l'octet {rang} d'un jeton v2 a été changé et il passe encore"
+        );
+    }
+}
