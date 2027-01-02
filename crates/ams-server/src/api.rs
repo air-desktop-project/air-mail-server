@@ -39,6 +39,11 @@
 use std::sync::Arc;
 
 use ams_api::{JSON_MEDIA_TYPE, Resource, Scope};
+
+// **UN IDENTIFIANT D'APPAREIL QUE LE MAGASIN ADMET DOIT TENIR DANS UN JETON V2**
+// (ADR-282 S0). Les deux bornes vivent dans deux crates qui ne se connaissent
+// pas ; celle-ci les voit toutes deux, et refuse de compiler si elles divergent.
+const _: () = assert!(ams_api::TOKEN_DEVICE_OCTETS_MAX == ams_config::ID_OCTETS_MAX);
 use ams_auth::Account;
 use ams_loop_tokio::http::{Admission, Api, Served};
 use ams_proto_http::{Method, StatusCode};
@@ -4067,6 +4072,13 @@ impl Api for ApiMaildir {
         maintenant: u64,
         source: ams_guard::Source,
     ) -> Admission {
+        // **À FAIRE EN S2 (ADR-282 ; étape 26 d'`analyse-a-la-reception.md`),
+        // noté le 2027-01-02** : un jeton v2 nomme l'appareil qui le tient
+        // (`Token::holder`), et `admit` devra le comparer à l'appareil que le
+        // registre associe à cette session — un jeton d'un appareil ne doit pas
+        // valoir pour la session d'un autre. Ce n'est PAS fait : le porteur ne
+        // remonte pas jusqu'ici (`Next` ne le porte pas), et rien n'émet de v2.
+        // L'essai ignoré `admit_compare_le_porteur_au_registre` le rappelle.
         let Some(appareil) = self.sessions.vivante(login, nonce, maintenant) else {
             return self.fermee(login, source);
         };
@@ -5335,6 +5347,16 @@ use suites::Par;
 #[cfg(test)]
 mod tests {
     use ams_session::imap::MessageInfo;
+
+    /// **À FAIRE EN S2 (ADR-282 ; étape 26), noté le 2027-01-02.** `admit` doit
+    /// comparer le porteur d'un jeton v2 à l'appareil du registre. Cet essai
+    /// n'est pas écrit : il échoue s'il est lancé, pour que personne ne le
+    /// prenne pour une garantie.
+    #[test]
+    #[ignore = "à faire en S2 (étape 26) : admit doit comparer token.holder à l'appareil du registre"]
+    fn admit_compare_le_porteur_au_registre() {
+        panic!("à faire en S2 : admit ne compare pas encore token.holder à l'appareil du registre");
+    }
 
     use super::{Resume, auteur_permis, destinataires_de, ligne_de, message_a_remettre};
 

@@ -614,20 +614,77 @@ fn une_clef_d_administrateur_ne_lit_pas_le_courrier() {
         ));
         assert_eq!(lire(&ecrit), Err(Reason::BadToken), "{bits:#010b}");
     }
-    // La supervision, elle, lui reste permise — et une clef sans aucune portée
-    // aussi : elle n'ouvre rien.
+    // La supervision lui reste permise EN PLUS de l'administration.
+    let token = Token {
+        scope: Scope::one(Area::Admin, Rights::Read).with(Area::Observe, Rights::Write),
+        ..jeton_d_administrateur()
+    };
+    let ecrit = emettre_v2(&token);
+    let mut place = [0_u8; TOKEN_OCTETS_MAX];
+    assert_eq!(
+        verify(&clef(), &ecrit, MAINTENANT, &mut place).expect("vérifiable"),
+        token
+    );
+}
+
+/// **UNE CLEF D'ADMINISTRATEUR ADMINISTRE** : sans aucun bit `admin` — la
+/// supervision seule, ou rien du tout —, elle n'a rien à faire dans un jeton.
+#[test]
+fn une_clef_d_administrateur_sans_administration_se_refuse() {
     for scope in [Scope::one(Area::Observe, Rights::Write), Scope::none()] {
         let token = Token {
             scope,
             ..jeton_d_administrateur()
         };
-        let ecrit = emettre_v2(&token);
-        let mut place = [0_u8; TOKEN_OCTETS_MAX];
-        assert_eq!(
-            verify(&clef(), &ecrit, MAINTENANT, &mut place).expect("vérifiable"),
-            token
-        );
+        let mut place = [0_u8; ENCODED_OCTETS_MAX];
+        let faute = issue_v2(&clef(), &token, MAINTENANT, &mut place).expect_err("sans admin");
+        assert_eq!(faute.reason(), Reason::BadToken, "{scope:?}");
+        let ecrit = sceller(&clair_v2(
+            u32::from(scope.bits()),
+            2,
+            b"thierry",
+            &EMPREINTE,
+        ));
+        assert_eq!(lire(&ecrit), Err(Reason::BadToken), "{scope:?}");
     }
+}
+
+/// **UN NOM PLUS LONG QUE LA BORNE SE REFUSE À LA LECTURE**, dans les deux
+/// versions, même scellé : le tampon commun a grandi avec la version 2, et un
+/// v1 aurait pu porter un nom que `issue` refuse d'écrire.
+#[test]
+fn un_nom_trop_long_se_refuse_a_la_lecture() {
+    let long = [b'x'; LOGIN_OCTETS_MAX + 1];
+    // Version 1 : en-tête de dix-neuf octets, expiration lointaine.
+    let mut v1 = std::vec![0_u8; 19];
+    v1[0] = VERSION;
+    v1[1] = 0b01;
+    for (rang, octet) in u64::MAX.to_be_bytes().into_iter().enumerate() {
+        v1[rang + 2] = octet;
+    }
+    v1[18] = u8::try_from(long.len()).expect("court");
+    v1.extend_from_slice(&long);
+    assert_eq!(lire(&sceller(&v1)), Err(Reason::BadToken));
+    // À la borne, il passe : c'est bien la longueur qui refuse.
+    v1[18] = u8::try_from(LOGIN_OCTETS_MAX).expect("court");
+    v1.pop();
+    assert!(lire(&sceller(&v1)).is_ok());
+
+    // Version 2.
+    assert_eq!(
+        lire(&sceller(&clair_v2(1, 1, &long, b"a1"))),
+        Err(Reason::BadToken)
+    );
+    assert!(lire(&sceller(&clair_v2(1, 1, &long[1..], b"a1"))).is_ok());
+}
+
+/// **UN NOM ANNONCÉ PLUS LONG QUE CE QUI RESTE SE REFUSE**, même scellé.
+#[test]
+fn un_nom_annonce_plus_long_que_le_jeton_se_refuse() {
+    let mut clair = clair_v2(1, 1, b"marc", b"a1");
+    // L'octet 22 porte la longueur du nom.
+    clair[22] = 60;
+    assert_eq!(lire(&sceller(&clair)), Err(Reason::BadToken));
 }
 
 /// **UN DOMAINE QUI N'EXISTE PAS ENCORE NE S'OUVRE PAS PAR AVANCE** : les

@@ -34,8 +34,15 @@
 //! Les deux se vérifient pendant la transition ; la première sera retirée à une
 //! date que rien ne fixe encore. **Au 2027-01-02, rien n'émet de version 2** :
 //! ni le serveur, ni l'outil local. Elle existe pour que S1 et S2 aient un
-//! format sur lequel s'appuyer, et elle est refusée au seuil de l'API tant
-//! qu'une session d'administration n'existe pas (voir `ams-session`).
+//! format sur lequel s'appuyer.
+//!
+//! **Ce que le seuil de l'API en fait, exactement** (`ams-session`, `http.rs`,
+//! `authentifier`) : un v2 TENU PAR UNE CLEF D'ADMINISTRATEUR y est refusé comme
+//! un jeton faux, tant qu'aucune session d'administration ne le suit (S2). Un v2
+//! sans porteur ou tenu par un appareil, lui, **se sert comme un v1** : sa portée
+//! est jugée de même, et il passe par le registre des sessions comme un v1 — le
+//! registre ne compare pas encore l'appareil du jeton à celui de la session
+//! (à faire en S2).
 //!
 //! # ET IL SE VÉRIFIE AVANT DE SE LIRE
 //!
@@ -224,8 +231,10 @@ impl Holder<'_> {
 ///    25 d'`analyse-a-la-reception.md` : « un v2 sans appareil pour une portée
 ///    admin → refusé » ; QAA-2 d'ADR-282 : l'administrateur est une identité à
 ///    part, tenue par une clef dédiée, et non un appareil de courrier.
-/// 2. **Une clef d'administrateur n'ouvre ni le courrier ni la soumission**
-///    (ADR-282 D3) : elle administre, elle ne lit pas le courrier.
+/// 2. **Une clef d'administrateur administre, et n'ouvre ni le courrier ni la
+///    soumission** (ADR-282 D3) : au moins un bit `admin`, aucun bit `mail` ni
+///    `submit`. Une clef sans droit d'administrer n'a aucune raison d'être dans
+///    un jeton ; `observe` lui reste permis en plus.
 ///
 /// Le jeton de l'outil local (QAA-14) reste donc en version 1 : aucune sorte de
 /// porteur ne le nomme encore (question QAD-8).
@@ -236,7 +245,7 @@ fn coherent(scope: Scope, holder: &Holder<'_>) -> bool {
     let touche = |area| scope.allows(area, Rights::Read) || scope.allows(area, Rights::Write);
     let administre = touche(Area::Admin);
     match holder {
-        Holder::AdminKey(_) => !touche(Area::Mail) && !touche(Area::Submit),
+        Holder::AdminKey(_) => administre && !touche(Area::Mail) && !touche(Area::Submit),
         Holder::Absent | Holder::Device(_) => !administre,
     }
 }
@@ -545,6 +554,12 @@ fn lire_le_clair(clair: &[u8], maintenant: u64) -> Result<Token<'_>, Error> {
     if annoncee != login.len() {
         return Err(mauvais);
     }
+    // **LA BORNE DE L'ÉMISSION VAUT À LA LECTURE.** Depuis la version 2, le
+    // tampon commun admet un jeton plus long : sans cette garde, un v1 scellé
+    // pourrait porter un nom que `issue` aurait refusé d'écrire.
+    if login.len() > LOGIN_OCTETS_MAX {
+        return Err(mauvais);
+    }
     let login = core::str::from_utf8(login).map_err(|_| mauvais)?;
 
     // **L'EXPIRATION SE JUGE APRÈS LE SCEAU, ET LA DIRE NE COÛTE RIEN** : un
@@ -585,11 +600,15 @@ fn lire_le_clair_v2(clair: &[u8], maintenant: u64) -> Result<Token<'_>, Error> {
     // Sous 0xff par la garde précédente : la conversion ne peut pas échouer.
     let scope = Scope::from_bits(u8::try_from(portees).unwrap_or(0));
 
-    if taille_du_login.saturating_add(taille_du_porteur) != noms.len() {
+    // **LES DEUX LONGUEURS ANNONCÉES DOIVENT ÊTRE CELLES QU'ON A** : un nom plus
+    // long que ce qui reste, ou un porteur qui n'occupe pas exactement la suite,
+    // se refuse — deux écritures scellées d'un même jeton seraient une de trop.
+    let (login, porteur) = noms.split_at_checked(taille_du_login).ok_or(mauvais)?;
+    if porteur.len() != taille_du_porteur {
         return Err(mauvais);
     }
-    let (login, porteur) = noms.split_at(taille_du_login);
-    if login.is_empty() {
+    // La borne de l'émission vaut à la lecture, comme en version 1.
+    if login.is_empty() || login.len() > LOGIN_OCTETS_MAX {
         return Err(mauvais);
     }
     let login = core::str::from_utf8(login).map_err(|_| mauvais)?;
