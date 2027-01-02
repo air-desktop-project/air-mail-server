@@ -21,6 +21,15 @@
 # clef mal composée qui sert un cache d'une autre toolchain — et il appartient à
 # qui tient ce dépôt, pas à qui corrige un commentaire. Ce qui est corrigé, c'est
 # la PRÉMISSE : elle était fausse, et elle justifiait le choix.
+#
+# ── CORRECTION DU 2027-01-02 ──────────────────────────────────────────────
+#
+# Le mainteneur a tranché : un cache est ajouté. Il ne garde que le REGISTRE
+# des crates tierces, pas `target/`, parce que ce dépôt est public et que le
+# cache d'un dépôt public se lit depuis une PR de fork : il publierait les
+# sources et les crates compilées du dépôt d'Air, privé. Les raisons et la
+# suite (étendre à `target/` quand Air s'ouvre) sont écrites à l'étape du
+# cache. Le gain est donc celui du téléchargement, pas de la compilation.
 
 name: ci
 
@@ -160,6 +169,32 @@ jobs:
           rustup show active-toolchain
           cargo --version
           rustc --version
+
+      # ── LE CACHE CARGO : LES CRATES TIERCES SEULEMENT, ET C'EST VOULU ──────
+      #
+      # Ajouté le 2027-01-02 à la demande du mainteneur (voir l'en-tête). Il
+      # garde le REGISTRE (`~/.cargo/registry/index` et `cache`) : les archives
+      # des crates tierces, toutes publiques sur crates.io. Il ne garde PAS
+      # `~/.cargo/git` ni `target/`, et ce n'est pas un oubli : ce dépôt est
+      # PUBLIC, et le cache d'Actions d'un dépôt public se restaure depuis une
+      # PR de fork, dont l'auteur écrit lui-même le workflow. `~/.cargo/git`
+      # contient les SOURCES du dépôt d'Air, qui est privé ; `target/` contient
+      # ses crates compilées. Les mettre en cache reviendrait à publier ce que
+      # `ci-cle-air.sh` prend soin de ne lire que par une clé. Le jour où Air
+      # s'ouvre, étendre le cache à `target/` (clé : toolchain, `Cargo.lock`,
+      # job) devient possible, et c'est là que se gagne le temps de compilation.
+      #
+      # AVANT la clé d'Air : `cargo fetch` trouve alors les archives tierces sur
+      # place et ne télécharge que ce qui manque.
+      - name: Cache du registre Cargo (crates publiques seulement)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: cargo-registre-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            cargo-registre-${{ runner.os }}-
 
       # ── LE DÉPÔT D'AIR, PRIVÉ, SE LIT PAR UNE CLÉ DE LECTURE SEULE ─────────
       #
@@ -342,6 +377,32 @@ jobs:
       - name: Toolchain épinglée
         run: rustup show active-toolchain
 
+      # ── LE CACHE CARGO : LES CRATES TIERCES SEULEMENT, ET C'EST VOULU ──────
+      #
+      # Ajouté le 2027-01-02 à la demande du mainteneur (voir l'en-tête). Il
+      # garde le REGISTRE (`~/.cargo/registry/index` et `cache`) : les archives
+      # des crates tierces, toutes publiques sur crates.io. Il ne garde PAS
+      # `~/.cargo/git` ni `target/`, et ce n'est pas un oubli : ce dépôt est
+      # PUBLIC, et le cache d'Actions d'un dépôt public se restaure depuis une
+      # PR de fork, dont l'auteur écrit lui-même le workflow. `~/.cargo/git`
+      # contient les SOURCES du dépôt d'Air, qui est privé ; `target/` contient
+      # ses crates compilées. Les mettre en cache reviendrait à publier ce que
+      # `ci-cle-air.sh` prend soin de ne lire que par une clé. Le jour où Air
+      # s'ouvre, étendre le cache à `target/` (clé : toolchain, `Cargo.lock`,
+      # job) devient possible, et c'est là que se gagne le temps de compilation.
+      #
+      # AVANT la clé d'Air : `cargo fetch` trouve alors les archives tierces sur
+      # place et ne télécharge que ce qui manque.
+      - name: Cache du registre Cargo (crates publiques seulement)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: cargo-registre-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            cargo-registre-${{ runner.os }}-
+
       # ── LE DÉPÔT D'AIR, PRIVÉ, SE LIT PAR UNE CLÉ DE LECTURE SEULE ─────────
       #
       # Depuis 0.2.72, ce serveur tire `air-tls`, `air-dane` et les
@@ -406,6 +467,32 @@ jobs:
           rustup show active-toolchain
           rustc --version
 
+      # ── LE CACHE CARGO : LES CRATES TIERCES SEULEMENT, ET C'EST VOULU ──────
+      #
+      # Ajouté le 2027-01-02 à la demande du mainteneur (voir l'en-tête). Il
+      # garde le REGISTRE (`~/.cargo/registry/index` et `cache`) : les archives
+      # des crates tierces, toutes publiques sur crates.io. Il ne garde PAS
+      # `~/.cargo/git` ni `target/`, et ce n'est pas un oubli : ce dépôt est
+      # PUBLIC, et le cache d'Actions d'un dépôt public se restaure depuis une
+      # PR de fork, dont l'auteur écrit lui-même le workflow. `~/.cargo/git`
+      # contient les SOURCES du dépôt d'Air, qui est privé ; `target/` contient
+      # ses crates compilées. Les mettre en cache reviendrait à publier ce que
+      # `ci-cle-air.sh` prend soin de ne lire que par une clé. Le jour où Air
+      # s'ouvre, étendre le cache à `target/` (clé : toolchain, `Cargo.lock`,
+      # job) devient possible, et c'est là que se gagne le temps de compilation.
+      #
+      # AVANT la clé d'Air : `cargo fetch` trouve alors les archives tierces sur
+      # place et ne télécharge que ce qui manque.
+      - name: Cache du registre Cargo (crates publiques seulement)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: cargo-registre-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            cargo-registre-${{ runner.os }}-
+
       # ── LE DÉPÔT D'AIR, PRIVÉ, SE LIT PAR UNE CLÉ DE LECTURE SEULE ─────────
       #
       # Depuis 0.2.72, ce serveur tire `air-tls`, `air-dane` et les
@@ -455,3 +542,71 @@ jobs:
         # commits sans que rien ne le dise. `scripts/check-fuzz.sh` fait
         # exactement ce que fait cette étape, et se lance en local.
         run: scripts/check-fuzz.sh --smoke
+
+  # ── LA COMPILATION SUR macOS ──────────────────────────────────────────────
+  #
+  # Ajoutée le 2027-01-02 à la demande du mainteneur. Ce serveur ne se DÉPLOIE
+  # que sur Linux, mais ses crates de stockage embarqué visent aussi macOS
+  # (décision du 22.12.2026 : « portables Air / Linux glibc / macOS »), et les
+  # clients d'Air Courrier en réutiliseront une partie. Sans ce job, rien ne
+  # dit qu'une crate a cessé de compiler hors de Linux avant qu'un client ne
+  # le découvre.
+  #
+  # CE QU'IL PROUVE, ET CE QU'IL NE PROUVE PAS : le workspace et ses essais
+  # COMPILENT sur macOS (`cargo test --no-run`). Il ne les exécute pas : une
+  # partie des essais décrit un MX Linux (nftables, arborescence FHS,
+  # `dpkg`) et n'a pas de sens ailleurs. Les faire tourner demande d'abord de
+  # marquer ceux-là ; c'est un lot à part.
+  #
+  # `macos-15` et non `macos-latest`, pour la raison qui épingle `ubuntu-26.04`
+  # (voir plus haut) ; et 15 parce que c'est la version la plus ancienne des
+  # Mac de développement du projet.
+  macos:
+    name: compilation macOS
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain épinglée
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      # ── LE CACHE CARGO : LES CRATES TIERCES SEULEMENT, ET C'EST VOULU ──────
+      #
+      # Ajouté le 2027-01-02 à la demande du mainteneur (voir l'en-tête). Il
+      # garde le REGISTRE (`~/.cargo/registry/index` et `cache`) : les archives
+      # des crates tierces, toutes publiques sur crates.io. Il ne garde PAS
+      # `~/.cargo/git` ni `target/`, et ce n'est pas un oubli : ce dépôt est
+      # PUBLIC, et le cache d'Actions d'un dépôt public se restaure depuis une
+      # PR de fork, dont l'auteur écrit lui-même le workflow. `~/.cargo/git`
+      # contient les SOURCES du dépôt d'Air, qui est privé ; `target/` contient
+      # ses crates compilées. Les mettre en cache reviendrait à publier ce que
+      # `ci-cle-air.sh` prend soin de ne lire que par une clé. Le jour où Air
+      # s'ouvre, étendre le cache à `target/` (clé : toolchain, `Cargo.lock`,
+      # job) devient possible, et c'est là que se gagne le temps de compilation.
+      #
+      # AVANT la clé d'Air : `cargo fetch` trouve alors les archives tierces sur
+      # place et ne télécharge que ce qui manque.
+      - name: Cache du registre Cargo (crates publiques seulement)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+          key: cargo-registre-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            cargo-registre-${{ runner.os }}-
+
+      # La même clé de lecture, le même script : il ne suppose rien de Linux.
+      - name: Clé de lecture du dépôt d'Air, et rapatriement
+        env:
+          AIR_DEPOT_CLE_LECTURE: ${{ secrets.AIR_DEPOT_CLE_LECTURE }}
+          PR_DEPUIS_UN_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: ./scripts/ci-cle-air.sh
+
+      - name: cargo build
+        run: cargo build --workspace --locked
+
+      - name: cargo test (compilation des essais seulement)
+        run: cargo test --workspace --locked --no-run
