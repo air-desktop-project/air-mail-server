@@ -15,6 +15,17 @@
 //! **CE QUI N'Y EST PAS** : le sujet, le texte, le contenu. Le journal dit ce
 //! que le serveur a fait, pas ce que les messages disaient.
 //!
+//! **UNE DONNÉE DE L'EXPÉDITEUR Y EST** : le `Message-ID`. La ligne n'en écrit
+//! que [`MESSAGE_ID_OCTETS_MAX`] octets au plus, et dit
+//! `"messageIdTruncated":true` quand elle l'a coupé.
+//!
+//! > **Ratifié le 2027-01-02** (QRL1-11 (a) des règles de tri, ADR-281 du
+//! > projet Air) : 998 octets, la longueur d'une ligne de RFC 5322, au journal
+//! > des exécutions des règles (`ams-tri`) comme ici. **Aujourd'hui, la borne
+//! > ne coupe rien en pratique** : les indices du message reçu écartent déjà
+//! > un `Message-ID` de plus de 256 octets (`indices.rs`). Elle tient la ligne
+//! > quelle que soit la source de son `Message-ID`.
+//!
 //! La ligne commence par `{"at":`, comme celles du journal d'audit, et se lit
 //! avec lui par la même machinerie.
 
@@ -50,6 +61,10 @@ impl Evenement {
     }
 }
 
+/// La longueur au plus du `Message-ID` écrit dans la ligne, en octets : 998, la
+/// longueur d'une ligne de RFC 5322 (§ 2.1.1).
+pub const MESSAGE_ID_OCTETS_MAX: usize = 998;
+
 /// Une ligne du journal des suites.
 #[derive(Debug, Clone, Copy)]
 pub struct Ligne<'a> {
@@ -63,8 +78,22 @@ pub struct Ligne<'a> {
     pub vers: &'a [String],
     /// Pourquoi elle n'est pas partie.
     pub exclusion: Option<Exclusion>,
-    /// Le `Message-ID` du message reçu, s'il en avait un.
+    /// Le `Message-ID` du message reçu, s'il en avait un. La ligne n'en écrit
+    /// que [`MESSAGE_ID_OCTETS_MAX`] octets au plus.
     pub message_id: Option<&'a str>,
+}
+
+/// Ce que la ligne écrit de ce `Message-ID`, et s'il a été coupé.
+///
+/// La coupure tombe à la dernière limite de caractère sous la borne : la ligne
+/// reste de l'UTF-8 quoi qu'on lui donne.
+fn borne(id: &str) -> (&str, bool) {
+    let mut fin = id.len().min(MESSAGE_ID_OCTETS_MAX);
+    while !id.is_char_boundary(fin) {
+        fin = fin.saturating_sub(1);
+    }
+    let ecrit = id.get(..fin).unwrap_or_default();
+    (ecrit, ecrit.len() < id.len())
 }
 
 /// Ce qu'il faut au plus pour écrire cette ligne.
@@ -76,7 +105,7 @@ pub fn taille(ligne: &Ligne<'_>) -> usize {
         .fold(ligne.correspondant.len(), |total, vers| {
             total.saturating_add(vers.len()).saturating_add(3)
         })
-        .saturating_add(ligne.message_id.map_or(0, str::len));
+        .saturating_add(ligne.message_id.map_or(0, |id| borne(id).0.len()));
     textes.saturating_mul(6).saturating_add(256)
 }
 
@@ -103,11 +132,16 @@ pub fn ecrire<'o>(ligne: &Ligne<'_>, sortie: &'o mut [u8]) -> Result<&'o [u8], a
         Some(exclusion) => json.string(exclusion.code())?,
         None => json.null()?,
     }
+    let (message_id, tronque) = match ligne.message_id.map(borne) {
+        Some((ecrit, tronque)) => (Some(ecrit), tronque),
+        None => (None, false),
+    };
     json.key("messageId")?;
-    match ligne.message_id {
+    match message_id {
         Some(id) => json.string(id)?,
         None => json.null()?,
     }
+    json.field_bool("messageIdTruncated", tronque)?;
     json.end_object()?;
     json.finish()
 }

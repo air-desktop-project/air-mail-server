@@ -9584,11 +9584,15 @@
             ]
           },
           "messageId": {
-            "description": "Le `Message-ID` du message reçu, sans chevrons.",
+            "description": "Le `Message-ID` du message reçu, sans chevrons ; au plus 998 octets.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "messageIdTruncated": {
+            "description": "`true` si le `Message-ID` dépassait 998 octets et n'en garde que le début. Absent des entrées écrites avant que la ligne ne le porte (QRL1-11, 2027-01-02).",
+            "type": "boolean"
           }
         }
       },
