@@ -394,6 +394,7 @@ fn jeton_d_administration() -> String {
         scope: ams_api::Scope::one(ams_api::Area::Admin, ams_api::Rights::Write),
         expiry: maintenant.saturating_add(900_000_000),
         nonce: 42,
+        holder: ams_api::Holder::Absent,
     };
     let mut place = [0_u8; ams_api::ENCODED_OCTETS_MAX];
     ams_api::issue(&clef, &jeton, maintenant, &mut place)

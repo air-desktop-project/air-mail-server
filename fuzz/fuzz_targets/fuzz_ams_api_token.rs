@@ -33,6 +33,19 @@
 //!    reconnaître ce qu'elle a révoqué.
 //! 7. **UN JETON EXPIRÉ NE SE VÉRIFIE JAMAIS**, quelle que soit l'heure qu'on
 //!    présente.
+//! 8. **LA VERSION 2 FAIT L'ALLER-RETOUR, PORTEUR COMPRIS** (ADR-282 S0), et son
+//!    émetteur ne refuse que ce qu'il annonce : nom, vie, identifiant
+//!    d'appareil, et les deux règles du porteur — l'administration à la seule
+//!    clef d'administrateur, qui administre toujours et n'ouvre jamais le
+//!    courrier ni la soumission. Ce qu'il accepte se relit à l'identique ; un
+//!    octet changé le fait refuser.
+//! 9. **CE QUE LE LECTEUR V2 ACCEPTE, L'ÉMETTEUR L'AURAIT ÉCRIT, OCTET POUR
+//!    OCTET.** Une partie en clair ARBITRAIRE, préfixée de `0x04` et scellée
+//!    avec la bonne clé — donc tout ce que le sceau laisse passer —, ne fait
+//!    jamais paniquer ; si elle est acceptée, elle ne pose aucun bit réservé,
+//!    son porteur convient à sa portée, et `issue_v2` du jeton lu redonne
+//!    exactement l'écriture présentée. Sans cette canonicité, deux écritures
+//!    scellées désigneraient le même jeton.
 
 #![no_main]
 
@@ -40,8 +53,9 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
 use ams_api::{
-    Area, ENCODED_OCTETS_MAX, Key, LIFETIME_MAX_US, LOGIN_OCTETS_MAX, Reason, Rights, Scope,
-    TOKEN_OCTETS_MAX, Token, authorize, bearer, issue, verify,
+    ADMIN_KEY_OCTETS, Area, ENCODED_OCTETS_MAX, Holder, Key, LIFETIME_MAX_US, LOGIN_OCTETS_MAX,
+    Reason, Rights, Scope, TOKEN_DEVICE_OCTETS_MAX, TOKEN_OCTETS_MAX, TOKEN_VERSION_V2, Token,
+    authorize, bearer, issue, issue_v2, verify,
 };
 
 /// Ce qu'on soumet.
@@ -66,6 +80,12 @@ struct Entree<'a> {
     abime: u16,
     /// Une valeur de champ `Authorization`.
     entete: &'a [u8],
+    /// La sorte de porteur d'un jeton v2, et de quoi le nommer.
+    sorte: u8,
+    appareil: &'a str,
+    empreinte: [u8; ADMIN_KEY_OCTETS],
+    /// Une partie en clair v2 arbitraire, sans son octet de version.
+    clair_v2: &'a [u8],
 }
 
 fuzz_target!(|entree: Entree| {
@@ -92,11 +112,18 @@ fuzz_target!(|entree: Entree| {
 
     // On émet un jeton, si les champs le permettent.
     let expiry = entree.maintenant.saturating_add(u64::from(entree.vie));
+
+    // PROPRIÉTÉ 8 : la version 2.
+    version_2(&entree, &clef, expiry);
+    // PROPRIÉTÉ 9 : ce que le lecteur v2 accepte de n'importe quoi de scellé.
+    v2_scelle_arbitraire(&entree, &clef);
+
     let attendu = Token {
         login: entree.login,
         scope: Scope::from_bits(entree.bits),
         expiry,
         nonce: entree.nonce,
+        holder: Holder::Absent,
     };
     let mut ecrit = [0_u8; ENCODED_OCTETS_MAX];
     let Ok(jeton) = issue(&clef, &attendu, entree.maintenant, &mut ecrit) else {
@@ -213,3 +240,127 @@ fuzz_target!(|entree: Entree| {
         "notre propre en-tête ne se relit pas"
     );
 });
+
+/// La propriété 8 : l'aller-retour d'un jeton v2, et ce que l'émetteur refuse.
+fn version_2(entree: &Entree<'_>, clef: &Key, expiry: u64) {
+    let holder = match entree.sorte % 3 {
+        0 => Holder::Absent,
+        1 => Holder::Device(entree.appareil),
+        _ => Holder::AdminKey(&entree.empreinte),
+    };
+    let attendu = Token {
+        login: entree.login,
+        scope: Scope::from_bits(entree.bits),
+        expiry,
+        nonce: entree.nonce,
+        holder,
+    };
+    // Les deux règles du porteur, réécrites ici à partir des bits : l'écrire
+    // une seconde fois, autrement, est ce qui permet de voir que la première
+    // se trompe.
+    let incoherent = !convient(entree.bits, &holder);
+    let appareil_impossible = matches!(holder, Holder::Device(id)
+        if id.is_empty() || id.len() > TOKEN_DEVICE_OCTETS_MAX);
+
+    let mut ecrit = [0_u8; ENCODED_OCTETS_MAX];
+    let Ok(jeton) = issue_v2(clef, &attendu, entree.maintenant, &mut ecrit) else {
+        assert!(
+            entree.login.is_empty()
+                || entree.login.len() > LOGIN_OCTETS_MAX
+                || expiry > entree.maintenant.saturating_add(LIFETIME_MAX_US)
+                || appareil_impossible
+                || incoherent,
+            "l'émission v2 a refusé un jeton licite : {attendu:?}"
+        );
+        return;
+    };
+    assert!(
+        !incoherent,
+        "un porteur incohérent a été scellé : {attendu:?}"
+    );
+    let jeton = jeton.as_bytes().to_vec();
+
+    let mut place = [0_u8; TOKEN_OCTETS_MAX];
+    match verify(clef, &jeton, entree.maintenant, &mut place) {
+        Ok(lu) => assert_eq!(lu, attendu, "un aller-retour v2 a changé le jeton"),
+        Err(faute) => assert_eq!(faute.reason(), Reason::TokenExpired),
+    }
+
+    if !jeton.is_empty() {
+        let rang = usize::from(entree.abime) % jeton.len();
+        let mut abime = jeton.clone();
+        abime[rang] = match abime[rang] {
+            b'A' => b'B',
+            _ => b'A',
+        };
+        let mut place = [0_u8; TOKEN_OCTETS_MAX];
+        assert!(
+            verify(clef, &abime, entree.maintenant, &mut place).is_err(),
+            "l'octet {rang} d'un jeton v2 a été changé et il passe encore"
+        );
+    }
+}
+
+/// Les deux règles du porteur, réécrites ici à partir des bits.
+fn convient(bits: u8, holder: &Holder<'_>) -> bool {
+    let administre = bits & 0b0000_1100 != 0;
+    let courrier = bits & 0b0011_0011 != 0;
+    match holder {
+        Holder::AdminKey(_) => administre && !courrier,
+        Holder::Absent | Holder::Device(_) => !administre,
+    }
+}
+
+/// L'alphabet de §5 de RFC 4648.
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Écrit ces octets en base64url sans remplissage — l'écriture canonique que
+/// `verify` attend. `ams-api` n'exporte pas son encodeur.
+fn en_base64url(octets: &[u8]) -> std::vec::Vec<u8> {
+    let mut sortie = std::vec::Vec::new();
+    for bloc in octets.chunks(3) {
+        let a = u32::from(bloc[0]);
+        let b = bloc.get(1).copied().map_or(0, u32::from);
+        let c = bloc.get(2).copied().map_or(0, u32::from);
+        let n = (a << 16) | (b << 8) | c;
+        let signes = bloc.len() + 1;
+        for rang in 0..signes {
+            let indice = (n >> (18 - 6 * rang)) & 0x3f;
+            sortie.push(ALPHABET[usize::try_from(indice).unwrap_or(0)]);
+        }
+    }
+    sortie
+}
+
+/// La propriété 9.
+fn v2_scelle_arbitraire(entree: &Entree<'_>, clef: &Key) {
+    let mut brut = std::vec![TOKEN_VERSION_V2];
+    brut.extend_from_slice(entree.clair_v2);
+    let sceau = ams_sasl::hmac_sha256(&entree.clef, &brut);
+    brut.extend_from_slice(&sceau);
+    let presente = en_base64url(&brut);
+
+    let mut place = [0_u8; TOKEN_OCTETS_MAX];
+    // Aucune panique, quoi qu'il arrive.
+    let Ok(lu) = verify(clef, &presente, entree.maintenant, &mut place) else {
+        return;
+    };
+    // Aucun bit réservé : les octets 1 à 4 sont la portée.
+    let portees = u32::from_be_bytes([brut[1], brut[2], brut[3], brut[4]]);
+    assert!(portees <= 0xff, "un bit de portée réservé a été accepté");
+    assert!(
+        convient(lu.scope.bits(), &lu.holder),
+        "un porteur incohérent a été accepté : {lu:?}"
+    );
+    // Canonicité : l'émetteur redonne exactement l'écriture présentée. On
+    // l'émet à un instant où l'expiration tient sous la borne de vie.
+    let instant = lu.expiry.saturating_sub(LIFETIME_MAX_US);
+    let mut ecrit = [0_u8; ENCODED_OCTETS_MAX];
+    let refait = issue_v2(clef, &lu, instant, &mut ecrit)
+        .unwrap_or_else(|faute| panic!("un jeton lu ne se réémet pas ({faute:?}) : {lu:?}"));
+    assert_eq!(
+        refait.as_bytes(),
+        presente.as_slice(),
+        "deux écritures scellées du même jeton v2"
+    );
+}

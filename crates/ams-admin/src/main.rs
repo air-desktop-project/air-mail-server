@@ -2771,6 +2771,7 @@ fn frapper_ou_dire(fichier: &Path, nom: &str, minutes: u64) -> Result<String, St
         scope: ams_api::Scope::one(ams_api::Area::Admin, ams_api::Rights::Write),
         expiry: maintenant.saturating_add(minutes.saturating_mul(60).saturating_mul(1_000_000)),
         nonce: aléa()?,
+        holder: ams_api::Holder::Absent,
     };
     let mut place = [0_u8; ams_api::ENCODED_OCTETS_MAX];
     ams_api::issue(&clef, &jeton, maintenant, &mut place)

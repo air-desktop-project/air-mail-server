@@ -88,6 +88,7 @@ fn ni_jeton_ni_invitation_ne_passent_pour_un_defi() {
             scope: crate::scope::Scope::none(),
             expiry: MAINTENANT * 1_000 + 3_600_000_000,
             nonce: 1,
+            holder: crate::token::Holder::Absent,
         },
         MAINTENANT * 1_000,
         &mut place,

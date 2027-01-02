@@ -682,6 +682,7 @@ fn frapper_un_jeton(portee: ams_api::Scope) -> String {
         scope: portee,
         expiry: maintenant.saturating_add(900_u64.saturating_mul(1_000_000)),
         nonce: 1,
+        holder: ams_api::Holder::Absent,
     };
     let mut place = [0_u8; ams_api::ENCODED_OCTETS_MAX];
     ams_api::issue(&clef, &jeton, maintenant, &mut place)
