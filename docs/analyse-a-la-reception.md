@@ -1618,6 +1618,18 @@ bascule d'Air Courrier.
     > la ligne du journal des exécutions existe (`crates/ams-tri`) ; le modèle,
     > l'évaluation au dépôt, le magasin et les routes ne sont pas écrits. Les
     > quotas restent une conception à part.
+    >
+    > **Ratifié le 2027-01-02** (questions QRL1) : la ligne du journal des
+    > exécutions porte l'auteur de la version (`origin` `user` ou `agent`, le nom
+    > de l'agent, `device`), une issue en anglais (`done`, `held`, `suspended`,
+    > `failed`), un `reason` en liste fermée pour `held` et `failed` (elle
+    > s'étendra avec R1 et R2), et un `Message-ID` borné à 998 octets avec
+    > `messageIdTruncated` — la même borne au journal des suites. **Restent dus,
+    > non écrits** : la rotation par âge unique de l'audit et des règles (lot P5
+    > d'ADR-276, avant R2) ; le bit « authentifié » de `Provenance` (DMARC `pass`
+    > aligné seulement, au lot R2) ; les garde-fous des règles serveur
+    > (avant R2 et R3). L'ordre de QRS-21 est tenu : R0 et R1 dans Air
+    > après T4a d'ADR-277.
 48. **Manuels de l'API.** La table « Ce que l'API ne fait pas » (§3.8 de
     `docs/api/ams-api-fr.html` et `-en.html`) contredit le reste du manuel : elle
     dit qu'il n'y a ni clef d'idempotence ni journal d'audit accessible, et que

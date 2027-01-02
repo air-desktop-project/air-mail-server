@@ -18,7 +18,8 @@
 //!
 //! Ce qui est ici ne dépend pas du modèle : ce qu'une exécution consigne au
 //! **journal des exécutions** ([`journal`], D8 et QRS-13) — quand, quelle
-//! règle, dans quelle version, quel message, quelle action, quelle issue.
+//! règle, dans quelle version écrite par qui, quel message, quelle action,
+//! quelle issue et pourquoi.
 //!
 //! Elle ne lit aucun fichier, n'ouvre aucune connexion, ne lit pas l'horloge :
 //! l'instant lui est donné. Le magasin du journal, sa rotation et sa lecture
@@ -33,4 +34,7 @@ extern crate std;
 
 pub mod journal;
 
-pub use journal::{Action, Cible, IDENTIFIANT_OCTETS_MAX, Issue, Ligne, MessageId, Regle};
+pub use journal::{
+    AGENT_OCTETS_MAX, Action, Auteur, Cible, IDENTIFIANT_OCTETS_MAX, Issue, Ligne,
+    MESSAGE_ID_OCTETS_MAX, MessageId, Motif, Regle,
+};

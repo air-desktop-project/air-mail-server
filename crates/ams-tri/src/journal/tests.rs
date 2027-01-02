@@ -12,8 +12,20 @@ use std::vec::Vec;
 use ams_api::{Event, Reader};
 
 use super::{
-    Action, Cible, IDENTIFIANT_OCTETS_MAX, Issue, Ligne, MessageId, Regle, ecrire, taille,
+    AGENT_OCTETS_MAX, Action, Auteur, Cible, IDENTIFIANT_OCTETS_MAX, Issue, Ligne,
+    MESSAGE_ID_OCTETS_MAX, MessageId, Motif, Regle, ecrire, taille,
 };
+
+/// Toutes les issues : les deux sans motif, et les deux autres avec chaque
+/// motif.
+fn toutes_les_issues() -> Vec<Issue> {
+    let mut issues = vec![Issue::Fait, Issue::Suspendu];
+    for motif in Motif::TOUS {
+        issues.push(Issue::Retenu(motif));
+        issues.push(Issue::Echec(motif));
+    }
+    issues
+}
 
 fn un(valeur: u64) -> NonZeroU64 {
     NonZeroU64::new(valeur).expect("non nul")
@@ -32,6 +44,7 @@ fn ligne<'a>(cible: Cible<'a>, message_id: Option<&'a str>) -> Ligne<'a> {
     Ligne {
         quand: 1_798_675_200,
         regle: Regle::nouvelle("r-7", un(3)).expect("identifiant"),
+        auteur: Auteur::utilisateur("d-1").expect("appareil"),
         cible,
         message_id: message_id.map(|id| MessageId::nouveau(id).expect("licite")),
         action: Action::Deplacer,
@@ -44,7 +57,7 @@ fn un_rangement_au_depot() {
     let cible = Cible::par_nom_unique("Archives", "1798675200.M1P2.ici").expect("cible");
     assert_eq!(
         ecrite(&ligne(cible, Some("m1@example.net"))),
-        r#"{"at":1798675200,"rule":"r-7","version":3,"mailbox":"Archives","uidValidity":null,"uid":null,"unique":"1798675200.M1P2.ici","messageId":"m1@example.net","action":"move","outcome":"fait"}"#
+        r#"{"at":1798675200,"rule":"r-7","version":3,"origin":"user","agent":null,"device":"d-1","mailbox":"Archives","uidValidity":null,"uid":null,"unique":"1798675200.M1P2.ici","messageId":"m1@example.net","messageIdTruncated":false,"action":"move","outcome":"done","reason":null}"#
     );
 }
 
@@ -53,10 +66,11 @@ fn un_message_designe_par_son_uid() {
     let cible = Cible::par_uid("INBOX", un32(1_700_000_000), un32(42)).expect("cible");
     let mut une = ligne(cible, None);
     une.action = Action::Notifier;
-    une.issue = Issue::Retenu;
+    une.issue = Issue::Retenu(Motif::Quarantaine);
+    une.auteur = Auteur::agent("assistant", "d-2").expect("agent");
     assert_eq!(
         ecrite(&une),
-        r#"{"at":1798675200,"rule":"r-7","version":3,"mailbox":"INBOX","uidValidity":1700000000,"uid":42,"unique":null,"messageId":null,"action":"notify","outcome":"retenu"}"#
+        r#"{"at":1798675200,"rule":"r-7","version":3,"origin":"agent","agent":"assistant","device":"d-2","mailbox":"INBOX","uidValidity":1700000000,"uid":42,"unique":null,"messageId":null,"messageIdTruncated":false,"action":"notify","outcome":"held","reason":"quarantine"}"#
     );
 }
 
@@ -64,21 +78,47 @@ fn un_message_designe_par_son_uid() {
 fn chaque_action_et_chaque_issue_a_son_nom() {
     let noms: Vec<&str> = Action::TOUTES.iter().map(|action| action.nom()).collect();
     assert_eq!(noms, ["move", "mark", "label", "notify"]);
-    let noms: Vec<&str> = Issue::TOUTES.iter().map(|issue| issue.nom()).collect();
-    assert_eq!(noms, ["fait", "retenu", "suspendu", "echec"]);
+    let issues = [
+        Issue::Fait,
+        Issue::Retenu(Motif::Sensible),
+        Issue::Suspendu,
+        Issue::Echec(Motif::Stockage),
+    ];
+    let noms: Vec<&str> = issues.iter().map(|issue| issue.nom()).collect();
+    assert_eq!(noms, ["done", "held", "suspended", "failed"]);
+    let motifs: Vec<Option<Motif>> = issues.iter().map(|issue| issue.motif()).collect();
+    assert_eq!(
+        motifs,
+        [None, Some(Motif::Sensible), None, Some(Motif::Stockage)]
+    );
+    let codes: Vec<&str> = Motif::TOUS.iter().map(|motif| motif.code()).collect();
+    assert_eq!(
+        codes,
+        [
+            "quarantine",
+            "sensitive",
+            "notify_rate",
+            "target_missing",
+            "storage"
+        ]
+    );
 }
 
 #[test]
 fn chaque_combinaison_s_ecrit_et_se_relit() {
     let cible = Cible::par_nom_unique("Junk", "u").expect("cible");
     for action in Action::TOUTES {
-        for issue in Issue::TOUTES {
+        for issue in toutes_les_issues() {
             let mut une = ligne(cible, Some("m@x"));
             une.action = action;
             une.issue = issue;
             let texte = ecrite(&une);
             assert!(texte.contains(&std::format!(r#""action":"{}""#, action.nom())));
-            assert!(texte.ends_with(&std::format!(r#""outcome":"{}"}}"#, issue.nom())));
+            assert!(texte.contains(&std::format!(r#""outcome":"{}""#, issue.nom())));
+            let motif = issue.motif().map_or(String::from("null"), |motif| {
+                std::format!(r#""{}""#, motif.code())
+            });
+            assert!(texte.ends_with(&std::format!(r#""reason":{motif}}}"#)));
             relire(texte.as_bytes());
         }
     }
@@ -107,13 +147,22 @@ fn une_boite_ou_un_nom_vides_ne_designent_rien() {
 fn un_tampon_trop_petit_se_refuse_a_chaque_etape() {
     let par_nom = Cible::par_nom_unique("Archives", "u.1").expect("cible");
     let par_uid = Cible::par_uid("INBOX", un32(7), un32(8)).expect("cible");
-    for (cible, message_id) in [
-        (par_nom, Some("m@example.net")),
-        (par_nom, None),
-        (par_uid, Some("m@example.net")),
-        (par_uid, None),
+    let agent = Auteur::agent("a", "d").expect("agent");
+    let titulaire = Auteur::utilisateur("d").expect("appareil");
+    for (cible, message_id, issue, auteur) in [
+        (par_nom, Some("m@example.net"), Issue::Fait, titulaire),
+        (par_nom, None, Issue::Echec(Motif::CibleAbsente), agent),
+        (
+            par_uid,
+            Some("m@example.net"),
+            Issue::Retenu(Motif::Quarantaine),
+            agent,
+        ),
+        (par_uid, None, Issue::Suspendu, titulaire),
     ] {
-        let une = ligne(cible, message_id);
+        let mut une = ligne(cible, message_id);
+        une.issue = issue;
+        une.auteur = auteur;
         let entier = ecrite(&une).len();
         for longueur in 0..entier {
             let mut place = vec![0_u8; longueur];
@@ -170,6 +219,19 @@ impl Alea {
             .collect()
     }
 
+    /// Un texte comme [`Alea::texte`], coupé à 64 octets au plus : la borne du
+    /// nom d'agent et de l'identifiant d'appareil. Jamais vide : le premier
+    /// caractère tient toujours.
+    fn texte_court(&mut self) -> String {
+        let mut texte = self.texte();
+        let mut fin = texte.len().min(64);
+        while !texte.is_char_boundary(fin) {
+            fin = fin.saturating_sub(1);
+        }
+        texte.truncate(fin);
+        texte
+    }
+
     /// Un `Message-ID` licite : de 1 à 64 octets de `!` à `~`.
     fn identifiant(&mut self) -> String {
         let longueur = usize::try_from(self.suivant() % 64).unwrap_or(0).max(1);
@@ -211,6 +273,15 @@ fn aucun_texte_ne_sort_de_son_champ() {
         let boite = alea.texte();
         let unique = alea.texte();
         let message_id = alea.identifiant();
+        let agent = alea.texte_court();
+        let appareil = alea.texte_court();
+        let auteur = if tour % 5 == 0 {
+            Auteur::utilisateur(&appareil).expect("appareil")
+        } else {
+            Auteur::agent(&agent, &appareil).expect("agent")
+        };
+        let issues = toutes_les_issues();
+        let issue = issues[usize::try_from((tour / 4) % 12).unwrap_or(0)];
         let cible = if tour % 2 == 0 {
             Cible::par_nom_unique(&boite, &unique).expect("non vides")
         } else {
@@ -219,11 +290,12 @@ fn aucun_texte_ne_sort_de_son_champ() {
         let une = Ligne {
             quand: alea.suivant(),
             regle: Regle::nouvelle(&id, un(alea.suivant().max(1))).expect("non vide"),
+            auteur,
             cible,
             message_id: (tour % 3 != 0)
                 .then(|| MessageId::nouveau(&message_id).expect("identifiant licite")),
             action: Action::TOUTES[usize::try_from(tour % 4).unwrap_or(0)],
-            issue: Issue::TOUTES[usize::try_from((tour / 4) % 4).unwrap_or(0)],
+            issue,
         };
         let mut place = vec![0_u8; taille(&une)];
         let octets = ecrire(&une, &mut place).expect("la taille suffit");
@@ -238,7 +310,12 @@ fn aucun_texte_ne_sort_de_son_champ() {
             "tour {tour} : {texte}"
         );
         let chaines = relire(octets);
-        let mut attendues: Vec<&str> = vec![&id, &boite];
+        let mut attendues: Vec<&str> = vec![&id, une.auteur.origine()];
+        if tour % 5 != 0 {
+            attendues.push(&agent);
+        }
+        attendues.push(&appareil);
+        attendues.push(&boite);
         if tour % 2 == 0 {
             attendues.push(&unique);
         }
@@ -247,6 +324,9 @@ fn aucun_texte_ne_sort_de_son_champ() {
         }
         attendues.push(une.action.nom());
         attendues.push(une.issue.nom());
+        if let Some(motif) = une.issue.motif() {
+            attendues.push(motif.code());
+        }
         assert_eq!(chaines, attendues, "tour {tour}");
     }
 }
@@ -256,19 +336,23 @@ fn aucun_texte_ne_sort_de_son_champ() {
 fn la_taille_couvre_le_pire_echappement() {
     let pire: String = std::iter::repeat_n('\u{1}', 300).collect();
     let pire_unique: String = std::iter::repeat_n('\u{1}', IDENTIFIANT_OCTETS_MAX).collect();
-    let pire_id: String = std::iter::repeat_n('"', IDENTIFIANT_OCTETS_MAX).collect();
+    let pire_id: String = std::iter::repeat_n('"', MESSAGE_ID_OCTETS_MAX + 7).collect();
+    let pire_agent: String = std::iter::repeat_n('\u{1}', AGENT_OCTETS_MAX).collect();
+    let pire_appareil: String =
+        std::iter::repeat_n('\u{1}', ams_api::TOKEN_DEVICE_OCTETS_MAX).collect();
     let cible = Cible::par_nom_unique(&pire, &pire_unique).expect("non vides");
     let une = Ligne {
         quand: u64::MAX,
         regle: Regle::nouvelle(&pire, un(u64::MAX)).expect("non vide"),
+        auteur: Auteur::agent(&pire_agent, &pire_appareil).expect("agent"),
         cible,
         message_id: Some(MessageId::nouveau(&pire_id).expect("licite")),
         action: Action::Etiqueter,
-        issue: Issue::Suspendu,
+        issue: Issue::Retenu(Motif::DebitDeNotification),
     };
     let mut place = vec![0_u8; taille(&une)];
     let octets = ecrire(&une, &mut place).expect("la taille suffit");
-    assert_eq!(relire(octets).len(), 6);
+    assert_eq!(relire(octets).len(), 10);
     let cible = Cible::par_uid(&pire, un32(u32::MAX), un32(u32::MAX)).expect("non vide");
     let une = Ligne { cible, ..une };
     let mut place = vec![0_u8; taille(&une)];
@@ -277,14 +361,12 @@ fn la_taille_couvre_le_pire_echappement() {
 
 #[test]
 fn un_message_id_illicite_est_refuse() {
-    let trop_long: String = std::iter::repeat_n('a', IDENTIFIANT_OCTETS_MAX + 1).collect();
-    let au_plus: String = std::iter::repeat_n('a', IDENTIFIANT_OCTETS_MAX).collect();
     assert_eq!(MessageId::nouveau(""), None);
-    assert_eq!(MessageId::nouveau(&trop_long), None);
-    assert_eq!(
-        MessageId::nouveau(&au_plus).map(|id| id.texte().len()),
-        Some(IDENTIFIANT_OCTETS_MAX)
-    );
+    // Un octet illicite au-delà de la borne refuse quand même le tout.
+    let illicite_au_loin: String = std::iter::repeat_n('a', MESSAGE_ID_OCTETS_MAX + 3)
+        .chain(std::iter::once(' '))
+        .collect();
+    assert_eq!(MessageId::nouveau(&illicite_au_loin), None);
     for illicite in [
         "a b@x",
         "a\nb@x",
@@ -323,7 +405,64 @@ fn un_nom_de_boite_trompeur_est_echappe() {
         "{texte}"
     );
     assert_eq!(
-        relire(texte.as_bytes()).get(1).map(String::as_str),
+        relire(texte.as_bytes()).get(3).map(String::as_str),
         Some(boite)
     );
+}
+
+/// QRL1-11 (a) : un `Message-ID` de plus de 998 octets s'écrit tronqué, et la
+/// ligne le dit ; à 998 exactement, il s'écrit entier.
+#[test]
+fn un_message_id_trop_long_est_tronque_et_le_dit() {
+    let au_plus: String = std::iter::repeat_n('a', MESSAGE_ID_OCTETS_MAX).collect();
+    let entier = MessageId::nouveau(&au_plus).expect("licite");
+    assert_eq!(entier.texte().len(), MESSAGE_ID_OCTETS_MAX);
+    assert!(!entier.tronque());
+
+    let trop_long: String = std::iter::repeat_n('b', MESSAGE_ID_OCTETS_MAX + 1).collect();
+    let tronque = MessageId::nouveau(&trop_long).expect("licite");
+    assert_eq!(
+        Some(tronque.texte()),
+        trop_long.get(..MESSAGE_ID_OCTETS_MAX)
+    );
+    assert!(tronque.tronque());
+
+    let cible = Cible::par_nom_unique("INBOX", "u").expect("cible");
+    let mut une = ligne(cible, None);
+    une.message_id = Some(tronque);
+    let texte = ecrite(&une);
+    assert!(texte.contains(r#""messageIdTruncated":true"#), "{texte}");
+    assert_eq!(
+        relire(texte.as_bytes()).get(5).map(String::len),
+        Some(MESSAGE_ID_OCTETS_MAX)
+    );
+    une.message_id = Some(entier);
+    assert!(ecrite(&une).contains(r#""messageIdTruncated":false"#));
+}
+
+/// L'auteur : un appareil toujours, sous la borne du jeton ; un agent nommé,
+/// sous sa borne.
+#[test]
+fn un_auteur_sans_appareil_ou_trop_long_n_en_est_pas_un() {
+    let appareil_max: String = std::iter::repeat_n('d', ams_api::TOKEN_DEVICE_OCTETS_MAX).collect();
+    let appareil_trop: String =
+        std::iter::repeat_n('d', ams_api::TOKEN_DEVICE_OCTETS_MAX + 1).collect();
+    let agent_max: String = std::iter::repeat_n('a', AGENT_OCTETS_MAX).collect();
+    let agent_trop: String = std::iter::repeat_n('a', AGENT_OCTETS_MAX + 1).collect();
+
+    assert_eq!(Auteur::utilisateur(""), None);
+    assert_eq!(Auteur::utilisateur(&appareil_trop), None);
+    let titulaire = Auteur::utilisateur(&appareil_max).expect("appareil");
+    assert_eq!(titulaire.origine(), "user");
+    assert_eq!(titulaire.nom_de_l_agent(), None);
+    assert_eq!(titulaire.appareil(), appareil_max);
+
+    assert_eq!(Auteur::agent("", "d"), None);
+    assert_eq!(Auteur::agent(&agent_trop, "d"), None);
+    assert_eq!(Auteur::agent("a", ""), None);
+    assert_eq!(Auteur::agent("a", &appareil_trop), None);
+    let agent = Auteur::agent(&agent_max, "d").expect("agent");
+    assert_eq!(agent.origine(), "agent");
+    assert_eq!(agent.nom_de_l_agent(), Some(agent_max.as_str()));
+    assert_eq!(agent.appareil(), "d");
 }
