@@ -1,0 +1,15 @@
+[package]
+name = "ams-tri"
+description = "Règles de tri exécutées au dépôt : ce que le journal des exécutions consigne, sans entrée-sortie"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ams-api = { workspace = true }
+
+[lints]
+workspace = true

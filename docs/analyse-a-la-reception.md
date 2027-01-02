@@ -1607,6 +1607,29 @@ bascule d'Air Courrier.
     aura plus », et D5 prévoit de les consulter : la conception des quotas lève
     cet écart ; celle des règles de tri dit si le serveur les applique ou si Air
     Courrier le fait par `move`.
+
+    > **Renvoi daté du 2027-01-02 — règles de tri : tranché par l'ADR-281 du
+    > projet Air** (accepté le 2027-01-01). Le serveur les applique : au dépôt,
+    > après SPF, DKIM et DMARC, avant le rangement, pour un compte en mode API ;
+    > un compte IMAP d'un autre serveur garde les règles de l'application. Un
+    > seul modèle et un seul moteur, partagés avec Air Courrier ; routes
+    > `/v1/me/rules` sous une portée `rules` du jeton v2 ; un journal de chaque
+    > exécution ; Sieve en import seulement. Lots R0 à R7. Dans ce dépôt, seule
+    > la ligne du journal des exécutions existe (`crates/ams-tri`) ; le modèle,
+    > l'évaluation au dépôt, le magasin et les routes ne sont pas écrits. Les
+    > quotas restent une conception à part.
+    >
+    > **Ratifié le 2027-01-02** (questions QRL1) : la ligne du journal des
+    > exécutions porte l'auteur de la version (`origin` `user` ou `agent`, le nom
+    > de l'agent, `device`), une issue en anglais (`done`, `held`, `suspended`,
+    > `failed`), un `reason` en liste fermée pour `held` et `failed` (elle
+    > s'étendra avec R1 et R2), et un `Message-ID` borné à 998 octets avec
+    > `messageIdTruncated` — la même borne au journal des suites. **Restent dus,
+    > non écrits** : la rotation par âge unique de l'audit et des règles (lot P5
+    > d'ADR-276, avant R2) ; le bit « authentifié » de `Provenance` (DMARC `pass`
+    > aligné seulement, au lot R2) ; les garde-fous des règles serveur
+    > (avant R2 et R3). L'ordre de QRS-21 est tenu : R0 et R1 dans Air
+    > après T4a d'ADR-277.
 48. **Manuels de l'API.** La table « Ce que l'API ne fait pas » (§3.8 de
     `docs/api/ams-api-fr.html` et `-en.html`) contredit le reste du manuel : elle
     dit qu'il n'y a ni clef d'idempotence ni journal d'audit accessible, et que

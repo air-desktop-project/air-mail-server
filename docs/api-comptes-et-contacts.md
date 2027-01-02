@@ -438,7 +438,7 @@ Portée : `mail`, `submit`, `admin`, `observe`, en lecture (`GET`, `HEAD`) ou en
 | 30 | Recherche | `UID SEARCH` | `POST …/search` : critères en **et** seulement (`seen` … `text`, M:2184-2195), 256 résultats ; **portée `mail` écriture** parce que c'est un `POST` | **oui** : ni `or`/`not`, ni dates ; impossible avec un jeton de lecture | 40 |
 | 31 | Boîtes d'autrui | `NAMESPACE`, ACL | `GET /v1/me/delegations` ; `/v1/accounts/{compte}/mailboxes/…` | non | |
 | 32 | Quarantaine | — | dossier ordinaire, non désigné | **oui** : ni rôle, ni sortie avec effet au registre | 10, 21, 38 |
-| 33 | Règles de tri | ManageSieve | aucune | **oui** : conception à part ; `move` permet de les appliquer côté client | 47 |
+| 33 | Règles de tri | ManageSieve | aucune | **oui** : exécutées par le serveur au dépôt, décidé par l'ADR-281 du projet Air (renvoi daté du 2027-01-02 à l'étape 47 d'[`analyse-a-la-reception.md`](analyse-a-la-reception.md)) ; routes `/v1/me/rules` non écrites | 47 |
 | 34 | Quotas | `GETQUOTA` | aucune ; aucun quota dans le code | **oui** : conception à part (correction 4) | 47 |
 | 35 | Contacts | — | aucune | **oui** : conçus au §2, portée `contacts` du jeton v2 (D10) | 28-31 |
 | 36 | Verdict du serveur | — | aucune | **oui** : conçu (§7.2 du document frère) ; lu **par l'API seulement** (D3) | 19, 20 |

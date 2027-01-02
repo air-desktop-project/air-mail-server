@@ -392,13 +392,21 @@ messages exclus ne doit pas pouvoir chasser du journal d'audit une connexion
 suspecte.
 
 ```json
-{"at":1798675200,"event":"forwarding.forwarded","correspondent":"bob@example.org","to":["alice@example.net"],"reason":null,"messageId":"abc@example.org"}
-{"at":1798675260,"event":"vacation.skipped","correspondent":"news@example.com","to":[],"reason":"list","messageId":"x1@example.com"}
+{"at":1798675200,"event":"forwarding.forwarded","correspondent":"bob@example.org","to":["alice@example.net"],"reason":null,"messageId":"abc@example.org","messageIdTruncated":false}
+{"at":1798675260,"event":"vacation.skipped","correspondent":"news@example.com","to":[],"reason":"list","messageId":"x1@example.com","messageIdTruncated":false}
 ```
 
 `event` vaut `vacation.replied`, `vacation.skipped`, `forwarding.forwarded`
 ou `forwarding.skipped` ; `reason` est un code du §5 ou du §6, ou `null`.
 Le `messageId` relie l'entrée au registre de réception, quand il est tenu.
+
+> **Ratifié le 2027-01-02** (QRL1-11 (a), règles de tri de l'ADR-281 du projet
+> Air) : la ligne n'écrit du `messageId` que 998 octets au plus, la longueur
+> d'une ligne de RFC 5322, et `messageIdTruncated` dit `true` quand elle l'a
+> coupé — la même borne qu'au journal des exécutions des règles
+> (`crates/ams-tri`). Les entrées écrites avant ne portent pas ce champ. En
+> pratique, la borne ne coupe rien aujourd'hui : les indices du message reçu
+> écartent déjà un `Message-ID` de plus de 256 octets (`indices.rs`).
 Chaque renvoi effectué s'écrit aussi au journal du service.
 
 Sans journal d'audit configuré, ni l'un ni l'autre n'est tenu, et
@@ -416,6 +424,12 @@ et la question du sceau ARC.
 - Sieve et ManageSieve : aucune règle programmable.
 - Le choix de la langue de la réponse selon celle du correspondant.
 - Les règles de tri (dossier selon l'expéditeur) et les filtres.
+  *Renvoi daté du 2027-01-02* : elles sont décidées par l'ADR-281 du projet Air
+  (accepté le 2027-01-01), hors de ce module, qui ne change pas. Aucune action
+  de règle n'envoie, ne répond ni ne transfère : le renvoi et le répondeur
+  restent ceux de ce module, avec leurs exclusions et leurs plafonds (QRS-16).
+  Un message qu'une règle range dans les Indésirables ou la Corbeille ne
+  déclenchera ni répondeur ni renvoi (QRS-17) — non écrit à ce jour.
 - La réécriture SRS et le sceau ARC sortant (QRR-7, QRR-8).
 - Le verdict coloré du registre (lot 2) : quand il existera, `rouge` s'ajoutera
   à `quarantined` et `suspicious` sans rien changer d'autre (QRR-10).

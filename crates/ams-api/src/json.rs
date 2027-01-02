@@ -199,7 +199,7 @@ impl<'o> Json<'o> {
             self.poser(b',')?;
         }
         let debut = self.ecrits;
-        self.ecrire_une_chaine(nom)?;
+        self.ecrire_une_chaine(nom, false)?;
         let fin = self.ecrits;
         self.verifier_que_la_clef_est_neuve(&niveau, debut, fin)?;
         self.poser(b':')?;
@@ -242,7 +242,30 @@ impl<'o> Json<'o> {
     /// [`Reason::BufferTooSmall`].
     pub fn string(&mut self, valeur: &str) -> Result<(), Error> {
         self.avant_une_valeur()?;
-        self.ecrire_une_chaine(valeur)?;
+        self.ecrire_une_chaine(valeur, false)?;
+        self.apres_une_valeur();
+        Ok(())
+    }
+
+    /// Écrit une chaîne, échappée **aussi** pour qui la lit dans un terminal.
+    ///
+    /// # POUR LES JOURNAUX QU'UN EXPLOITANT LIT AVEC `tail`
+    ///
+    /// [`Json::string`] écrit tel quel ce que JSON admet. C'est juste pour un
+    /// client de l'API ; ce ne l'est pas pour une ligne de journal lue à l'écran,
+    /// où un caractère de contrôle C1, un renversement de sens ou un caractère
+    /// invisible change ce que l'œil lit sans changer ce que la machine lit.
+    /// Ici, ces caractères s'écrivent `\uXXXX` : DEL et C1 (U+007F à U+009F),
+    /// les invisibles U+200B à U+200F, U+2060 à U+2064 et U+FEFF, les contrôles
+    /// de sens U+202A à U+202E et U+2066 à U+2069 — en plus de ce que
+    /// [`Json::string`] échappe déjà. Le texte relu est le même.
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Json::string`].
+    pub fn string_strict(&mut self, valeur: &str) -> Result<(), Error> {
+        self.avant_une_valeur()?;
+        self.ecrire_une_chaine(valeur, true)?;
         self.apres_une_valeur();
         Ok(())
     }
@@ -302,6 +325,17 @@ impl<'o> Json<'o> {
     pub fn field_str(&mut self, nom: &str, valeur: &str) -> Result<(), Error> {
         self.key(nom)?;
         self.string(valeur)
+    }
+
+    /// Un champ dont la valeur est une chaîne échappée par
+    /// [`Json::string_strict`].
+    ///
+    /// # Errors
+    ///
+    /// Voir [`Json::key`] et [`Json::string`].
+    pub fn field_str_strict(&mut self, nom: &str, valeur: &str) -> Result<(), Error> {
+        self.key(nom)?;
+        self.string_strict(valeur)
     }
 
     /// Un champ dont la valeur est un entier.
@@ -441,7 +475,7 @@ impl<'o> Json<'o> {
     ///   licites en JSON et **terminent une ligne en JavaScript** : un
     ///   analyseur JavaScript qui lit ce JSON s'y casse. Ce n'est pas notre
     ///   faute, mais c'est notre client qui plante.
-    fn ecrire_une_chaine(&mut self, valeur: &str) -> Result<(), Error> {
+    fn ecrire_une_chaine(&mut self, valeur: &str, strict: bool) -> Result<(), Error> {
         self.poser(b'"')?;
         for caractere in valeur.chars() {
             match caractere {
@@ -452,17 +486,20 @@ impl<'o> Json<'o> {
                 '\t' => self.poser_tout(b"\\t")?,
                 '\u{8}' => self.poser_tout(b"\\b")?,
                 '\u{c}' => self.poser_tout(b"\\f")?,
-                autre => self.poser_un_caractere(autre)?,
+                autre => self.poser_un_caractere(autre, strict)?,
             }
         }
         self.poser(b'"')
     }
 
     /// Écrit un caractère qui n'a pas d'échappement court.
-    fn poser_un_caractere(&mut self, caractere: char) -> Result<(), Error> {
+    fn poser_un_caractere(&mut self, caractere: char, strict: bool) -> Result<(), Error> {
         // Les gênants : ceux que §7 exige, et ceux que l'aval ne supporte pas.
+        // En mode strict, s'y ajoutent ceux qui trompent l'œil d'un lecteur
+        // (voir `string_strict`).
         let gene = matches!(caractere, '<' | '>' | '&' | '\u{2028}' | '\u{2029}')
-            || (caractere as u32) < 0x20;
+            || (caractere as u32) < 0x20
+            || (strict && trompe_l_oeil(caractere));
         if !gene {
             let mut place = [0_u8; 4];
             let ecrit = caractere.encode_utf8(&mut place);
@@ -534,6 +571,21 @@ impl<'o> Json<'o> {
         self.ecrits = fin;
         Ok(())
     }
+}
+
+/// DEL et C1, invisibles, contrôles de sens : ce que [`Json::string_strict`]
+/// échappe en plus. Tous dans le plan multilingue de base, donc tous
+/// s'écrivent sur quatre chiffres.
+const fn trompe_l_oeil(caractere: char) -> bool {
+    matches!(
+        caractere,
+        '\u{7f}'..='\u{9f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 #[cfg(test)]

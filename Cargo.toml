@@ -58,6 +58,7 @@ members = [
     "crates/ams-dkim",
     "crates/ams-arc",
     "crates/ams-suites",
+    "crates/ams-tri",
     "crates/ams-push",
     "crates/ams-attest",
     "crates/ams-spf",

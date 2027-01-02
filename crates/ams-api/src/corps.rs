@@ -543,7 +543,12 @@ pub const SCHEMAS: [Schema; 15] = [
             nullable!(
                 "messageId",
                 Forme::Texte,
-                "Le `Message-ID` du message reçu, sans chevrons.",
+                "Le `Message-ID` du message reçu, sans chevrons ; au plus 998 octets.",
+            ),
+            facultatif!(
+                "messageIdTruncated",
+                Forme::Booleen,
+                "`true` si le `Message-ID` dépassait 998 octets et n'en garde que le début. Absent des entrées écrites avant que la ligne ne le porte (QRL1-11, 2027-01-02).",
             ),
         ],
     },
