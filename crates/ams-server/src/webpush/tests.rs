@@ -29,7 +29,7 @@ fn le_navigateur_relit_le_reveil() {
         &push,
         "support",
         &[9; 32],
-        "mailto:postmaster@narro.ch",
+        "mailto:postmaster@example.org",
         1_790_000_000,
         &[7; 32],
         &[1; 16],

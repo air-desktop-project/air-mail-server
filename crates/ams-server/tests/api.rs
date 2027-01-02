@@ -534,7 +534,8 @@ fn un_client_curl_parle_a_l_api_en_http2() {
         "sans jeton, l'API doit refuser"
     );
 
-    // **`/v1/health` NE FAIT PAS EXCEPTION**, et `bascule.md` s'appuie dessus :
+    // **`/v1/health` NE FAIT PAS EXCEPTION**, et le manuel de bascule s'appuie dessus
+    // (documentation d'exploitation privée, hors de ce dépôt) :
     // la vérification de pare-feu qu'il prescrit attend un `401`, qui prouve
     // que le port est ouvert ET que le serveur parle. Si cette route devenait
     // un jour libre d'accès, la marche à suivre dirait une chose fausse le jour

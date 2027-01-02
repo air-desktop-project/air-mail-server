@@ -385,7 +385,7 @@ arbre ; ils bougeront.
 3. **Les brouillons ne se modifient pas : vérifié.** L'audit le laissait en
    doute ; `Draft` ne sert que `GET`, `HEAD`, `DELETE` (`route.rs:518`).
 4. **Les quotas ne sont pas « contredits » par une décision.**
-   [`migration/bascule.md`](migration/bascule.md) décrit l'état présent à un
+   Le manuel de bascule (documentation d'exploitation privée, hors de ce dépôt) décrit l'état présent à un
    migrant (« il n'y en aura plus ») ; c'est D5 (consulter les quotas) qui
    suppose une conception qui n'existe pas (étape 47).
 5. **Les lignes que les décisions du 2026-12-21 ont tranchées** ne sont plus « à

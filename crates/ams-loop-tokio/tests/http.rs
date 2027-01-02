@@ -1874,7 +1874,7 @@ async fn deux_flux_de_front_l_un_servi_l_autre_refuse_la_table_juste() {
     des_flux_de_front(1).await;
 }
 
-/// **À QUATRE FLUX**, comme les quatre comptes d'onyx : trois refus, et une
+/// **À QUATRE FLUX**, comme les quatre comptes du serveur de production : trois refus, et une
 /// table qui porte les entrées des trois blocs refusés.
 #[tokio::test]
 async fn quatre_flux_de_front_trois_refus_et_la_table_juste() {

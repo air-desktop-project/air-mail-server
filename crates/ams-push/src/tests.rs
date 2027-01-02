@@ -126,7 +126,7 @@ fn un_jeton_vapid_se_verifie() {
     let ecrits = write_vapid(
         "https://fcm.googleapis.com",
         1_790_000_000,
-        "mailto:postmaster@narro.ch",
+        "mailto:postmaster@example.org",
         &cle,
         &mut out,
     )
@@ -146,7 +146,7 @@ fn un_jeton_vapid_se_verifie() {
     );
     assert_eq!(
         String::from_utf8(lire(morceaux[1])).expect("UTF-8"),
-        r#"{"aud":"https://fcm.googleapis.com","exp":1790000000,"sub":"mailto:postmaster@narro.ch"}"#
+        r#"{"aud":"https://fcm.googleapis.com","exp":1790000000,"sub":"mailto:postmaster@example.org"}"#
     );
     let verifiante = p256::ecdsa::VerifyingKey::from_sec1_bytes(&publique).expect("un point");
     let signature = p256::ecdsa::Signature::from_slice(&lire(morceaux[2])).expect("64 octets");

@@ -91,7 +91,7 @@ bash -n scripts/installer.sh || rate "scripts/installer.sh ne s'analyse pas"
 # constructions PCRE employées avaient un équivalent POSIX exact : `(?:…)`
 # devient `(…)`, et `\s` devient `[[:space:]]`. Vérifié le même jour avec les
 # deux `grep` — celui de BSD et celui de GNU rendent la même ligne.
-accents=$(grep -nE '"([^"\\`]|\\.)*`' scripts/*.sh docs/migration/*.sh 2>/dev/null \
+accents=$(grep -nE '"([^"\\`]|\\.)*`' scripts/*.sh 2>/dev/null \
     | grep -vE ':[[:space:]]*#' \
     | grep -v '^scripts/check-installation\.sh:' || true)
 # **LE « OK » EST DANS LE `else`**, et ce n'est pas une coquetterie : ce dépôt a

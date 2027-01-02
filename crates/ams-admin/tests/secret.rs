@@ -110,7 +110,7 @@ fn magasin(atelier: &Atelier) -> PathBuf {
             "--address",
             "jean@narro.ch",
             "--address",
-            "contact@narro.ch",
+            "contact@example.org",
         ],
     );
     assert!(bon, "{erreur}");
@@ -143,7 +143,7 @@ fn le_secret_change_et_les_adresses_restent() {
     );
     assert_eq!(
         adresses(&fichier, "jean"),
-        ["jean@narro.ch", "contact@narro.ch"],
+        ["jean@narro.ch", "contact@example.org"],
         "LES ADRESSES SONT CELLES D'AVANT"
     );
 }

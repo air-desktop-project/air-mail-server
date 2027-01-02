@@ -1075,7 +1075,7 @@ journalctl -u air-mail-server --since today | grep 'AUTH PLAIN'
 Chaque connexion servie laisse **une seule ligne, écrite quand elle se ferme** :
 
 ```
-air-mail-server : SMTP 178.197.196.110 — TLS1.3 (TLS13_AES_256_GCM_SHA384), AUTH PLAIN `ofrou-sierre`, 1 message accepté, 6 commande(s), 3 s
+air-mail-server : SMTP 198.51.100.110 — TLS1.3 (TLS13_AES_256_GCM_SHA384), AUTH PLAIN `capteurs`, 1 message accepté, 6 commande(s), 3 s
 air-mail-server : IMAP 2001:db8::42 — TLS1.2 (TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384), AUTH LOGIN `contact`, session ouverte, 24 commande(s), 41 s
 air-mail-server : SMTP 192.0.2.7 — EN CLAIR, sans authentification, aucun message, 2 commande(s), 0 s
 air-mail-server : SMTP 192.0.2.7 — connexion interrompue : le pair n'a rien envoyé dans le délai imparti, 300 s
@@ -1272,8 +1272,8 @@ Le serveur ne les évalue donc plus sur une soumission authentifiée. Il écrit 
 la place ce qu'il a réellement vérifié, et au nom de qui (RFC 8601 §2.7.4) :
 
 ```
-Authentication-Results: mail.narro.ch;
-	auth=pass smtp.auth=alertes@narro.ch
+Authentication-Results: mail.example.org;
+	auth=pass smtp.auth=alertes@example.org
 	(......)
 ```
 
@@ -1315,8 +1315,8 @@ d'établir qu'il venait de nous si on l'exportait ou le faisait suivre.
 
 ```
 DKIM-Signature: v=1; a=ed25519-sha256; d=narro.ch; s=ams202609; ...
-Authentication-Results: mail.narro.ch;
-	auth=pass smtp.auth=alertes@narro.ch
+Authentication-Results: mail.example.org;
+	auth=pass smtp.auth=alertes@example.org
 	(......)
 ```
 

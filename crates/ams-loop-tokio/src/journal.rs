@@ -476,15 +476,15 @@ mod tests {
             Some(chiffrement),
             true,
             Some(Mecanisme::Plain),
-            Compte::neuf(b"ofrou-sierre"),
-            &"178.197.196.110",
+            Compte::neuf(b"capteurs"),
+            &"198.51.100.110",
             &"1 message accepté",
         )
         .to_string();
         assert_eq!(
             ligne,
-            "SMTP 178.197.196.110 — TLS1.3 (TLS13_AES_256_GCM_SHA384), AUTH PLAIN \
-             `ofrou-sierre`, 1 message accepté, 6 commande(s), 3 s"
+            "SMTP 198.51.100.110 — TLS1.3 (TLS13_AES_256_GCM_SHA384), AUTH PLAIN \
+             `capteurs`, 1 message accepté, 6 commande(s), 3 s"
         );
     }
 

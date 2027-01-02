@@ -126,7 +126,7 @@ pub fn route<'a>(accounts: &'a [Account], address: &[u8]) -> Option<&'a Account>
 /// # CE QUI N'EST PAS ACCEPTÉ, ET POURQUOI
 ///
 /// **Une adresse qui n'est pas la sienne.** `jean` ne se connecte pas en
-/// donnant `contact@narro.ch` : l'identifiant désigne un compte, pas une boîte
+/// donnant `contact@example.org` : l'identifiant désigne un compte, pas une boîte
 /// aux lettres, et accepter l'adresse d'autrui ferait dépendre l'ouverture de
 /// session d'une table de routage. Deux comptes ne peuvent pas porter la même
 /// adresse — `decode_accounts` le refuse au chargement —, donc la
@@ -638,7 +638,7 @@ mod tests {
             Account {
                 login: String::from("contact"),
                 hash: hash_password(b"autre-chose", b"un-sel-de-seize.").expect("empreinte"),
-                addresses: vec![String::from("contact@narro.ch")],
+                addresses: vec![String::from("contact@example.org")],
             },
         ];
         assert!(
@@ -646,7 +646,7 @@ mod tests {
                 &magasin,
                 &Credentials {
                     authorization_identity: b"",
-                    authentication_identity: b"contact@narro.ch",
+                    authentication_identity: b"contact@example.org",
                     password: b"ouvre-toi",
                 }
             ),

@@ -401,7 +401,7 @@ async fn trace_chiffree(
 /// Le serveur évaluait SPF, DKIM et DMARC sur une soumission qu'il venait
 /// lui-même d'authentifier, et écrivait `dmarc=fail` sur le courrier de son
 /// propre client — vu en production le 2026-09-23 sur la passerelle
-/// `ofrou-sierre`, qui se présente en `HELO 127.0.0.1` et n'a donc rien
+/// `capteurs`, qui se présente en `HELO 127.0.0.1` et n'a donc rien
 /// d'aligné en SPF. Un verdict d'usurpation contre quelqu'un qui vient de
 /// prouver son identité.
 ///

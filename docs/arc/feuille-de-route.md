@@ -90,13 +90,13 @@ Depuis le Mac, dans ce dépôt. Le script lit l'entrée standard, les registres
 vivent sur les serveurs :
 
 ```sh
-# narro.ch
-ssh onyx 'sudo air-mail-admin registre cherche \
+# premier serveur (mx1)
+ssh mx1 'sudo air-mail-admin registre cherche \
   /var/lib/air-mail/air-mail.conf --limit 100000' \
   | python3 docs/arc/mesure-arc.py
 
-# air-desktop.org
-ssh -i ~/.ssh/id_ed25519_thierry_at_mbp-16i9 root@51.254.212.176 \
+# second serveur (mx2)
+ssh mx2 \
   'sudo -u air-mail air-mail-admin registre cherche \
    /var/lib/air-mail/air-mail.conf --limit 100000' \
   | python3 docs/arc/mesure-arc.py
@@ -111,14 +111,14 @@ Les deux serveurs portent `ams-releve-arc.timer`, posé le 2026-10-07 :
 `OnCalendar=*-*-07 08:00:00`, `Persistent=true` — un relevé le 7 de chaque
 mois, rattrapé si la machine dormait. Il lance `/usr/local/bin/ams-releve-arc`,
 qui compte le registre et **remet le compte rendu dans la boîte locale** de
-`thierry.delhaise`. Le premier arrive donc le 2026-11-07, sans rien à faire.
+`releve`. Le premier arrive donc le 2026-11-07, sans rien à faire.
 
 Le service est en `oneshot`, `ProtectSystem=strict`, `ProtectHome=yes`, et ne
 voit du système que `/var/lib/air-mail` et son secret, **en lecture seule**.
 
 Les trois fichiers sont ici, à côté de ce document : `ams-releve-arc`,
 `ams-releve-arc.service` et `ams-releve-arc.timer`. **La copie versée est celle
-d'onyx** : son `ExecStart` porte les arguments de narro.ch — configuration,
+du premier serveur, neutralisée** : son `ExecStart` porte des arguments fictifs (example.org) — configuration,
 domaine, adresse de destination, compte, fichier du secret —, et sur un autre
 serveur ce sont ces cinq arguments qu'il faut changer, rien d'autre. Le secret
 n'est jamais dans l'unité : seulement son chemin.
@@ -348,7 +348,7 @@ pour la complétude, avec l'avis franc qu'il ne faut pas la faire.
 
 ## Ce que la phase 0 a appris sur la réécriture d'une configuration
 
-Deux pièges rencontrés en modifiant celle d'onyx, qui valent pour **toute**
+Deux pièges rencontrés en modifiant celle du premier serveur, qui valent pour **toute**
 modification future. `config write` remplace le fichier ENTIER : il faut donc
 reproduire tout le jeu d'options, et deux choses ne se voient pas dans un
 `config show`.
@@ -373,10 +373,10 @@ empreinte du secret de relais     # identique des deux côtés
 puis, seulement alors : bascule, redémarrage, et retour arrière si échec
 ```
 
-Et la commande de référence du dépôt, `docs/migration/bascule.md` §0.4, **était
-périmée** : onyx a gagné depuis SCRAM, appareils, délégations, brouillons,
+Et la commande de référence du manuel de bascule (§0.4 — documentation d'exploitation privée, hors de ce dépôt), **était
+périmée** : le serveur a gagné depuis SCRAM, appareils, délégations, brouillons,
 registre et audit. Une commande de manuel vieillit sans prévenir — c'est
-précisément ce que `repeter-la-configuration.sh` existe pour attraper, et il
+précisément ce que le script de répétition de la configuration existe pour attraper, et il
 n'attrape que ce que le manuel prétend, pas ce que la production porte.
 
 ---

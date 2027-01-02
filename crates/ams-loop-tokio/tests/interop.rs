@@ -121,7 +121,7 @@ async fn session(envoi: &[u8]) -> (std::string::String, std::vec::Vec<std::vec::
 #[tokio::test]
 async fn la_conversation_d_un_vrai_mta_est_servie() {
     let (dit, vus) = session(
-        b"EHLO speedy.home\r\n\
+        b"EHLO poste.example.net\r\n\
           MAIL FROM:<tester@essai.local> SIZE=380\r\n\
           RCPT TO:<jean@example.com> ORCPT=rfc822;jean@example.com\r\n\
           RCPT TO:<marie@example.com> ORCPT=rfc822;marie@example.com\r\n\
@@ -168,7 +168,7 @@ async fn la_conversation_d_exim_par_bdat_est_servie() {
     // octet d'écart ferait lire le reste comme des commandes.
     let morceau: &[u8] = b"From: tester@essai.local\r\nTo: jean@example.com,marie@example.com\r\nSubject: exim\r\n\r\nDeux.\r\n";
     let mut envoi = std::vec::Vec::new();
-    envoi.extend_from_slice(b"EHLO speedy.home\r\n");
+    envoi.extend_from_slice(b"EHLO poste.example.net\r\n");
     envoi.extend_from_slice(b"MAIL FROM:<tester@essai.local> SIZE=1461\r\n");
     envoi.extend_from_slice(b"RCPT TO:<jean@example.com>\r\n");
     envoi.extend_from_slice(b"RCPT TO:<marie@example.com>\r\n");
@@ -197,7 +197,7 @@ async fn la_conversation_d_exim_par_bdat_est_servie() {
 #[tokio::test]
 async fn un_orcpt_ne_deteint_sur_aucun_voisin() {
     let (dit, vus) = session(
-        b"EHLO speedy.home\r\n\
+        b"EHLO poste.example.net\r\n\
           MAIL FROM:<tester@essai.local>\r\n\
           RCPT TO:<jean@example.com> ORCPT=rfc822;origine@ailleurs.test\r\n\
           RCPT TO:<marie@example.com>\r\n\
