@@ -986,6 +986,18 @@ action confirmée — et certaines actions restent à la machine (D5, D8). La
 conception, et la liste des documents existants à réécrire, sont dans
 [`api-comptes-et-contacts.md`](api-comptes-et-contacts.md) §1.
 
+> **Note datée du 2027-01-02 — voir [ADR-282 d'Air](https://github.com/air-desktop-project/air/blob/main/docs/adrs/ADR-282-administration-a-distance-d-ams-fr.md).** Le paragraphe
+> ci-dessus dit D7 du 2026-12-21 tel qu'il était ; ADR-282 (accepté le
+> 2027-01-01) l'amende (QAA-2) : l'administration à distance ne s'ouvre pas par
+> une clef d'**appareil** désignée, mais par une **clef d'administrateur**
+> dédiée, tenue par une **identité d'administrateur** à part (fichier des
+> administrateurs), non par un compte ; la première inscription reste sur la
+> machine. Le jeton `Admin` de la machine demeure, inscrit au registre des
+> sessions et au journal d'administration sous l'acteur `machine` (QAA-14). La
+> « seule bascule » du jeton v2 est l'incrément **S0** de l'ADR (§ 6), qui la
+> fait avec l'étape 25. Le détail de ce qui change est en tête du § 1 de
+> [`api-comptes-et-contacts.md`](api-comptes-et-contacts.md).
+
 ### 7.4 Les droits d'un agent IA
 
 **Un agent n'est pas un utilisateur, et il lit de l'entrée hostile.** Un courrier
@@ -1429,7 +1441,39 @@ Règle réécrite par D7 ; ouverture par étapes (D5) ; suppression de compte à
 machine (D8). Ordre : 24, 25, 26, 27, puis 34 et 35 (consultation), puis 36 et
 37 (gestion des comptes).
 
-24. **[SÉCURITÉ] Le rôle au compte.** `role @3` dans `ams-accounts.capnp`, défaut
+> **Note datée du 2027-01-02 — voir [ADR-282 d'Air](https://github.com/air-desktop-project/air/blob/main/docs/adrs/ADR-282-administration-a-distance-d-ams-fr.md).** Les étapes 24
+> à 27 et 34 à 37 disent D5, D7 et D8 du 2026-12-21 ; ADR-282 (accepté le
+> 2027-01-01) les amende, et son § 6 fixe un autre découpage, en incréments S0
+> à S5. Le texte des étapes est gardé pour la trace. Ce qui change :
+>
+> - **24** et **26** sont **périmées** (QAA-2) : ni rôle au compte, ni appareil
+>   de courrier désigné, ni `POST /v1/sessions/admin`. À leur place : le fichier
+>   des administrateurs et `air-mail-admin admin` (S1), l'enrôlement d'une clef
+>   d'administrateur et la session liée à la clef (S2) ;
+> - **25** est l'incrément **S0** de l'ADR, dans la même bascule ; « un v2 sans
+>   appareil pour une portée admin → refusé » se lit, depuis QAA-2, « sans clef
+>   d'administrateur » ;
+> - **27** : le journal d'administration prend une entrée par **requête**,
+>   lecture comprise, et non par seule écriture ; pas de trace, pas de geste
+>   (D6 de l'ADR) ;
+> - **35** : la suppression d'un compte devient à distance une **suspension**
+>   avec purge programmée à 7 jours, annulable ; la purge immédiate reste à la
+>   machine (QAA-10) ; « le rôle administrateur » et « la désignation d'un
+>   appareil administrateur » n'existent plus — c'est l'inscription du premier
+>   administrateur qui reste à la machine (D2 de l'ADR) ;
+> - **36** : les adresses permises s'appliquent **par administrateur**, au défi,
+>   à l'ouverture et à chaque requête, d'abord en observation (D7 de l'ADR,
+>   QAA-12) ;
+> - **37** : chaque écriture reste confirmée, sans biométrie, signée par la clef
+>   de session (QAA-9) ; seuls les gestes graves de la liste fermée de QAA-8
+>   demandent une présence neuve signée (D4 de l'ADR, S3) ;
+> - **28 à 33** (l'annuaire de contacts) ne sont pas touchées par ADR-282.
+>
+> Aucune de ces étapes n'est écrite sur `main` au 2027-01-02 ; l'étape 25 (S0)
+> est codée sur une branche, non fusionnée.
+
+24. *(Périmée — note datée du 2027-01-02 : écartée par QAA-2 d'ADR-282 ; voir l'encadré ci-dessus.)*
+    **[SÉCURITÉ] Le rôle au compte.** `role @3` dans `ams-accounts.capnp`, défaut
     « aucun » ; `air-mail-admin account role` ; **aucune route** ne l'écrit.
     *Tests* : un magasin ancien se relit sans rôle ; `PUT /v1/accounts/{compte}`
     portant un rôle → refusé. *Fin* : 100 %, fuzz du codec relancé.
@@ -1438,7 +1482,8 @@ machine (D8). Ordre : 24, 25, 26, 27, puis 34 et 35 (consultation), puis 36 et
     transition. *Tests* : un jeton v1 vaut encore ; un v2 sans appareil pour une
     portée admin → refusé ; propriété « lire(écrire(j)) = j ». *Fin* : 100 %,
     fuzz du lecteur de jeton.
-26. **[SÉCURITÉ] Élévation par clef d'appareil** (D7). `air-mail-admin device
+26. *(Périmée — note datée du 2027-01-02 : écartée par QAA-2 d'ADR-282 ; voir l'encadré ci-dessus.)*
+    **[SÉCURITÉ] Élévation par clef d'appareil** (D7). `air-mail-admin device
     admin`, sur la machine seulement ; `POST /v1/sessions/admin` (défi neuf,
     15 min, sans `Mail` ni `Submit`) ; le jeton passe par le registre des
     sessions ; adresses permises **en observation** (D8, étape 36). *Tests* : mot
